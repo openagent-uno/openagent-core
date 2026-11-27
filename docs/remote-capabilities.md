@@ -794,6 +794,20 @@ volume in `SealedVolumes` next to the controller:
   `last-seal`. Releasing the lost node (`dispatcher.stop`) is best effort and
   bounded in time.
 
+#### Withdrawing an open channel's authorization
+
+A placement is accepted once, at its hello. If the dispatcher also
+implements `async authorized(order) -> bool`, `RemoteComputers` asks it every
+`authorize_seconds` (default 5, at most the lease) for each open channel.
+`False` closes the channel at once, recorded as `deauthorized`. No positive
+answer for a whole `lease_seconds` (the host's registry unreachable, for
+example) closes it too, as `authorization_lapsed`. The placement then ends
+without sealing. The next use reopens it only through a new order the host
+accepts.
+
+This ends a permission; it does not prove the node stopped. Moving the
+computer still requires its seal or an exclusion proof.
+
 #### Excluding a lost placement
 
 `openagent_core.computer_fencing` is the public contract a host uses to prove

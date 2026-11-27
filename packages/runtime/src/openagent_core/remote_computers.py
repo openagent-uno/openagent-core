@@ -118,6 +118,12 @@ class PlacementDispatcher(Protocol):
     #     The host's proof of which node connected for `order` (for example a
     #     document its node registry signed for the node that took the order).
     #     When present, a connection is accepted only if it returns True.
+    #
+    # async def authorized(self, order: PlacementOrder) -> bool
+    #     Whether the placement serving `order` may keep producing effects now
+    #     (its order still current, its node still admitted). When present it
+    #     is asked every `authorize_seconds` for each open channel: False
+    #     closes the channel, and so does a whole lease without True.
 
 
 def order_mac(secret: str, allocation: str, machine: str, generation: int) -> str:
@@ -382,8 +388,10 @@ class _NoLock:
 
 
 class _Machine:
-    def __init__(self, channel, generation, allocation):
-        self.channel, self.generation, self.allocation = channel, generation, allocation
+    def __init__(self, channel, generation, allocation, order=None):
+        self.channel, self.generation, self.allocation, self.order = channel, generation, allocation, order
+        # When the host last confirmed this placement may keep serving.
+        self.confirmed = time.monotonic()
 
     @property
     def alive(self):
@@ -402,12 +410,17 @@ class RemoteComputers(GuestTransport):
 
     def __init__(self, home, dispatcher: PlacementDispatcher, *, listen=("127.0.0.1", 0), advertise=None,
                  lease_seconds=60, connect_seconds=60, seal_seconds=60, ssl=None, plaintext=False,
-                 fencing: FencingProvider | None = None, fencing_policy: FencingPolicy | None = None):
+                 fencing: FencingProvider | None = None, fencing_policy: FencingPolicy | None = None,
+                 authorize_seconds=5):
         self.home = Path(home).resolve(strict=True)
         if self.home.stat().st_uid != os.getuid() or self.home.stat().st_mode & 0o077:
             raise PermissionError("Remote computers require a private operator-owned directory")
         if not 0 < lease_seconds <= 300 or not 0 < connect_seconds <= 600 or not 0 < seal_seconds <= 600:
             raise ValueError("Invalid lease, connect or seal duration")
+        if not 0 < authorize_seconds <= lease_seconds:
+            raise ValueError("The authorization check runs at least once per lease")
+        self.authorize_seconds = authorize_seconds
+        self._watch = None
         if ssl is None:
             if not plaintext or not _loopback(listen[0]):
                 raise ValueError("Remote computers require TLS; plain TCP is a loopback laboratory option only")
@@ -437,9 +450,50 @@ class RemoteComputers(GuestTransport):
         self._server = await asyncio.start_server(self._accept, *self.listen, limit=MAX_FRAME, ssl=self.ssl)
         host, port = self._server.sockets[0].getsockname()[:2]
         self.address = self.advertise or f"{host}:{port}"
+        self._watch = asyncio.create_task(self._watch_authorization())
         return self.address
 
+    async def _watch_authorization(self):
+        """Close open channels whose placement the host no longer authorizes.
+
+        The host's `authorized(order)` answers whether the placement serving
+        this order may keep producing effects (its order is still current,
+        its node still admitted). False closes the channel at once; without
+        a positive answer for a whole lease the channel is closed too. This
+        is the end of a permission, not proof that the node stopped: moving
+        the computer still needs its seal or an exclusion proof."""
+        while True:
+            await asyncio.sleep(self.authorize_seconds)
+            authorized = getattr(self.dispatcher, "authorized", None)
+            if not callable(authorized):
+                continue
+            for machine_id, machine in list(self._machines.items()):
+                if not machine.alive or machine.order is None:
+                    continue
+                try:
+                    async with asyncio.timeout(self.authorize_seconds):
+                        answer = await authorized(machine.order)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    answer = None
+                if answer is True:
+                    machine.confirmed = time.monotonic()
+                elif answer is False:
+                    self._deauthorize(machine_id, machine, "deauthorized")
+                elif time.monotonic() - machine.confirmed >= self.lease_seconds:
+                    self._deauthorize(machine_id, machine, "authorization_lapsed")
+
+    def _deauthorize(self, machine_id, machine, code):
+        self.refusals.append({"code": code, "machine": machine_id, "generation": machine.generation})
+        if self._machines.get(machine_id) is machine:
+            self._machines.pop(machine_id, None)
+        machine.channel.proc.kill()
+
     async def close(self):
+        if self._watch is not None:
+            self._watch.cancel()
+            await asyncio.gather(self._watch, return_exceptions=True)
         for machine_id, machine in list(self._machines.items()):
             machine.channel.proc.kill()
             await asyncio.gather(machine.channel.reader, return_exceptions=True)
@@ -612,7 +666,7 @@ class RemoteComputers(GuestTransport):
                 self._machines.pop(machine_id, None)
 
         channel = GuestChannel(_SocketProcess(reader, writer), _NoLock(), (machine_id, generation), 10**7, remove, MAX_FRAME)
-        machine = _Machine(channel, generation, allocation)
+        machine = _Machine(channel, generation, allocation, order)
         self._machines[machine_id] = machine
         try:
             # The node answers only after it restored its disk and holds it.

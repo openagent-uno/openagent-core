@@ -442,6 +442,47 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(x509.load_der_x509_certificate(peers[-1]).subject.rfc4514_string(), "CN=node-a")
         self.nodes.start = start
 
+    async def test_an_open_channel_closes_when_the_host_withdraws_authorization(self):
+        allowed = {"value": True}
+
+        async def authorized(order):
+            if allowed["value"] is None:
+                raise ConnectionError("the host's registry is unreachable")
+            return allowed["value"]
+
+        self.nodes.authorized = authorized
+        self.machines.authorize_seconds = 0.2
+        self.addCleanup(lambda: setattr(self.nodes, "authorized", None))
+        lease, _ = await self.turn(self.alice, [["write_file", {"path": "kept.txt", "content": "kept"}]])
+        # The host withdraws it (an order cancelled, a node revoked): the open
+        # channel closes although nothing went wrong on it.
+        allowed["value"] = False
+        for _ in range(50):
+            if "deauthorized" in [row["code"] for row in self.machines.refusals]:
+                break
+            await asyncio.sleep(0.1)
+        self.assertIn("deauthorized", [row["code"] for row in self.machines.refusals])
+        self.assertFalse(any(m.alive for m in self.machines._machines.values()))
+        for _ in range(50):
+            if "disconnected" in [row.get("outcome") for row in self.nodes.outcomes("node-a")]:
+                break
+            await asyncio.sleep(0.1)
+        self.assertIn("disconnected", [row.get("outcome") for row in self.nodes.outcomes("node-a")])
+        # Authorized again: the same placement resumes its own disk.
+        allowed["value"] = True
+        _, outputs = await self.turn(self.alice, [["read_text_file", {"path": "kept.txt"}]])
+        self.assertIn("kept", json.dumps(outputs))
+        # The host cannot answer for a whole lease: the channel closes too.
+        allowed["value"] = None
+        self.machines.lease_seconds = 1
+        for _ in range(60):
+            if "authorization_lapsed" in [row["code"] for row in self.machines.refusals]:
+                break
+            await asyncio.sleep(0.1)
+        self.assertIn("authorization_lapsed", [row["code"] for row in self.machines.refusals])
+        self.assertFalse(any(m.alive for m in self.machines._machines.values()))
+        self.machines.lease_seconds = 60
+
     async def test_the_channel_is_refused_outside_the_hosts_trust_chain(self):
         from openagent_core.remote_computers import RemoteComputers as Remote
 
