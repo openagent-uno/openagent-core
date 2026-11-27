@@ -481,9 +481,45 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
                 # Plain TCP to the TLS listener: the node never gets a welcome.
                 self.assertEqual(outcome["outcome"], "refused", outcome)
             else:
-                self.assertEqual((outcome["outcome"], outcome.get("code")), ("refused", code), outcome)
+                # Under TLS 1.3 the controller's refusal of a client certificate
+                # may reach the node as a plain close after the handshake.
+                self.assertEqual(outcome["outcome"], "refused", outcome)
+                self.assertIn(outcome.get("code"), (code, "closed"), outcome)
         # Nothing reached the controller's order logic, and nothing was written.
         self.assertEqual(self.machines.refusals, [])
+
+
+class NodeSide(unittest.IsolatedAsyncioTestCase):
+    async def test_a_host_that_fails_to_start_leaves_a_clean_stop(self):
+        """A placement whose capability host cannot start ran nothing: it is not left unproven."""
+        import ssl as _ssl
+
+        from openagent_core.computer_volumes import LocalVolume
+        from openagent_core.remote_computers import PlacementOrder, serve_placement
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+
+        async def welcome(reader, writer):
+            await reader.readline()
+            writer.write(b'{"type": "welcome", "restore": null, "archive": null}\n')
+            await writer.drain()
+            await reader.read()
+
+        server = await asyncio.start_server(welcome, "127.0.0.1", 0)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        port = server.sockets[0].getsockname()[1]
+        order = PlacementOrder("alloc", "m-1", 1, f"127.0.0.1:{port}", "s" * 64).to_wire()
+
+        async def broken(disk, state):
+            raise RuntimeError("the host cannot start here")
+
+        with self.assertRaises(RuntimeError):
+            await serve_placement(order, root, broken, plaintext=True)
+        fence = next(root.rglob("fence"))
+        self.assertTrue(LocalVolume(fence, "alloc").state()["writer"]["stopped"])
+        # The same placement may resume on its disk.
+        LocalVolume(fence, "alloc").claim("m-1", 1, contained=False, resume=True).close()
 
 
 class SealedVolumeRecord(unittest.TestCase):
