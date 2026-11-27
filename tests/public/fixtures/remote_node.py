@@ -62,12 +62,18 @@ async def main(home, port_file):
         with (home / "outcomes.jsonl").open("a") as log:
             log.write(json.dumps({"machine": order["machine_id"], "generation": order["generation"], **outcome}) + "\n")
 
+    tokens = {}
+
     async def handle(reader, writer):
         request = json.loads(await reader.readline())
         if request["op"] in ("start", "replay"):
             order = request["order"]
             key = (order["machine_id"], order["generation"])
-            if request["op"] == "replay" or key not in running or running[key].done():
+            token = order.get("controller_token") or 0
+            # A later controller's order for a running placement starts too:
+            # the placement's recorded token makes the earlier one stop first.
+            if request["op"] == "replay" or key not in running or running[key].done() or token > tokens.get(key, 0):
+                tokens[key] = max(token, tokens.get(key, 0))
                 running[key] = asyncio.create_task(run(order))
         elif request["op"] == "stop":
             for (machine, _), task in running.items():

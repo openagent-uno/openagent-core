@@ -739,6 +739,8 @@ class CapabilityCatalog:
             invoke = getattr(registration.executor, "call_app_tool", registration.executor.call_tool) if surface == "app" else registration.executor.call_tool
             rejection = None
             delivery_markers: list[str] = []
+            from .runtime import _current_tool_call
+            token = _current_tool_call.set(call_id if durable else None)
             try:
                 result = await invoke(definition.name, copy.deepcopy(dict(arguments)), context)
             except ToolPreconditionFailed as error:
@@ -746,6 +748,8 @@ class CapabilityCatalog:
                 # Later publication, privacy and transport failures stay uncertain.
                 rejection = error.receipt()
                 result = error.model_result()
+            finally:
+                _current_tool_call.reset(token)
             # Publication is distinct from execution. Do not persist the
             # private result into shared history when this authorization fails.
             await authorize("tool.publish")

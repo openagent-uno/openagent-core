@@ -66,11 +66,16 @@ class ControllerFailover(unittest.IsolatedAsyncioTestCase):
                 process.kill()
                 process.wait(10)
 
+    def nodes_file(self):
+        path = self.root / "nodes.json"
+        path.write_text(json.dumps(self.nodes.ports))
+        return str(path)
+
     def launch(self, name):
         home = self.root / name
         control = self.root / f"{name}.port"
         config = {"url": self.url, "scope": "installation/workspace/agent", "holder": f"{name}/{uuid.uuid4().hex[:6]}",
-                  "tenant": self.tenant, "nodes": self.nodes.ports, "assignments": str(self.root / "assignments.json"),
+                  "tenant": self.tenant, "nodes": self.nodes_file(), "assignments": str(self.root / "assignments.json"),
                   "ttl": TTL, "margin": MARGIN, "interval": 1.0, "control": str(control), "connect": 12}
         (self.root / f"{name}.json").write_text(json.dumps(config))
         log = (self.root / f"{name}.log").open("w")
@@ -171,19 +176,19 @@ class ControllerFailover(unittest.IsolatedAsyncioTestCase):
         third_token = states["c"]["token"]
         self.assertGreater(third_token, second_token)
         self.assertEqual(self.lease().token, third_token)
-        # The paused controller still holds the node's connection: the node does
-        # not serve the same placement to the new controller meanwhile.
-        blocked = await self.ask("c", {"op": "turn", "steps": [["read_text_file", {"path": "after.txt"}]]}, timeout=60)
-        self.assertNotEqual(blocked.get("status"), "success", blocked)
+        # The paused controller still holds a connection to the node; the
+        # node records the new controller's higher token, ends that connection
+        # and serves the same placement to the new controller meanwhile.
+        meanwhile = await self.ask("c", {"op": "turn", "steps": [["read_text_file", {"path": "after.txt"}]]}, timeout=60)
+        self.assertEqual(meanwhile.get("status"), "success", meanwhile)
+        self.assertIn("superseded", [row.get("outcome") for row in self.nodes.outcomes("node-a")])
         record_before, version_before, token_before = self.record(allocation)
-        # It comes back: it sees its lease is gone, closes its channels, and its writes are refused.
+        # It comes back: it sees its lease is gone and its writes are refused.
         self.coordinators[second].send_signal(signal.SIGCONT)
         resumed_after = round(time.monotonic() - paused_at, 2)
         await asyncio.sleep(1.5)
         stale = await self.ask(second, {"op": "status"})
         self.assertFalse(stale["active"], stale)
-        # The channel it held was closed by itself on seeing the loss.
-        self.assertIn("controller_inactive", [row["code"] for row in stale["refusals"]], stale)
         write = await self.ask(second, {"op": "stale_write", "allocation": allocation, "machine": machine, "generation": generation})
         self.assertEqual(write.get("code"), "stale_authority", write)
         broker_write = await self.ask(second, {"op": "broker_write"})
@@ -201,7 +206,7 @@ class ControllerFailover(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["writer"], {"machine": machine, "generation": generation})
         self.assertGreaterEqual(token, token_before)
         receipt["stale_return"] = {"paused_seconds": resumed_after, "token": third_token, "stale_write": write["code"],
-                                   "stale_broker_write": broker_write["code"], "blocked_while_paused": True}
+                                   "stale_broker_write": broker_write["code"], "served_while_paused": True}
 
         # 5. The active one is lost again and two coordinators start together: one wins, the token grows.
         self.coordinators["c"].kill()
@@ -224,3 +229,118 @@ class ControllerFailover(unittest.IsolatedAsyncioTestCase):
         out = os.environ.get("OPENAGENT_TEST_FAILOVER_RECEIPT")
         if out:
             Path(out).write_text(json.dumps(receipt, indent=1))
+
+    async def wait_for(self, path, seconds=30):
+        limit = time.monotonic() + seconds
+        while time.monotonic() < limit:
+            if path.exists():
+                return
+            await asyncio.sleep(0.1)
+        self.fail(f"{path} did not appear")
+
+    async def result(self, name, task, seconds=60):
+        limit = time.monotonic() + seconds
+        while time.monotonic() < limit:
+            answer = await self.ask(name, {"op": "result", "id": task})
+            if not answer.get("pending"):
+                return answer
+            await asyncio.sleep(0.25)
+        self.fail("the turn did not end")
+
+    def calls(self, name):
+        path = self.root / name / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def disk(self, name):
+        """The placement's files on node A (one placement in this test)."""
+        found = [path for path in (self.root / "node-a").rglob(name) if "disk" in path.parts]
+        return [path.read_text() for path in found]
+
+    async def test_a_command_held_before_delivery_has_no_effect_after_a_takeover(self):
+        receipt = {}
+        self.launch("a"), self.launch("b")
+        await self.ready("a", "b")
+        winners, states = await self.active_among(["a", "b"])
+        old, new = winners[0], ("b" if winners[0] == "a" else "a")
+        old_token = states[old]["token"]
+        self.assertEqual(await self.ask(old, {"op": "setup"}), {"ok": True})
+        first = await self.ask(old, {"op": "turn", "steps": [["write_file", {"path": "report.txt", "content": "kept"}]]})
+        self.assertEqual(first.get("status"), "success", first)
+
+        # 1. The active controller passes every local check for a mutating call,
+        # then stops just before writing it to the node.
+        held = await self.ask(old, {"op": "turn_async", "steps": [
+            ["shell_exec", {"command": "printf late >> late.txt # PAUSE_BEFORE_SEND"}]]})
+        await self.wait_for(self.root / old / "paused")
+        paused_at = time.monotonic()
+        # 2. Authority changes; the node confirms the new token and serves the new controller.
+        winners, states = await self.active_among([new])
+        new_token = states[new]["token"]
+        self.assertGreater(new_token, old_token)
+        served = await self.ask(new, {"op": "turn", "steps": [["read_text_file", {"path": "report.txt"}]]})
+        self.assertEqual(served["texts"], ["kept"], served)
+        # 3. The old controller resumes and delivers the held call: it has no effect.
+        self.coordinators[old].send_signal(signal.SIGCONT)
+        late = await self.result(old, held["id"])
+        self.assertNotEqual(late.get("status"), "success", late)
+        self.assertEqual(self.disk("late.txt"), [])
+        held_call = next(call for call in self.calls(old) if "PAUSE_BEFORE_SEND" in json.dumps(call["args"]))
+        self.assertEqual(held_call["fence"], old_token)
+        self.assertTrue(held_call["key"].startswith("oa1-"))
+        receipt["held_before_delivery"] = {"old_token": old_token, "new_token": new_token, "late_effect": "absent",
+                                           "held_result": late.get("error") or late.get("status"),
+                                           "takeover_seconds": round(time.monotonic() - paused_at, 2)}
+
+        # 4. A call in flight when its controller is lost: its outcome is unknown
+        # to the next controller, which reads it from the node and never runs it twice.
+        flight = await self.ask(new, {"op": "turn_async", "steps": [
+            ["shell_exec", {"command": "sleep 2; printf slow >> slow.txt"}]]})
+        for _ in range(100):
+            if any("slow.txt" in json.dumps(call["args"]) for call in self.calls(new)):
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.5)
+        self.coordinators[new].kill()
+        self.coordinators[new].wait()
+        key = next(call["key"] for call in self.calls(new) if "slow.txt" in json.dumps(call["args"]))
+        winners, states = await self.active_among([old], seconds=TTL * 4)
+        returned_token = states[old]["token"]
+        self.assertGreater(returned_token, new_token)  # the old controller returns with a new term
+        await asyncio.sleep(3)
+        outcome = await self.ask(old, {"op": "outcome", "key": key})
+        self.assertIn(outcome.get("state"), {"done", "indeterminate"}, outcome)
+        before = self.disk("slow.txt")
+        self.assertIn(before, [[], ["slow"]])
+        # Presenting the same call again with its key runs nothing more.
+        again = await self.ask(old, {"op": "replay_call", "key": key, "command": "sleep 2; printf slow >> slow.txt"})
+        self.assertEqual(self.disk("slow.txt"), before, again)
+        receipt["in_flight"] = {"outcome": outcome.get("state"), "effect": before, "replayed": "not executed again",
+                                "returned_token": returned_token}
+
+        # 5. Node A restarts normally (its placement stopped first, so its
+        # processes are proven ended): its recorded token survives; an order of
+        # an earlier controller is refused, the current one resumes the placement.
+        await self.nodes.send("node-a", {"op": "stop", "machine": first["machine"]})
+        for _ in range(100):
+            if self.nodes.outcomes("node-a") and self.nodes.outcomes("node-a")[-1].get("outcome") == "stopped":
+                break
+            await asyncio.sleep(0.05)
+        self.nodes.processes["node-a"].terminate()
+        self.nodes.processes["node-a"].wait(10)
+        self.nodes.boot("node-a")
+        self.nodes_file()
+        orders = [json.loads(line) for line in (self.root / "orders.jsonl").read_text().splitlines()]
+        earliest = next(order for order in orders if order.get("controller_token") == old_token)
+        await self.nodes.send("node-a", {"op": "replay", "order": earliest})
+        for _ in range(100):
+            if any(row.get("code") == "stale_controller" for row in self.nodes.outcomes("node-a")):
+                break
+            await asyncio.sleep(0.05)
+        self.assertIn("stale_controller", [row.get("code") for row in self.nodes.outcomes("node-a")])
+        # The coordinators learned the node's new order port.
+        resumed = await self.ask(old, {"op": "turn", "steps": [["read_text_file", {"path": "report.txt"}]]}, timeout=90)
+        receipt["node_restart"] = {"earlier_order": "stale_controller", "resumed": resumed.get("status")}
+        out = os.environ.get("OPENAGENT_TEST_FENCING_RECEIPT")
+        if out:
+            Path(out).write_text(json.dumps(receipt, indent=1))
+        self.assertEqual(resumed.get("status"), "success", resumed)

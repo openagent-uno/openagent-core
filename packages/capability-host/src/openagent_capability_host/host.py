@@ -1073,6 +1073,12 @@ class CapabilityHost:
     def _update_resource_ownership(self, server, args, principal, result):
         pass
 
+    async def outcome(self, principal: str | dict[str, Any], idempotency_key: str) -> dict[str, Any]:
+        """What the at-most-once ledger knows of a keyed call; never runs it."""
+        if not isinstance(idempotency_key, str) or not idempotency_key or len(idempotency_key) > 128:
+            raise HostError("invalid_request", "Invalid idempotency key")
+        return await self.idempotency.lookup(self._normalize_principal(principal), idempotency_key)
+
     def _normalize_principal(self, value):
         if isinstance(value, str) and value.strip():
             return value.strip()

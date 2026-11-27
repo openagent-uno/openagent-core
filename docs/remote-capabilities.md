@@ -873,10 +873,79 @@ await machines.start()                          # renews or takes the lease ever
 What it does not provide:
 
 - replication of the database itself;
-- fencing of nodes: a placement connected to a controller that lost its
-  lease keeps that connection until the controller closes it or the host's
-  node lease ends;
 - availability of archives beyond the store that holds them.
+
+#### Recipient fencing: the node refuses a superseded controller
+
+A controller's own checks cannot stop a command it already decided to send:
+paused after its last check and resumed after a takeover, it would still
+deliver it. The node therefore enforces the controller's lease token itself
+(`remote_computers.RECIPIENT_FENCING_CONTRACT`, 1 since this contract):
+
+- **Token in the order.** A controller with an authority puts its lease
+  token in every order (`PlacementOrder.controller_token`) and in every
+  request it sends on the placement's channel (`fence`). `to_wire()` omits
+  the field when there is no token, so orders of a controller without an
+  authority stay readable by earlier nodes; `from_wire()` ignores fields of
+  later releases.
+- **Persisted on the node, then confirmed.** `serve_placement` records the
+  token in the placement's `RecipientFence` (an exclusive file lock; written,
+  synced and renamed) before it connects. Its hello confirms it
+  (`recipient_fencing`, `fence`). A controller with an authority refuses a
+  node that does not confirm its token (`recipient_fencing_unsupported`,
+  `fence_unconfirmed`), and the placement is not used.
+- **The takeover boundary** is that record. From then on, an order or a
+  request with a lower token, or without a token, is refused before the host
+  sees it (`stale_controller`, `controller_token_required`). Each request is
+  handed to the host under a shared lock on the same record, so it is either
+  admitted before the boundary or refused after it. The earlier connection
+  is ended (`superseded`). The later placement takes the disk only once that
+  connection's host has stopped, waiting at most `TAKEOVER_WAIT_SECONDS`.
+  The machine, its disk and its generation stay the same.
+- **Commands in flight.** A request admitted before the boundary may still
+  complete. Its result is unknown to the next controller, never assumed:
+  - each call of a durable tool call carries an `idempotency_key` derived
+    from the run, the runtime's call id
+    (`runtime.current_tool_call_id()`), the placement and the tool;
+  - the node's capability host runs a mutation at most once per key and
+    returns the recorded result to a repeated request;
+  - `GuestTransport.outcome()` (guest request `outcome`) reports what the
+    node knows: `absent`, `executing`, `done` with its result, or
+    `indeterminate` (it may have run). Nothing is executed again
+    automatically.
+- **Restart of a node.** The record survives it. A replayed order of an
+  earlier controller is refused, and the current controller resumes the
+  same placement. A node process that died without stopping its placement
+  still keeps the placement closed: its processes cannot be proven stopped.
+- **Mixed versions:**
+
+  | Controller | Node | Result |
+  | --- | --- | --- |
+  | without an authority (standalone) | any | as before, no token |
+  | with an authority | without the contract | the order is not served |
+  | without a token | already fenced | refused, no downgrade |
+
+  A node without the outcome request answers `invalid_request`, and the
+  outcome stays unknown.
+
+This is at-most-once delivery of a keyed mutation per node ledger, plus
+refusal of superseded controllers. It is not exactly-once in general:
+
+- a command admitted before the boundary can finish after it;
+- a mutation without a key, or of a tool the host does not treat as
+  mutating, has no ledger entry;
+- effects outside the machine (a network request a command made) are not
+  undone or deduplicated.
+
+Regressions:
+
+- `tests/public/test_recipient_fencing.py`: the record, wire compatibility,
+  a delivered stale request refused with no effect, tokenless and stale
+  orders, at most once per key and the outcome, an unfenced node refused;
+- `tests/public/test_controller_failover.py`, second case: a command held
+  before delivery has no effect after a takeover; a command in flight while
+  its controller is lost is read back as `indeterminate` or `done` and never
+  run again; a node restart keeps the token.
 
 Regressions:
 

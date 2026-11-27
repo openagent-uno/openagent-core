@@ -49,6 +49,7 @@ _current_run: ContextVar[str | None] = ContextVar('openagent_run_id', default=No
 _current_module_generation: ContextVar[int | None] = ContextVar('openagent_module_generation', default=None)
 _current_capability_revision: ContextVar[int | None] = ContextVar('openagent_capability_revision', default=None)
 _current_provider_tool_call: ContextVar[str | None] = ContextVar('openagent_provider_tool_call', default=None)
+_current_tool_call: ContextVar[str | None] = ContextVar('openagent_tool_call', default=None)
 
 
 def current_execution_context() -> ExecutionContext | None:
@@ -69,6 +70,15 @@ def current_module_generation() -> int | None:
 
 def current_capability_revision() -> int | None:
     return _current_capability_revision.get()
+
+
+def current_tool_call_id() -> str | None:
+    """The runtime's durable identity of the tool call an executor is serving.
+
+    Set only for a call the run's store recorded (`begin_tool`): the same
+    run and call id name the same call if it has to be presented again. An
+    executor may derive an idempotency key from it; it authorizes nothing."""
+    return _current_tool_call.get()
 
 
 def current_provider_tool_call_id() -> str | None:

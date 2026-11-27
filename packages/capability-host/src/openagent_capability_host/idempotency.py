@@ -203,6 +203,30 @@ class IdempotencyLedger:
                 {"idempotency_key": key, "manual_reconciliation_required": True},
             )
 
+    async def lookup(self, principal: str, key: str) -> dict[str, Any]:
+        """What this ledger knows of one key, without claiming or changing it.
+
+        ``absent``: never claimed here (or expired); ``executing``: claimed and
+        its owner still renews it; ``done`` with its recorded result;
+        ``indeterminate``: it may have run and its result is unknown (marked
+        so, or its owner stopped renewing). Nothing is executed again."""
+        return await asyncio.to_thread(self._lookup_sync, principal, key)
+
+    def _lookup_sync(self, principal: str, key: str) -> dict[str, Any]:
+        now = time.time()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT state, result_json, lease_until, expires_at FROM idempotency WHERE principal=? AND idem_key=?",
+                (principal, key),
+            ).fetchone()
+        if row is None or (row["state"] == "done" and float(row["expires_at"]) <= now):
+            return {"state": "absent"}
+        if row["state"] == "done":
+            return {"state": "done", "result": json.loads(row["result_json"]) if row["result_json"] else None}
+        if row["state"] == "executing" and float(row["lease_until"] or 0) > now:
+            return {"state": "executing"}
+        return {"state": "indeterminate"}
+
     async def renew(self, principal: str, key: str) -> bool:
         return await asyncio.to_thread(self._renew_sync, principal, key)
 

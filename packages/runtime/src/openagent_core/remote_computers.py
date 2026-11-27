@@ -77,6 +77,9 @@ from .computer_tasks import ComputerConnection, ComputerExclusion
 # One frame carries a whole archive in this reference transport.
 MAX_FRAME = 32 * 1024 * 1024
 MAX_ARCHIVE = 24 * 1024 * 1024
+# How long a placement of a later controller waits for the earlier
+# connection's host to stop before it gives up.
+TAKEOVER_WAIT_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -94,9 +97,22 @@ class PlacementOrder:
     # same generation. The host must deliver it to that node; a node without
     # that disk refuses it instead of starting empty.
     resume: bool = False
+    # The issuing controller's lease token (`controller_store.ControllerAuthority`).
+    # A node persists the highest token it confirmed for this placement and
+    # refuses lower ones; None for a controller without an authority.
+    controller_token: int | None = None
 
     def to_wire(self) -> dict[str, Any]:
-        return asdict(self)
+        wire = asdict(self)
+        if wire["controller_token"] is None:
+            # Nodes from before the recipient fencing contract know no such field.
+            del wire["controller_token"]
+        return wire
+
+    @classmethod
+    def from_wire(cls, wire: dict[str, Any]) -> "PlacementOrder":
+        known = {name for name in cls.__dataclass_fields__}
+        return cls(**{key: value for key, value in wire.items() if key in known})
 
 
 class PlacementDispatcher(Protocol):
@@ -132,6 +148,80 @@ class PlacementDispatcher(Protocol):
 # to know whether a withdrawn permission ends channels already open; with an
 # older runtime (no constant) it does not.
 CHANNEL_AUTHORIZATION_CONTRACT = 1
+
+# Version of the recipient fencing contract: 1 means a node persists the
+# highest controller token it confirmed for a placement, confirms it in its
+# hello, refuses orders and requests with a lower token, and lets a higher one
+# take the placement over once the previous connection's host stopped.
+RECIPIENT_FENCING_CONTRACT = 1
+
+
+class StaleController(CapabilityUnavailable):
+    code = "stale_controller"
+
+
+class RecipientFence:
+    """A node's record of the highest controller token it confirmed for one placement.
+
+    `admit(token)` is the takeover boundary on the node: under an exclusive
+    lock it refuses a token below the recorded one and persists a higher one
+    (written, synced and renamed) before the node answers. `holding(token)`
+    keeps a shared lock while a request of that token is handed to the host,
+    so a request is either admitted before a later token was recorded or
+    refused after it, never in between.
+    """
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.file = self.directory / "controller.json"
+
+    @contextlib.contextmanager
+    def _locked(self, mode):
+        with (self.directory / "controller.lock").open("a+b") as lock:
+            fcntl.flock(lock, mode)
+            yield
+
+    def _read(self) -> int:
+        try:
+            value = json.loads(self.file.read_text())["token"]
+        except FileNotFoundError:
+            return 0
+        if type(value) is not int or value < 0:
+            raise CapabilityUnavailable("The node's controller fence record is unreadable")
+        return value
+
+    def current(self) -> int:
+        with self._locked(fcntl.LOCK_SH):
+            return self._read()
+
+    def admit(self, token: int) -> int:
+        if type(token) is not int or token < 1:
+            raise ValueError("A controller token is a positive integer")
+        with self._locked(fcntl.LOCK_EX):
+            recorded = self._read()
+            if token < recorded:
+                raise StaleController("A later controller holds this placement")
+            if token > recorded:
+                temporary = self.file.with_suffix(".tmp")
+                with temporary.open("w") as handle:
+                    handle.write(json.dumps({"token": token, "at": round(time.time(), 3)}))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, self.file)
+                directory = os.open(self.directory, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            return token
+
+    @contextlib.contextmanager
+    def holding(self, token: int):
+        with self._locked(fcntl.LOCK_SH):
+            if token < self._read():
+                raise StaleController("A later controller holds this placement")
+            yield
 
 
 def order_mac(secret: str, allocation: str, machine: str, generation: int) -> str:
@@ -398,6 +488,8 @@ class _NoLock:
 class _Machine:
     def __init__(self, channel, generation, allocation, order=None):
         self.channel, self.generation, self.allocation, self.order = channel, generation, allocation, order
+        # The token every request carries, confirmed by the node in its hello.
+        self.fence = None if order is None else order.controller_token
         # When the host last confirmed this placement may keep serving.
         self.confirmed = time.monotonic()
 
@@ -486,6 +578,15 @@ class RemoteComputers(GuestTransport):
     def _require_active(self):
         if not self.active:
             raise CapabilityUnavailable("This computer controller is not the active one")
+
+    def _token(self):
+        """The lease token orders carry; None without an authority (one controller, as before)."""
+        if self.authority is None:
+            return None
+        token = self.authority.token
+        if token is None:
+            raise CapabilityUnavailable("This computer controller is not the active one")
+        return token
 
     def _authority_changed(self, active):
         if not active:
@@ -592,11 +693,11 @@ class RemoteComputers(GuestTransport):
         if writer is not None and writer["machine"] == machine_id and (stale_generation is None or writer["generation"] > stale_generation):
             # Its unsealed writes exist only on its node: resume there.
             order = PlacementOrder(allocation.key, machine_id, writer["generation"], self.address, secrets.token_hex(32),
-                                   None, self._targets.get(machine_id), resume=True)
+                                   None, self._targets.get(machine_id), resume=True, controller_token=self._token())
         else:
             generation = max(state["floor"], stale_generation or 0) + 1
             order = PlacementOrder(allocation.key, machine_id, generation, self.address, secrets.token_hex(32),
-                                   state["latest"], self._targets.get(machine_id))
+                                   state["latest"], self._targets.get(machine_id), controller_token=self._token())
         ready = asyncio.get_running_loop().create_future()
         self._orders[machine_id] = (order, ready)
         try:
@@ -618,7 +719,7 @@ class RemoteComputers(GuestTransport):
             return await self._fence(allocation, transfer)
         try:
             async with asyncio.timeout(self.seal_seconds):
-                sealed = await machine.channel.request({"type": "seal"})
+                sealed = await machine.channel.request(_fenced({"type": "seal"}, machine.fence))
         except (TimeoutError, CapabilityUnavailable, ConnectionError):
             # Connected but not answering (partitioned or hung): not proven stopped.
             machine.channel.proc.kill()
@@ -692,6 +793,16 @@ class RemoteComputers(GuestTransport):
         if (order.allocation, order.generation) != (allocation, generation) or not hmac.compare_digest(
                 order_mac(order.secret, allocation, machine_id, generation), str(hello.get("mac", ""))):
             return await refuse("unauthenticated", detail)
+        if order.controller_token is not None:
+            # The node must confirm it recorded this controller's token before
+            # serving it; a node without the contract cannot be fenced and is
+            # not used by a controller that can be taken over.
+            if not isinstance(hello.get("recipient_fencing"), int) or hello["recipient_fencing"] < RECIPIENT_FENCING_CONTRACT:
+                if not ready.done():
+                    ready.set_exception(CapabilityUnavailable("The node does not support recipient fencing"))
+                return await refuse("recipient_fencing_unsupported", detail)
+            if hello.get("fence") != order.controller_token:
+                return await refuse("fence_unconfirmed", detail)
         authenticate = getattr(self.dispatcher, "authenticate", None)
         if callable(authenticate):
             tls = writer.get_extra_info("ssl_object")
@@ -728,7 +839,7 @@ class RemoteComputers(GuestTransport):
         self._machines[machine_id] = machine
         try:
             # The node answers only after it restored its disk and holds it.
-            await channel.request({"type": "catalog"})
+            await channel.request(_fenced({"type": "catalog"}, machine.fence))
         except Exception as exc:
             channel.proc.kill()
             if not ready.done():
@@ -736,6 +847,11 @@ class RemoteComputers(GuestTransport):
             return
         if not ready.done():
             ready.set_result(machine)
+
+
+def _fenced(body, token):
+    """A request carrying the controller's token, when it has one."""
+    return body if token is None else {**body, "fence": token}
 
 
 def _loopback(host):
@@ -773,12 +889,12 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
     """
     from openagent_capability_host.stdio import serve
 
-    from .computer_volumes import LocalVolume
+    from .computer_volumes import LocalVolume, VolumeBusy
 
     order = dict(order)
     # The host's proof of this node's identity for the order, presented as is.
     attestation = order.pop("attestation", None)
-    order = PlacementOrder(**order)
+    order = PlacementOrder.from_wire(order)
     home = Path(home)
     root = home / "placements" / hashlib.sha256(order.allocation.encode()).hexdigest()[:32] / f"{order.machine_id}-{order.generation}"
     disk, fence, state = root / "disk", root / "fence", root / "state"
@@ -786,6 +902,17 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
         return {"outcome": "refused", "code": "no_disk"}
     for directory in (disk, fence, state):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # The takeover boundary on this node: the controller's token is recorded
+    # (or refused as stale) before anything is sent to that controller.
+    recipient, token = RecipientFence(fence), order.controller_token
+    try:
+        if token is not None:
+            await asyncio.to_thread(recipient.admit, token)
+        elif await asyncio.to_thread(recipient.current) > 0:
+            # Fenced once, never again without a token: no downgrade.
+            return {"outcome": "refused", "code": "controller_token_required"}
+    except StaleController:
+        return {"outcome": "refused", "code": "stale_controller"}
     host_name, port = order.controller.rsplit(":", 1)
     if ssl is None:
         if not plaintext or not _loopback(host_name):
@@ -801,7 +928,9 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
     try:
         writer.write((json.dumps({"type": "hello", "allocation": order.allocation, "machine": order.machine_id,
                                   "generation": order.generation, "attestation": attestation,
-                                  "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation)})
+                                  "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation),
+                                  # This node's confirmation of the token it recorded.
+                                  "recipient_fencing": RECIPIENT_FENCING_CONTRACT, "fence": token})
                       + "\n").encode())
         try:
             await writer.drain()
@@ -815,8 +944,20 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
         if welcome.get("archive"):
             await asyncio.to_thread(restore_archive, base64.b64decode(welcome["archive"]), welcome["restore"], disk)
         # This node's own fence: one writer process for this placement's disk.
-        claim = await asyncio.to_thread(LocalVolume(fence, order.allocation).claim, order.machine_id, order.generation,
-                                        contained=False, resume=order.resume)
+        # A later controller's placement waits for the earlier connection's
+        # host to stop (it does once it sees the recorded token).
+        waited_until = time.monotonic() + TAKEOVER_WAIT_SECONDS
+        while True:
+            try:
+                claim = await asyncio.to_thread(LocalVolume(fence, order.allocation).claim, order.machine_id, order.generation,
+                                                contained=False, resume=order.resume)
+                break
+            except VolumeBusy:
+                if token is None or time.monotonic() > waited_until:
+                    raise
+                if await asyncio.to_thread(recipient.current) > token:
+                    return {"outcome": "superseded"}
+                await asyncio.sleep(0.2)
         try:
             host = await build_host(disk, state)
         except BaseException:
@@ -826,23 +967,64 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
             raise
         inner = asyncio.StreamReader(limit=MAX_FRAME)
         serving = asyncio.create_task(serve(host, inner, writer))
-        sealed = None
+        sealed, superseded = None, False
+
+        async def watch():
+            # A later controller's token was recorded: end this connection, so
+            # its host stops and the later placement can take the disk.
+            nonlocal superseded
+            while True:
+                await asyncio.sleep(0.2)
+                if await asyncio.to_thread(recipient.current) > token:
+                    superseded = True
+                    writer.close()
+                    return
+
+        watcher = asyncio.create_task(watch()) if token is not None else None
         try:
-            while line := await reader.readline():
+            while True:
+                try:
+                    line = await reader.readline()
+                except (ConnectionError, _ssl.SSLError):
+                    break
+                if not line:
+                    break
                 try:
                     request = json.loads(line)
                 except ValueError:
                     continue
+                if token is not None:
+                    try:
+                        with recipient.holding(token):
+                            if request.get("fence") != token:
+                                raise StaleController("The request does not carry this placement's controller token")
+                            if request.get("type") != "seal":
+                                inner.feed_data(line)
+                    except StaleController:
+                        # Refused before the host saw it: nothing ran.
+                        superseded = True
+                        with contextlib.suppress(Exception):
+                            writer.write((json.dumps({"type": "response", "id": request.get("id"), "ok": False,
+                                                      "error": {"code": "stale_controller",
+                                                                "message": "A later controller holds this placement"}})
+                                          + "\n").encode())
+                            await writer.drain()
+                        break
                 if request.get("type") == "seal":
                     sealed = request.get("id")
                     break
-                inner.feed_data(line)
+                if token is None:
+                    inner.feed_data(line)
         finally:
+            if watcher is not None:
+                watcher.cancel()
             inner.feed_eof()
             await asyncio.gather(serving, return_exceptions=True)
             await host.close()
             # Every process the providers started has ended with the host.
             claim.stop()
+        if superseded:
+            return {"outcome": "superseded"}
         if sealed is None:
             return {"outcome": "disconnected"}
         data = await asyncio.to_thread(archive_directory, disk)

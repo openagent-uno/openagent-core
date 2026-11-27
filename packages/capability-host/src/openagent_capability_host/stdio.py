@@ -6,6 +6,14 @@ Each request is one JSON line with a string `id` and a `type`:
 - `call` runs `server`/`tool` with `args` for `principal`, forwarding the
   optional `ceiling` and `control_epoch` that the trusted gateway admitted.
 - `read_resource` reads `uri` of `server` for `principal`.
+- `outcome` reports what the host's at-most-once ledger knows of
+  `idempotency_key` for `principal` (`absent`, `executing`, `done` with its
+  result, `indeterminate`), without running anything.
+
+A `call` may carry `idempotency_key`: a key that stays the same when the
+caller presents the same call again (after a lost connection or a change of
+controller). The host then runs a mutation at most once for that key and
+returns the recorded result to a repeated request.
 - `cancel` cancels the running request named by `target`. It has no answer.
 
 Each answer is `{"type": "response", "id": ..., "ok": true, "result": ...}`
@@ -36,6 +44,14 @@ def _frame(rid, value=None, error=None) -> bytes:
     return (json.dumps(body, separators=(",", ":"), sort_keys=True) + "\n").encode()
 
 
+def _key(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or len(value) > 128:
+        raise HostError("invalid_request", "Invalid idempotency key")
+    return value
+
+
 async def _run(host, request: dict[str, Any]) -> Any:
     kind = request.get("type")
     if kind == "catalog":
@@ -47,10 +63,16 @@ async def _run(host, request: dict[str, Any]) -> Any:
             request.get("args"),
             principal=request.get("principal"),
             call_id=request["id"],
+            idempotency_key=_key(request.get("idempotency_key")),
             ceiling=request.get("ceiling"),
             control_epoch=request.get("control_epoch"),
         )
         return result.to_wire()
+    if kind == "outcome":
+        key = _key(request.get("idempotency_key"))
+        if key is None:
+            raise HostError("invalid_request", "An idempotency key is required")
+        return await host.outcome(request.get("principal"), key)
     if kind == "read_resource":
         return await host.read_resource(
             request.get("server"), request.get("uri"), principal=request.get("principal"), call_id=request["id"]
