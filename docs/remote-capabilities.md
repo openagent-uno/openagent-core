@@ -466,13 +466,14 @@ async def exclude(self, allocation, transfer) -> ComputerExclusion: ...
 async def place(self, allocation, transfer) -> str: ...
 ```
 
-`exclude` returns `ComputerExclusion(kind, evidence_sha256)` once the previous
+`exclude` returns `ComputerExclusion(kind, evidence_sha256, epoch=0)` once the previous
 placement cannot write. Use `fenced` when the storage and network authority
 excluded the previous writer without its cooperation. Use `stopped` when the
 host observed the machine stopped and sealed its volume, as in a planned move.
 The digest identifies evidence that the host retains. While exclusion is not
-proven, `exclude` raises. `place` prepares the machine of the next placement
-and returns its identity.
+proven, `exclude` raises. `epoch` is the highest admission epoch the storage
+side has recorded; activation always lands above it. `place` prepares the
+machine of the next placement and returns its identity.
 
 ```python
 done = await broker.transfer(context, task, "move-2026-11-26-a", target="pool-b")
@@ -490,8 +491,8 @@ three durable steps.
 2. **Receive the proof.** The broker calls `exclude` outside any transaction
    and stores the returned kind and digest.
 3. **Activate.** The broker calls `place`, then a second compare-and-set
-   records the new machine and reopens the computer as `offline` at the next
-   epoch. A regular `attach` brings it online with fresh leases.
+   records the new machine and reopens the computer as `offline` at an
+   epoch above both the fence and the proof's `epoch`. A regular `attach` brings it online with fresh leases.
 
 Repeat the same ID after a lost response, a failed hook or a coordinator
 restart. The call resumes at the recorded step and returns the same completed
@@ -522,6 +523,65 @@ and reserves it again on attach, as it does for suspension. Moving between
 pools is not supported by `SqlComputerCapacity`. The Lima reference provider
 manages one hypervisor and does not implement the two methods; `transfer`
 fails for it before changing anything.
+
+#### A volume fence that outlives the authority database
+
+`openagent_core.computer_volumes` provides the storage side for machines
+whose volume sits on a local POSIX filesystem. `LocalVolume(directory,
+allocation)` keeps a record next to the volume: the one writer machine and
+generation, the generation floor, the highest admission epoch, retired
+placements, the admitted successor and every transfer's proof.
+
+- A machine process calls `claim(machine_id, generation)` before writing
+  and keeps the returned claim open. The claim is an exclusive `flock` that
+  the kernel releases only when every process holding it has exited. A
+  retired placement, a generation at or below the floor, any machine other
+  than the admitted successor, a sealed volume and a second live writer are
+  refused.
+- `exclude(transfer)` succeeds only by taking that lock, so a writer that
+  is alive, hung or partitioned keeps the transfer in `fencing`. It retires
+  both the transfer's source and any writer the record names, which covers
+  an authority that lost track of the current writer.
+- `admit(transfer, machine_id)` names the only machine that may claim next.
+  `attest(machine_id, generation, admission_epoch)` refuses a connection to
+  anything but the live recorded writer, and refuses an epoch below one it
+  already recorded. `seal()` refuses every later claim.
+
+`VolumeFencedProvider(machines, root)` wraps a machine provider with one
+such volume per allocation. It supplies `exclude`, calls `admit` after the
+inner `place`, attests every `connection_at` and seals the volume in
+`fence` before the inner provider stops the machine. The inner provider
+boots machines and names successors; it never decides who may write.
+
+Restoring the authority database to an earlier point, or losing it,
+changes nothing on the storage side:
+
+- A restored row that names a retired machine cannot bring it back; the
+  machine's claim is refused, so `attach` fails. Repeating the same transfer
+  ID finds the stored proof and successor and activates above every epoch
+  the volume saw. A new transfer ID first has to exclude the current writer.
+- An empty database provisions the same allocation again, but its first
+  machine cannot claim the volume, and a recovery transfer fails with
+  `VolumeBusy` while the old writer runs. Once it has stopped, the transfer
+  retires it and continues above every recorded epoch.
+- A revoked computer stays sealed for every later authority.
+
+A restored row may still list the previous lease as current until it
+expires. Its machine cannot write, because its process is gone and cannot
+claim again. Input control epochs live in `oa_computer_control` and are
+restored with it. A capability host that already recorded a higher control
+epoch keeps refusing changes as `stale_control`, which fails closed, until
+the computer moves to a placement with a fresh capability host. That path
+is derived from the code and not yet qualified.
+
+The guarantee is exactly as strong as `flock` on the filesystem that holds
+the fence directory. A local disk qualifies. A network filesystem without
+reliable locks, a block device attached to several hosts, a cloud volume
+or a remote hypervisor does not: there, the host's own storage authority
+must implement `exclude` and keep `exclude` raising while it cannot prove
+the previous writer gone. `tests/public/test_computer_volume_fence.py`
+moves a computer between real machine processes that share one fenced
+directory, through `TaskComputerBroker.transfer` and `attach`.
 
 ### Compatibility of the ownership candidate
 
@@ -563,10 +623,14 @@ naming an owner, granting access or moving a computer.
   tenant. There is no cross-tenant grant.
 
 Not included: a session listing of who is currently connected, re-keying an
-existing computer to a new owner, capacity transfer between pools, and
-renewal of epochs after a database is restored to an earlier point in time.
-After such a restore, a host should revoke or reattach its computers before
-serving them.
+existing computer to a new owner and capacity transfer between pools. After
+the authority database is restored to an earlier point, only a provider
+whose storage keeps its own record, such as `VolumeFencedProvider`, keeps
+superseded writers and epochs out. With any other provider, a host should
+revoke or move its computers before serving them.
+`oa_computer_transfer` gained `exclusion_epoch` during this candidate; a
+database created by an earlier build of the same candidate must be
+recreated.
 
 `tests/public/test_computer_ownership.py` covers the broker on SQLite and,
 with `OPENAGENT_TEST_POSTGRES_URL`, on PostgreSQL.

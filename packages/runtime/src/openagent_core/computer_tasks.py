@@ -86,6 +86,7 @@ transfers = sa.Table(
     sa.Column("source_generation", sa.BigInteger),
     sa.Column("exclusion", sa.String(16)),
     sa.Column("evidence_sha256", sa.String(64)),
+    sa.Column("exclusion_epoch", sa.BigInteger),
     sa.Column("machine_id", sa.String(256)),
 )
 # Who currently directs a computer shared by several principals and turns. The
@@ -329,16 +330,24 @@ class ComputerExclusion:
     `fenced` means the storage and network authority excluded the previous
     writer without its cooperation. `stopped` means the host observed the
     machine stopped and sealed its volume, as in a planned move.
+
+    `epoch` is the highest admission epoch the storage side recorded for
+    this computer. It outlives the authority database, so after that database
+    is restored to an earlier point or lost, the next placement is activated
+    above every epoch already issued instead of reusing one.
     """
 
     kind: str
     evidence_sha256: str
+    epoch: int = 0
 
     def __post_init__(self):
         if self.kind not in {"fenced", "stopped"}:
             raise ValueError("Unknown exclusion proof")
         if not isinstance(self.evidence_sha256, str) or not _SHA256.fullmatch(self.evidence_sha256):
             raise ValueError("An exclusion proof requires the SHA-256 of its retained evidence")
+        if type(self.epoch) is not int or not 0 <= self.epoch < 2**62:
+            raise ValueError("An exclusion epoch must be a non-negative integer")
 
 
 @dataclass(frozen=True)
@@ -370,7 +379,9 @@ def _access(row):
 def _move(record):
     proof = None
     if record["exclusion"] is not None:
-        proof = ComputerExclusion(record["exclusion"], record["evidence_sha256"])
+        proof = ComputerExclusion(
+            record["exclusion"], record["evidence_sha256"], record["exclusion_epoch"] or 0
+        )
     return ComputerTransfer(
         record["allocation"],
         record["transfer"],
@@ -1193,7 +1204,12 @@ class TaskComputerBroker:
                         transfers.c.transfer == transfer_id,
                         transfers.c.state == "fencing",
                     )
-                    .values(state="excluded", exclusion=proof.kind, evidence_sha256=proof.evidence_sha256)
+                    .values(
+                        state="excluded",
+                        exclusion=proof.kind,
+                        evidence_sha256=proof.evidence_sha256,
+                        exclusion_epoch=proof.epoch,
+                    )
                 )
                 await self._permit(context, allocation, "computer.transfer", base=base, con=con)
             record = await self._transfer(key, transfer_id)
@@ -1205,6 +1221,8 @@ class TaskComputerBroker:
                 async with self.engine.begin() as con:
                     # The next enrollment is new. The previous generation stays
                     # recorded as the floor that no later connection may reuse.
+                    # Activation also passes every epoch the storage side saw,
+                    # which matters after this database was restored or lost.
                     moved = await con.execute(
                         tasks.update()
                         .where(
@@ -1214,7 +1232,7 @@ class TaskComputerBroker:
                         )
                         .values(
                             state="offline",
-                            epoch=tasks.c.epoch + 1,
+                            epoch=max(record["epoch"], record["exclusion_epoch"] or 0) + 1,
                             machine_id=machine,
                             host_id=None,
                             expires_at=None,
