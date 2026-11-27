@@ -83,6 +83,24 @@ volume_records = sa.Table(
     sa.Column("version", sa.BigInteger, nullable=False),
     sa.Column("token", sa.BigInteger, nullable=False),
 )
+# The one scope this database (schema) belongs to. Records, archives and the
+# broker's tables carry no scope of their own: a schema serves exactly one
+# controller scope, bound on first use and checked before any access.
+scope_identity = sa.Table(
+    "oa_controller_scope",
+    schema,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("scope", sa.String(200), nullable=False),
+    sa.Column("bound_at", sa.Float, nullable=False),
+)
+migrations = sa.Table(
+    "oa_controller_migration",
+    schema,
+    sa.Column("name", sa.String(200), primary_key=True),
+    sa.Column("source_digest", sa.String(64), nullable=False),
+    sa.Column("rows", sa.BigInteger, nullable=False),
+    sa.Column("completed_at", sa.Float, nullable=False),
+)
 volume_archives = sa.Table(
     "oa_volume_archive",
     schema,
@@ -102,6 +120,25 @@ class VolumeUnavailable(CapabilityUnavailable):
     code = "volume_unavailable"
 
 
+class ScopeMismatch(CapabilityUnavailable):
+    """This database already belongs to another controller scope."""
+
+    code = "controller_scope_mismatch"
+
+
+class MigrationConflict(CapabilityUnavailable):
+    """The earlier state cannot be copied as is; nothing more was written.
+
+    `details` names what differs (an unreadable record, a record or table the
+    target already holds differently, a source changed after its copy)."""
+
+    code = "controller_migration_conflict"
+
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
+
+
 def default_record(allocation: str) -> dict[str, Any]:
     return {"allocation": allocation, "floor": 0, "epoch": 0, "writer": None, "admitted": None,
             "retired": [], "latest": None, "archives": {}, "transfers": {}, "revoked": False}
@@ -111,12 +148,30 @@ def _untouched(record: dict[str, Any]) -> bool:
     return record == default_record(record.get("allocation"))
 
 
-def initialize(engine) -> None:
-    """Create the tables once; concurrent controllers serialize the DDL."""
+def initialize(engine, scope: str) -> None:
+    """Create the tables once and bind this database to `scope`, or refuse.
+
+    Concurrent controllers serialize the DDL. A database bound to another
+    scope, or holding another scope's lease without a binding, raises
+    `ScopeMismatch` before anything else is read or written."""
+    if not isinstance(scope, str) or not scope or len(scope.encode()) > 200:
+        raise ValueError("Invalid controller scope")
     with engine.begin() as con:
         if con.dialect.name == "postgresql":
             con.execute(sa.text("SELECT pg_advisory_xact_lock(689358472606998102)"))
         schema.create_all(con)
+        bound = con.execute(sa.select(scope_identity.c.scope).where(scope_identity.c.id == 1)).scalar()
+        if bound is None:
+            others = con.execute(sa.select(leases.c.scope).where(leases.c.scope != scope).limit(1)).scalar()
+            if others is not None:
+                raise ScopeMismatch("This database holds another controller scope's lease")
+            con.execute(scope_identity.insert().values(id=1, scope=scope, bound_at=time.time()))
+        elif bound != scope:
+            raise ScopeMismatch("This database belongs to another controller scope")
+
+
+def _bound(con, scope) -> bool:
+    return con.execute(sa.select(scope_identity.c.scope).where(scope_identity.c.id == 1)).scalar() == scope
 
 
 def _database_now(con) -> float:
@@ -186,6 +241,9 @@ class ControllerAuthority:
         started = self.clock()
         try:
             with self.engine.begin() as con:
+                if not _bound(con, self.scope):
+                    self._lose("scope_mismatch")
+                    return False
                 _insert_ignore(con, leases, {"scope": self.scope, "holder": "", "token": 0, "endpoint": None,
                                              "expires_at": 0.0, "acquired_at": 0.0})
                 row = _locked(con, sa.select(leases).where(leases.c.scope == self.scope))
@@ -314,10 +372,26 @@ class FileVolumeStore:
     def has_archive(self, allocation, sha256: str) -> bool:
         return (self._dir(allocation, create=False) / "archives" / sha256).is_file()
 
-    def allocations(self) -> Iterator[str]:
+    def records(self) -> Iterator[tuple[str, dict[str, Any] | None, Path]]:
+        """Each stored record, one at a time: (allocation, record, file).
+
+        An unreadable record yields (None, None, file): never skipped silently."""
         for file in sorted(self.root.glob("*/record.json")):
-            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-                yield json.loads(file.read_text())["allocation"]
+            try:
+                record = json.loads(file.read_text())
+                allocation = record["allocation"]
+                if not isinstance(allocation, str) or not isinstance(record, dict) or \
+                        file.parent.name != hashlib.sha256(allocation.encode()).hexdigest()[:32]:
+                    raise ValueError
+            except (OSError, ValueError, KeyError, TypeError):
+                yield None, None, file
+                continue
+            yield allocation, record, file
+
+    def allocations(self) -> Iterator[str]:
+        for allocation, _, _ in self.records():
+            if allocation is not None:
+                yield allocation
 
 
 class SqlVolumeStore:
@@ -384,42 +458,123 @@ class SqlVolumeStore:
                 volume_archives.c.allocation == allocation, volume_archives.c.sha256 == sha256)).scalar_one() > 0
 
 
-def migrate_volumes(source: FileVolumeStore, target: SqlVolumeStore) -> list[str]:
-    """Copy each record of `source` that `target` does not have yet, archives first.
+def _canonical(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
 
-    Run once by the active controller before it serves; idempotent, and the
-    source is left as it was. Returns the allocations copied."""
-    copied = []
-    for allocation in source.allocations():
+
+def _marker(con, name):
+    return con.execute(sa.select(migrations).where(migrations.c.name == name)).first()
+
+
+def migrate_volumes(source: FileVolumeStore, target: SqlVolumeStore, *, name: str = "volumes") -> dict[str, Any]:
+    """Copy an earlier controller's volume records and archives into `target`, once.
+
+    Run by the active controller before it serves. The source is read one
+    record at a time and never changed. It stops with `MigrationConflict`,
+    before writing anything more, on an unreadable record, an archive whose
+    bytes do not match its name, or a record the target already holds
+    differently. A retry recognizes a copy already completed (a marker keeps
+    the source's digest) and refuses a source changed since. Returns
+    ``{"state": "copied" | "already_complete", "records", "archives"}``."""
+    unreadable, digest = [], hashlib.sha256()
+    names = []
+    for allocation, record, file in source.records():
+        if allocation is None:
+            unreadable.append(str(file))
+            continue
+        names.append(allocation)
+        digest.update(_canonical([allocation, record]))
+    if unreadable:
+        raise MigrationConflict("Some earlier volume records are unreadable", unreadable=unreadable)
+    source_digest = digest.hexdigest()
+    with target.engine.connect() as con:
+        done = _marker(con, name)
+    if done is not None:
+        if done.source_digest != source_digest:
+            raise MigrationConflict("The earlier volume records changed after they were copied", marker=name)
+        return {"state": "already_complete", "records": done.rows, "archives": 0}
+    archives = 0
+    for allocation in names:
         with source.record(allocation) as (original, _):
             original = json.loads(json.dumps(original))
         for sha256 in original.get("archives", {}):
-            if not target.archives.has_archive(allocation, sha256):
-                target.archives.write_archive(allocation, sha256, source.read_archive(allocation, sha256))
+            data = source.read_archive(allocation, sha256)
+            if hashlib.sha256(data).hexdigest() != sha256:
+                raise MigrationConflict("An earlier archive does not match its digest", allocation=allocation, archive=sha256)
+            if target.archives.has_archive(allocation, sha256):
+                if hashlib.sha256(target.archives.read_archive(allocation, sha256)).hexdigest() != sha256:
+                    raise MigrationConflict("The target holds a different archive under this digest", allocation=allocation,
+                                            archive=sha256)
+                continue
+            target.archives.write_archive(allocation, sha256, data)
+            archives += 1
+            del data
         with target.record(allocation) as (record, save):
             if _untouched(record):
                 record.clear()
                 record.update(original)
                 save()
-                copied.append(allocation)
-    return copied
+            elif record != original:
+                raise MigrationConflict("The target already holds this computer's record differently", allocation=allocation)
+    with target.engine.begin() as con:
+        if target.authority is not None:
+            target.authority.check(con)
+        con.execute(migrations.insert().values(name=name, source_digest=source_digest, rows=len(names), completed_at=time.time()))
+    return {"state": "copied", "records": len(names), "archives": archives}
 
 
-async def migrate_tables(source, target, tables) -> dict[str, int]:
-    """Copy `tables` (SQLAlchemy tables) from the `source` engine into the `target` engine.
+async def _table_digest(con, table, batch):
+    order = list(table.primary_key.columns) or list(table.columns)
+    digest, rows = hashlib.sha256(), 0
+    result = await con.stream(sa.select(table).order_by(*order).execution_options(yield_per=batch))
+    async for partition in result.partitions(batch):
+        for row in partition:
+            digest.update(_canonical(dict(row._mapping)))
+            rows += 1
+    return digest.hexdigest(), rows
 
-    Only into empty target tables: a target that already holds state is never
-    overwritten. Both are async engines; the target must already have the
-    tables. Returns the rows copied per table."""
-    counts = {}
-    async with source.connect() as reading:
-        rows = {table.name: [dict(row._mapping) for row in await reading.execute(sa.select(table))] for table in tables}
-    async with target.begin() as con:
-        for table in tables:
+
+async def migrate_tables(source, target, tables, *, name: str = "tables", batch: int = 500) -> dict[str, dict[str, Any]]:
+    """Copy `tables` from the `source` engine into the `target` engine, once, in batches.
+
+    Both are async engines and the target already has the tables (and this
+    module's tables). Rows are streamed in batches of `batch`: memory stays
+    bounded whatever the size. Per table: into an empty target table the rows
+    are copied and their digest checked; a non-empty target table that holds
+    exactly the source rows is a copy already made; anything else raises
+    `MigrationConflict` and writes nothing more. A marker per table keeps
+    the source's digest: a retry recognizes a completed copy, and a source
+    changed since is a conflict. The source is never changed."""
+    report = {}
+    for table in tables:
+        marker = f"{name}:{table.name}"
+        async with source.connect() as reading:
+            source_digest, source_rows = await _table_digest(reading, table, batch)
+        async with target.connect() as checking:
+            done = (await checking.execute(sa.select(migrations).where(migrations.c.name == marker))).first()
+        if done is not None:
+            if done.source_digest != source_digest:
+                raise MigrationConflict("An earlier table changed after it was copied", table=table.name)
+            report[table.name] = {"state": "already_complete", "rows": done.rows}
+            continue
+        async with target.begin() as con:
             present = (await con.execute(sa.select(sa.func.count()).select_from(table))).scalar_one()
-            if present or not rows[table.name]:
-                counts[table.name] = 0
-                continue
-            await con.execute(table.insert(), rows[table.name])
-            counts[table.name] = len(rows[table.name])
-    return counts
+            if present:
+                target_digest, target_rows = await _table_digest(con, table, batch)
+                if target_digest != source_digest:
+                    raise MigrationConflict("The target table already holds other rows", table=table.name,
+                                            source_rows=source_rows, target_rows=target_rows)
+                state = "already_complete"
+            else:
+                async with source.connect() as reading:
+                    result = await reading.stream(sa.select(table).execution_options(yield_per=batch))
+                    async for partition in result.partitions(batch):
+                        await con.execute(table.insert(), [dict(row._mapping) for row in partition])
+                target_digest, _ = await _table_digest(con, table, batch)
+                if target_digest != source_digest:
+                    raise MigrationConflict("The copied rows do not match the source", table=table.name)
+                state = "copied"
+            await con.execute(migrations.insert().values(name=marker, source_digest=source_digest, rows=source_rows,
+                                                         completed_at=time.time()))
+        report[table.name] = {"state": state, "rows": source_rows}
+    return report

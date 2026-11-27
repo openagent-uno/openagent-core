@@ -104,7 +104,7 @@ async def main(home: Path, config: dict):
     inject_faults(home)
     (home / "controller").mkdir(mode=0o700, exist_ok=True)
     engine = sa.create_engine(config["url"], poolclass=sa.pool.NullPool)
-    initialize(engine)
+    initialize(engine, config["scope"])
     authority = ControllerAuthority(engine, config["scope"], config["holder"], ttl=config["ttl"], margin=config["margin"])
     volumes = SealedVolumes(SqlVolumeStore(engine, authority))
     machines = RemoteComputers(home / "controller", Dispatcher(config["nodes"], config["assignments"]), plaintext=True,

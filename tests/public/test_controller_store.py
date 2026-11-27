@@ -21,6 +21,8 @@ from openagent_core.controller_store import (
     CONTROLLER_STORE_CONTRACT,
     ControllerAuthority,
     FileVolumeStore,
+    MigrationConflict,
+    ScopeMismatch,
     SqlVolumeStore,
     StaleAuthority,
     initialize,
@@ -53,7 +55,7 @@ class Cases:
 
     def setUp(self):
         self.scope = "installation-1/agent-" + uuid.uuid4().hex[:8]
-        initialize(self.engine())
+        initialize(self.engine(), self.scope)
 
     def expire(self, authority):
         """End `authority`'s lease in the database, as its expiry would."""
@@ -173,8 +175,8 @@ class Cases:
         a = self.authority("a")
         self.assertTrue(a.acquire())
         target = SqlVolumeStore(self.engine(), a)
-        self.assertEqual(sorted(migrate_volumes(FileVolumeStore(root / "volumes"), target)), ["desk", "other"])
-        self.assertEqual(migrate_volumes(FileVolumeStore(root / "volumes"), target), [])
+        self.assertEqual(migrate_volumes(FileVolumeStore(root / "volumes"), target), {"state": "copied", "records": 2, "archives": 1})
+        self.assertEqual(migrate_volumes(FileVolumeStore(root / "volumes"), target)["state"], "already_complete")
         moved = SealedVolumes(target)
         self.assertEqual(moved.state("desk"), local.state("desk"))
         self.assertEqual(moved.state("other")["writer"], {"machine": "machine-9", "generation": 3})
@@ -210,7 +212,7 @@ class Cases:
 
         asyncio.run(scenario())
 
-    def test_tables_are_copied_only_into_empty_targets(self):
+    def test_tables_are_copied_once_in_batches_and_conflicts_stop(self):
         from sqlalchemy.ext.asyncio import create_async_engine
 
         async def scenario():
@@ -222,18 +224,108 @@ class Cases:
             for engine in (source, target):
                 async with engine.begin() as con:
                     await con.run_sync(table.metadata.create_all)
+            rows = [{"id": index, "value": f"row {index}"} for index in range(1, 1201)]
             async with source.begin() as con:
-                await con.execute(table.insert(), [{"id": 1, "value": "a"}, {"id": 2, "value": "b"}])
-            self.assertEqual(await migrate_tables(source, target, [table]), {table.name: 2})
+                await con.execute(table.insert(), rows)
+            inserts = []
+
+            @sa.event.listens_for(target.sync_engine, "before_cursor_execute")
+            def count(conn, cursor, statement, parameters, context, executemany):
+                if statement.startswith("INSERT INTO " + table.name):
+                    inserts.append(len(parameters) if executemany else 1)
+
+            report = await migrate_tables(source, target, [table], name="broker", batch=100)
+            self.assertEqual(report, {table.name: {"state": "copied", "rows": 1200}})
+            self.assertEqual(inserts, [100] * 12)  # streamed in batches, never all rows at once
+            # A retry recognizes the completed copy, even after the target moved on.
+            async with target.begin() as con:
+                await con.execute(table.delete().where(table.c.id == 1))
+            self.assertEqual((await migrate_tables(source, target, [table], name="broker"))[table.name]["state"], "already_complete")
+            # The earlier source changed after its copy: a conflict, nothing written.
             async with source.begin() as con:
-                await con.execute(table.insert().values(id=3, value="c"))
-            self.assertEqual(await migrate_tables(source, target, [table]), {table.name: 0})
+                await con.execute(table.insert().values(id=5000, value="later"))
+            with self.assertRaises(MigrationConflict):
+                await migrate_tables(source, target, [table], name="broker")
+            async with source.connect() as con:
+                self.assertEqual((await con.execute(sa.select(sa.func.count()).select_from(table))).scalar_one(), 1201)
+            # Another target table that already holds different rows: a conflict, untouched.
+            other = sa.Table("other_" + uuid.uuid4().hex[:6], sa.MetaData(), sa.Column("id", sa.Integer, primary_key=True))
+            for engine in (source, target):
+                async with engine.begin() as con:
+                    await con.run_sync(other.metadata.create_all)
+            async with source.begin() as con:
+                await con.execute(other.insert(), [{"id": 1}, {"id": 2}])
+            async with target.begin() as con:
+                await con.execute(other.insert(), [{"id": 7}])
+            with self.assertRaises(MigrationConflict) as conflict:
+                await migrate_tables(source, target, [other], name="broker")
+            self.assertEqual(conflict.exception.details["table"], other.name)
             async with target.connect() as con:
-                self.assertEqual([row.id for row in await con.execute(sa.select(table).order_by(table.c.id))], [1, 2])
+                self.assertEqual([row.id for row in await con.execute(sa.select(other))], [7])
+            # The same rows already there (a copy that stopped before its marker): recognized.
+            async with target.begin() as con:
+                await con.execute(other.delete())
+                await con.execute(other.insert(), [{"id": 1}, {"id": 2}])
+            self.assertEqual((await migrate_tables(source, target, [other], name="broker"))[other.name]["state"], "already_complete")
             await source.dispose()
             await target.dispose()
 
         asyncio.run(scenario())
+
+    def test_volume_migration_stops_on_unreadable_or_conflicting_state(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        local = SealedVolumes(root / "volumes")
+        local.begin("desk", "machine-1", 1)
+        data = b"sealed"
+        sha = hashlib.sha256(data).hexdigest()
+        local.seal("desk", "machine-1", 1, data, sha)
+        local.begin("broken", "machine-2", 1)
+        broken = root / "volumes" / hashlib.sha256(b"broken").hexdigest()[:32] / "record.json"
+        broken.write_text("{not json")
+        a = self.authority("a")
+        self.assertTrue(a.acquire())
+        target = SqlVolumeStore(self.engine(), a)
+        with self.assertRaises(MigrationConflict) as unreadable:
+            migrate_volumes(FileVolumeStore(root / "volumes"), target)
+        self.assertEqual(unreadable.exception.details["unreadable"], [str(broken)])
+        self.assertIsNone(target.peek("desk"))  # nothing written before the stop
+        broken.write_text(json.dumps({"allocation": "broken", "floor": 0, "epoch": 0, "writer": None, "admitted": None,
+                                      "retired": [], "latest": None, "archives": {}, "transfers": {}, "revoked": False}))
+        # The target already holds this computer differently: stop, keep both.
+        with target.record("desk") as (record, save):
+            record["floor"] = 9
+            save()
+        with self.assertRaises(MigrationConflict) as conflict:
+            migrate_volumes(FileVolumeStore(root / "volumes"), target)
+        self.assertEqual(conflict.exception.details["allocation"], "desk")
+        self.assertEqual(target.peek("desk")["floor"], 9)
+        self.assertEqual(local.state("desk")["latest"], sha)
+        # A corrupted earlier archive is never copied as the computer's disk.
+        fresh = SqlVolumeStore(self.engine(), a)
+        with fresh.record("desk") as (record, save):
+            record.clear()
+            record.update(json.loads(json.dumps(__import__("openagent_core.controller_store", fromlist=["x"]).default_record("desk"))))
+            save()
+        archive = root / "volumes" / hashlib.sha256(b"desk").hexdigest()[:32] / "archives" / sha
+        archive.write_bytes(b"tampered")
+        with self.assertRaises(MigrationConflict) as tampered:
+            migrate_volumes(FileVolumeStore(root / "volumes"), fresh)
+        self.assertEqual(tampered.exception.details["archive"], sha)
+
+    def test_a_schema_serves_one_scope(self):
+        # The same allocation under two synthetic installation identities on one schema.
+        a = self.authority("a")
+        self.assertTrue(a.acquire())
+        SealedVolumes(SqlVolumeStore(self.engine(), a)).begin("shared-allocation", "machine-1", 1)
+        with self.assertRaises(ScopeMismatch):
+            initialize(self.engine(), "another-installation/workspace/agent")
+        intruder = ControllerAuthority(self.engine(), "another-installation/workspace/agent", "x", ttl=4, margin=1, clock=Clock())
+        self.assertFalse(intruder.acquire())
+        self.assertEqual(intruder.transitions, [])
+        self.assertEqual(SqlVolumeStore(self.engine()).peek("shared-allocation")["writer"], {"machine": "machine-1", "generation": 1})
+        engine = self.engine()
+        with engine.connect() as con:
+            self.assertEqual([row.scope for row in con.execute(sa.text("SELECT scope FROM oa_controller_lease"))], [self.scope])
 
 
 class SqliteStore(Cases, unittest.TestCase):

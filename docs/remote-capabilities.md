@@ -824,7 +824,7 @@ PostgreSQL), so that another controller process can take over:
 
 ```python
 engine = sa.create_engine(url)                  # the host's database; one schema per controller scope
-controller_store.initialize(engine)
+controller_store.initialize(engine, scope)       # binds this schema to one scope, or refuses
 authority = ControllerAuthority(engine, scope, holder_name(), ttl=15, margin=3)
 volumes = SealedVolumes(SqlVolumeStore(engine, authority))      # archives in the same database
 machines = RemoteComputers(home, dispatcher, ssl=context, volumes=volumes, authority=authority)
@@ -862,10 +862,27 @@ await machines.start()                          # renews or takes the lease ever
   sealed) continues there after a takeover, at the same generation, only
   once the previous controller's connection to that node has ended. A node
   serves one placement to one connection at a time.
+- **One scope per database.** Records, archives and the broker's tables
+  carry no scope of their own. `initialize(engine, scope)` binds the database
+  (schema) to one scope on first use and raises `ScopeMismatch`
+  (`controller_scope_mismatch`) for any other, before anything is read or
+  written. An authority of another scope never becomes active there. Give
+  each controller scope its own schema.
 - **Migration.** `migrate_volumes(FileVolumeStore(old), SqlVolumeStore(...))`
   and `migrate_tables(old_engine, new_engine, tables)` copy an existing
-  controller's state once, only into empty records and tables, and leave
-  the source untouched. Run them as the active controller.
+  controller's state once and never change the source. Run them as the
+  active controller.
+  - Both stop with `MigrationConflict` (and its `details`) before writing
+    anything more when they find:
+    - an unreadable record;
+    - an archive whose bytes do not match its name;
+    - a record or table the target already holds differently;
+    - a source changed since its copy.
+  - A marker keeps each source's digest. A retry recognizes a completed copy
+    (`already_complete`), including one that stopped between its last row
+    and its marker.
+  - Tables are streamed in batches (`batch`, default 500), so memory stays
+    bounded.
 - `controller_store.CONTROLLER_STORE_CONTRACT` (1 since this contract) tells a
   host the installed runtime has it. A host that configured a store must not
   fall back to local state with an older runtime.

@@ -240,7 +240,7 @@ class MixedVersions(unittest.IsolatedAsyncioTestCase):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         (root / "controller").mkdir(mode=0o700)
         engine = sa.create_engine("sqlite:///" + str(root / "store.db"))
-        initialize(engine)
+        initialize(engine, "scope")
         authority = ControllerAuthority(engine, "scope", "holder", ttl=10, margin=2)
         self.assertTrue(authority.acquire())
         dispatcher = Dispatcher()
