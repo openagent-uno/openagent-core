@@ -71,6 +71,10 @@ class LocalFallbackPolicy:
         self.cooldown_seconds = _bounded_seconds(cfg.get("cooldown_seconds"))
         self._local_only_until = 0.0
         self._previous_callback: Any = None
+        # Where the agent's models may run (routing.locality); independent of
+        # the standby lane above and applied after it.
+        from openagent_core.models.locality import LocalityPolicy
+        self.locality = LocalityPolicy()
 
     @property
     def configured(self) -> bool:
@@ -142,6 +146,9 @@ class LocalFallbackPolicy:
         promises; ``standby_only: true`` keeps the old, deliberate behaviour of
         a row that only exists as a safety lane.
         """
+        return self.locality.filter_catalog(self._filter_standby(entries, explicit_runtime_id=explicit_runtime_id))
+
+    def _filter_standby(self, entries: list, *, explicit_runtime_id: str | None = None) -> list:
         if not self.configured or not entries:
             return entries
         local = [e for e in entries if self.is_local_ref(self._entry_ref(e))]
@@ -227,9 +234,12 @@ class LocalFallbackPolicy:
     def augment_fallback_config(
         self, fallback_config: Any, *, providers_config: Any = None,
     ) -> Any:
-        """Append explicit local rows and install the cooldown callback."""
-        if not self.configured or fallback_config is None:
+        """Append explicit local rows and install the cooldown callback, then
+        keep only the models the locality policy allows."""
+        if fallback_config is None:
             return fallback_config
+        if not self.configured:
+            return self.apply_locality(fallback_config, providers_config)
         local_refs = self._runtime_fallback_models(providers_config)
         if self.on_rate_limit:
             # Quota exhaustion is the primary reason for this lane: try local
@@ -249,7 +259,13 @@ class LocalFallbackPolicy:
                 None if isinstance(previous_owner, LocalFallbackPolicy) else previous
             )
             fallback_config.callback = self._fallback_callback
-        return fallback_config
+        return self.apply_locality(fallback_config, providers_config)
+
+    def apply_locality(self, fallback_config: Any, providers_config: Any) -> Any:
+        if not self.locality.active or fallback_config is None:
+            return fallback_config
+        from openagent_core.models.catalog import iter_configured_models
+        return self.locality.filter_fallback_config(fallback_config, iter_configured_models(providers_config or []))
 
     def _fallback_callback(
         self, primary_model_id: str, fallback_model_id: str, error: Exception,

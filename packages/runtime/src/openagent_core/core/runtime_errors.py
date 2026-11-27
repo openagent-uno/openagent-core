@@ -133,6 +133,9 @@ class ModelProviderError(OpenAgentError):
 
         self.type = "model_provider_error"
         self.error_id = "model_provider_error"
+        # The provider's own error code, when its answer carried one (for
+        # example "context_length_exceeded" or "request_outcome_unknown").
+        self.code: Optional[str] = None
 
     @classmethod
     def classify(cls, error: "ModelProviderError") -> "ModelProviderError":

@@ -480,12 +480,13 @@ class OpenAIChat(Model):
                 if isinstance(error_message, dict)
                 else error_message
             )
-            raise ModelProviderError(
+            provider_error = ModelProviderError(
                 message=error_message,
                 status_code=e.response.status_code,
                 model_name=self.name,
                 model_id=self.id,
-            ) from e
+            )
+            raise provider_error from e
         except APIConnectionError as e:
             log_error(f"API connection error from OpenAI API: {str(e)}")
             raise ModelProviderError(message=str(e), model_name=self.name, model_id=self.id) from e
@@ -506,12 +507,14 @@ class OpenAIChat(Model):
                     model_name=self.name,
                     model_id=self.id,
                 ) from e
-            raise ModelProviderError(
+            provider_error = ModelProviderError(
                 message=error_message,
                 status_code=e.response.status_code,
                 model_name=self.name,
                 model_id=self.id,
-            ) from e
+            )
+            provider_error.code = error_code if isinstance(error_code, str) else None
+            raise provider_error from e
         except ModelAuthenticationError as e:
             log_error(f"Model authentication error from OpenAI API: {str(e)}")
             raise e
@@ -571,12 +574,13 @@ class OpenAIChat(Model):
                 if isinstance(error_message, dict)
                 else error_message
             )
-            raise ModelProviderError(
+            provider_error = ModelProviderError(
                 message=error_message,
                 status_code=e.response.status_code,
                 model_name=self.name,
                 model_id=self.id,
-            ) from e
+            )
+            raise provider_error from e
         except APIConnectionError as e:
             log_error(f"API connection error from OpenAI API: {str(e)}")
             raise ModelProviderError(message=str(e), model_name=self.name, model_id=self.id) from e
@@ -597,12 +601,14 @@ class OpenAIChat(Model):
                     model_name=self.name,
                     model_id=self.id,
                 ) from e
-            raise ModelProviderError(
+            provider_error = ModelProviderError(
                 message=error_message,
                 status_code=e.response.status_code,
                 model_name=self.name,
                 model_id=self.id,
-            ) from e
+            )
+            provider_error.code = error_code if isinstance(error_code, str) else None
+            raise provider_error from e
         except ModelAuthenticationError as e:
             log_error(f"Model authentication error from OpenAI API: {str(e)}")
             raise e
@@ -670,12 +676,13 @@ class OpenAIChat(Model):
                 if isinstance(error_message, dict)
                 else error_message
             )
-            raise ModelProviderError(
+            provider_error = ModelProviderError(
                 message=error_message,
                 status_code=e.response.status_code,
                 model_name=self.name,
                 model_id=self.id,
-            ) from e
+            )
+            raise provider_error from e
         except APIConnectionError as e:
             log_error(f"API connection error from OpenAI API: {str(e)}")
             raise ModelProviderError(message=str(e), model_name=self.name, model_id=self.id) from e
@@ -696,12 +703,14 @@ class OpenAIChat(Model):
                     model_name=self.name,
                     model_id=self.id,
                 ) from e
-            raise ModelProviderError(
+            provider_error = ModelProviderError(
                 message=error_message,
                 status_code=e.response.status_code,
                 model_name=self.name,
                 model_id=self.id,
-            ) from e
+            )
+            provider_error.code = error_code if isinstance(error_code, str) else None
+            raise provider_error from e
         except ModelAuthenticationError as e:
             log_error(f"Model authentication error from OpenAI API: {str(e)}")
             raise e
@@ -772,12 +781,13 @@ class OpenAIChat(Model):
                 if isinstance(error_message, dict)
                 else error_message
             )
-            raise ModelProviderError(
+            provider_error = ModelProviderError(
                 message=error_message,
                 status_code=e.response.status_code,
                 model_name=self.name,
                 model_id=self.id,
-            ) from e
+            )
+            raise provider_error from e
         except APIConnectionError as e:
             log_error(f"API connection error from OpenAI API: {str(e)}")
             raise ModelProviderError(message=str(e), model_name=self.name, model_id=self.id) from e
@@ -798,12 +808,14 @@ class OpenAIChat(Model):
                     model_name=self.name,
                     model_id=self.id,
                 ) from e
-            raise ModelProviderError(
+            provider_error = ModelProviderError(
                 message=error_message,
                 status_code=e.response.status_code,
                 model_name=self.name,
                 model_id=self.id,
-            ) from e
+            )
+            provider_error.code = error_code if isinstance(error_code, str) else None
+            raise provider_error from e
         except ModelAuthenticationError as e:
             log_error(f"Model authentication error from OpenAI API: {str(e)}")
             raise e

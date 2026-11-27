@@ -53,6 +53,7 @@
 
 - [PostgreSQL run and session storage for embedding hosts](postgres-runtime.md)
 - [External model catalog: forbidding the cross-vendor lookup](external-model-catalog.md)
+- [Model locality and unknown outcomes](locality.md)
 
 - [Beta152: current requests and untrusted material](system-prompt.md#structure).
 

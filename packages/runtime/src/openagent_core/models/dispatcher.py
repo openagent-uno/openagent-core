@@ -2149,15 +2149,34 @@ class ModelDispatcher(BaseModel):
             return self._fallback_config
         if self._automatic_fallback_config is None:
             from openagent_core.models.automatic_fallback import automatic_fallback_config
-            self._automatic_fallback_config = automatic_fallback_config(
+            self._automatic_fallback_config = self._local_fallback.apply_locality(automatic_fallback_config(
                 self._providers_config, self._fallback_config,
                 db_path=_runtime_db_path(self._db), guard=self._budget_guard,
-            )
+            ), self._providers_config)
         return self._automatic_fallback_config
+
+    def set_locality_policy(self, raw: Any) -> None:
+        """Configure where the agent's models may run (``routing.locality``):
+        ``any``, ``local_only`` or ``prefer_local`` with named ``reserves``.
+        Rows declare ``metadata.locality: "local"``; see models/locality.py."""
+        from openagent_core.models.locality import LocalityPolicy
+        self._local_fallback.locality = LocalityPolicy(raw)
+        if self._fallback_config is not None:
+            self._refresh_fallback_config()
+        self._automatic_fallback_config = None
+        for provider in self._team_providers.values():
+            provider._local_fallback = self._local_fallback
+            invalidate = getattr(provider, "_invalidate_session_cache", None)
+            if callable(invalidate):
+                invalidate()
+        self._retired_providers.extend(self._team_providers.values())
+        self._team_providers.clear()
 
     def set_local_fallback_policy(self, raw: Any) -> None:
         """Configure cloud/local standby routing before Agent.initialize()."""
+        locality = self._local_fallback.locality
         self._local_fallback = LocalFallbackPolicy(raw)
+        self._local_fallback.locality = locality
         if self._fallback_config is not None:
             self._refresh_fallback_config()
         for provider in self._team_providers.values():

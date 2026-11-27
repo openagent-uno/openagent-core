@@ -114,6 +114,11 @@ def get_fallback_models(fallback_config: Optional[FallbackConfig], error: Except
     """
     if fallback_config is None:
         return None
+    # The upstream accepted the request and did not finish it: the same work
+    # may be running. It is never replayed on another model.
+    from openagent_core.models.locality import outcome_unknown
+    if outcome_unknown(error):
+        return None
     # A host may replace refs after runner initialization. Resolve a private
     # snapshot so one unsupported ref never masks the actual provider failure
     # with AttributeError, nor mutates another in-flight runner's fallback list.
