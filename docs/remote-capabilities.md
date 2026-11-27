@@ -195,7 +195,11 @@ the verified tenant, session and initiator; the run sees the capability
 catalog as it is once the binding's sources are mounted. The broker's binding
 provisions (idempotent), attaches under the run's own context and mounts the
 target's sources as `tools` does; a run for which `select` returns None has
-none of them.
+none of them. An optional `relocate(request, context, task, lease)` returns
+a transfer ID when the current placement must move before the run uses it
+(its node drains): the binding transfers under the run's context and attaches
+the new placement. While a run is bound, its catalog holds only the
+computer's sources, so a host assigns computers to the runs that need them.
 
 Grant `computer.provision`, `computer.attach`, `computer.use`, `computer.publish`
 and `computer.revoke` against the scoped `computer-task` resource as needed.

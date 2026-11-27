@@ -1501,7 +1501,7 @@ class TaskComputerBroker:
                     except (sa.exc.SQLAlchemyError, OSError):
                         pass
 
-    def run_binding(self, capability_catalog, select):
+    def run_binding(self, capability_catalog, select, relocate=None):
         """A `RunContextBinding` that gives a run the computer the host assigns it.
 
         `select(request, context)` is host policy: it returns the
@@ -1509,8 +1509,14 @@ class TaskComputerBroker:
         The binding provisions it (idempotent), attaches it under the run's own
         verified context and keeps its remote sources mounted for exactly the
         run's execution, as `tools` does around `Runtime.submit`.
+
+        `relocate(request, context, task, lease)` is optional host policy: a
+        transfer ID when the current placement must move before this run uses
+        it (its node is being drained, for instance). The binding then moves
+        the computer through `transfer` under the run's context and attaches
+        its new placement; the transfer's own guarantees apply.
         """
-        return _RunComputer(self, capability_catalog, select)
+        return _RunComputer(self, capability_catalog, select, relocate)
 
     def _offered(self, server, tool, standing, rights):
         """Whether some invocation of this declared tool is open to narrower rights."""
@@ -1703,8 +1709,8 @@ class TaskComputerBroker:
 
 
 class _RunComputer:
-    def __init__(self, broker, capability_catalog, select):
-        self.broker, self.catalog, self.select = broker, capability_catalog, select
+    def __init__(self, broker, capability_catalog, select, relocate=None):
+        self.broker, self.catalog, self.select, self.relocate = broker, capability_catalog, select, relocate
 
     @asynccontextmanager
     async def bind(self, request, context):
@@ -1716,5 +1722,11 @@ class _RunComputer:
             raise TypeError("A run's computer must be a ComputerTask")
         await self.broker.provision(context, task)
         lease = await self.broker.attach(context, task)
+        transfer_id = await self.relocate(request, context, task, lease) if self.relocate is not None else None
+        if transfer_id is not None:
+            moved = await self.broker.transfer(context, task, transfer_id)
+            if moved.state != "completed":
+                raise CapabilityUnavailable("The computer's move before this run did not complete")
+            lease = await self.broker.attach(context, task)
         async with self.broker.tools(self.catalog, context, lease) as bound:
             yield bound

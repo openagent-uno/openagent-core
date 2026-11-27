@@ -93,6 +93,7 @@ class Nodes:
     def __init__(self, root, environment):
         self.root, self.environment = root, environment
         self.processes, self.ports, self.log, self.holder, self.tls = {}, {}, [], {}, {}
+        self.start_target = None
 
     def boot(self, name, tls=None):
         home = self.root / name
@@ -132,7 +133,7 @@ class Nodes:
         writer.close()
 
     async def start(self, order):
-        name = self.holder.get(order.machine_id) if order.resume else (order.target or "node-a")
+        name = self.holder.get(order.machine_id) if order.resume else (order.target or self.start_target or "node-a")
         self.holder[order.machine_id] = name
         self.log.append({"node": name, "order": order.to_wire()})
         await self.send(name, {"op": "start", "order": order.to_wire()})
@@ -270,9 +271,16 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
             selected.append(context.initiator.subject_id)
             return self.desk if context.initiator.subject_id == "alice" else None
 
+        draining = set()
+
+        async def relocate(request, context, task, lease):
+            # Host policy: a placement on a draining node moves before use.
+            node = self.nodes.holder.get(lease.machine_id)
+            return f"drain-{node}" if node in draining else None
+
         runtime = Runtime(RuntimeSettings("agent"), RuntimeServices(
             SqliteRuntimeStore(self.root / "bound-runs.db"), self.steps, self.policy, catalog,
-            registry=ServiceRegistry({RunContextBinding: self.broker.run_binding(catalog, select)})))
+            registry=ServiceRegistry({RunContextBinding: self.broker.run_binding(catalog, select, relocate)})))
         await runtime.start()
         self.addAsyncCleanup(runtime.close)
 
@@ -290,6 +298,18 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.nodes.log[-1]["node"], "node-a")
         # The mount ends with the run: nothing of the computer stays in the catalog.
         self.assertFalse([tool for tool in await catalog.discover(self.alice)])
+        # The host moves the computer before a run uses it (its node drains):
+        # the next run finds the same file on the other node.
+        # The run's own principal moves it: here a delegated right on the desk.
+        await self.broker.grant_access(self.admin, self.desk, self.alice.initiator, COMPUTER_OPERATE | {"computer.transfer"},
+                                       session_id=self.alice.session_id)
+        draining.add("node-a")
+        self.nodes.start_target = "node-b"
+        moved = await run(self.alice, [["read_text_file", {"path": "bound.txt"}]])
+        self.assertEqual(moved.status, "success", moved)
+        self.assertEqual(self.text(moved.output[0]), "written by a run")
+        self.assertEqual(self.nodes.log[-1]["node"], "node-b")
+        selected.remove("alice")
         # A run the host gives no computer sees none of its tools.
         refused = await run(self.operator, [["read_text_file", {"path": "bound.txt"}]])
         self.assertEqual(refused.status, "failed")
