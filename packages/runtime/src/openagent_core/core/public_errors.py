@@ -84,6 +84,21 @@ PUBLIC_MESSAGES: dict[str, str] = {
         "The AI provider temporarily limited the request rate. Wait for the "
         "retry interval or quota reset shown by the provider, then retry."
     ),
+    "provider_unavailable": (
+        "The model's server cannot take requests right now (for example it is "
+        "out of capacity or still starting). Nothing was processed; retry in a "
+        "moment or select another model."
+    ),
+    "locality_refused": (
+        "The agent's locality policy does not allow the selected model's "
+        "destination, so nothing was sent. Select a model on an allowed "
+        "destination."
+    ),
+    "outcome_unknown": (
+        "The model's server accepted the request but did not finish it, so "
+        "the outcome is unknown. Check whether the work was done before "
+        "sending the message again."
+    ),
 }
 
 # Codes whose cause a plain retry of the same message cannot clear: the
@@ -101,6 +116,9 @@ NON_RETRYABLE_CODES: frozenset[str] = frozenset({
     "budget_exhausted",
     "context_length",
     "request_too_large",
+    "locality_refused",
+    # Repeating it could do the same work twice.
+    "outcome_unknown",
 })
 
 
@@ -182,6 +200,13 @@ def classify_run_error(error: BaseException | None) -> RunErrorClass:
         status = _status_code(error)
         if status in _UNAMBIGUOUS_STATUS:
             return RunErrorClass(_UNAMBIGUOUS_STATUS[status])
+        # A provider's own code, kept on ModelProviderError, names these
+        # exactly whatever the message says.
+        provider_code = getattr(error, "code", None)
+        if provider_code == "locality_refused":
+            return RunErrorClass("locality_refused")
+        if provider_code == "request_outcome_unknown":
+            return RunErrorClass("outcome_unknown")
 
         diagnostic = ""
         if isinstance(error, BaseException):
@@ -202,6 +227,8 @@ def classify_run_error(error: BaseException | None) -> RunErrorClass:
             return RunErrorClass("auth")
         if status == 429:
             return RunErrorClass("rate_limit")
+        if status == 503:
+            return RunErrorClass("provider_unavailable")
 
         error = getattr(error, "__cause__", None) or getattr(error, "__context__", None)
 
@@ -244,6 +271,9 @@ def _model_diagnostic_code(text: str) -> str | None:
         ("auth", ("authentication_error", "modelauthenticationerror", "invalid_api_key", "invalid api key", "incorrect api key", "invalid bearer token", "unauthorized", "authentication is invalid")),
         ("model_unavailable", ("model_not_found", "model not found", "model does not exist", "model is not available", "pinned model is unavailable", "pinned model is not configured")),
         ("rate_limit", ("rate_limit_error", "modelratelimiterror", "rate limit", "rate_limit_exceeded", "too many requests", "tokens per minute", "requests per minute", *ModelProviderError.RATE_LIMIT_MESSAGE_PATTERNS)),
+        ("locality_refused", ("locality_refused", "the locality policy (")),
+        ("outcome_unknown", ("request_outcome_unknown",)),
+        ("provider_unavailable", ("error code: 503", "status code 503", "status_code=503", "http 503", "503 service unavailable")),
     )
     for code, markers in patterns:
         if any(marker in text for marker in markers):
