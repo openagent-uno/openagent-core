@@ -179,6 +179,24 @@ mount releases them. An offline target or incomplete initial catalog prevents
 admission. Any host command handlers that bypass the catalog remain the host's
 responsibility.
 
+A host that serves runs through an HTTP gateway, where `submit` answers
+before the run executes, registers the broker's run binding instead. Each
+run then uses the computer its host policy assigns, mounted from just before
+the executor starts until it ends:
+
+```python
+registry.bind(RunContextBinding, broker.run_binding(runtime.capabilities, select))
+# select(request, verified_context) -> ComputerTask | None, host policy
+```
+
+`RunContextBinding` is the runtime's generic hook: `bind(request, context)`
+is entered around the executor and yields the context it sees. It must keep
+the verified tenant, session and initiator; the run sees the capability
+catalog as it is once the binding's sources are mounted. The broker's binding
+provisions (idempotent), attaches under the run's own context and mounts the
+target's sources as `tools` does; a run for which `select` returns None has
+none of them.
+
 Grant `computer.provision`, `computer.attach`, `computer.use`, `computer.publish`
 and `computer.revoke` against the scoped `computer-task` resource as needed.
 Separately authorize `computer.base.read` on `computer-project-version` using
@@ -729,7 +747,8 @@ back to the controller, proves the order with an HMAC of the secret, and
 serves the guest protocol with `serve_placement(order, home, build_host)`.
 
 ```python
-machines = RemoteComputers(private_home, host_dispatcher, listen=("0.0.0.0", 7700), advertise="ctl.example:7700")
+machines = RemoteComputers(private_home, host_dispatcher, listen=("0.0.0.0", 7700), advertise="ctl.example:7700",
+                           ssl=controller_context)  # server certificate, requires node certificates
 await machines.start()
 broker = TaskComputerBroker(engine, authorizer, machines, machines)
 machines.bind(broker)
@@ -767,9 +786,19 @@ example a document the host's node registry signed for the node that took
 the order), and a connection is accepted only when the host recognises it.
 A connection that fails it is refused as `unattested`.
 
-The reference transport carries an archive in one frame (24 MiB) and uses
-plain TCP; a host runs it over its own authenticated, encrypted channel to
-its nodes. It is not fencing of a node that keeps running unobserved, egress
+The connection is TLS (the host builds both contexts from its own trust
+chain). The controller's context must require the node's certificate
+(`CERT_REQUIRED`); the node's context must verify the controller's
+certificate and name and carry the node's certificate:
+`serve_placement(order, home, build_host, ssl=node_context)`. A node outside
+the chain, a node that does not trust the controller and a plain-TCP node are
+refused before any order logic (`tls_refused` on the node). A dispatcher's
+`authenticate(order, attestation, peer=None)` receives the node's DER
+certificate when it accepts `peer`, so the host can bind its attestation to
+the TLS identity. Plain TCP needs `plaintext=True` on both sides and a
+loopback address; it is a laboratory option, never the ordinary
+configuration. The reference transport carries an archive in one frame (24
+MiB). It is not fencing of a node that keeps running unobserved, egress
 closure or live migration.
 
 `tests/public/test_remote_computers.py` runs two node daemons as separate
@@ -777,7 +806,9 @@ processes with their own homes on loopback TCP: agent turns through the
 runtime and the broker write a file and run a command on node A, a drain
 moves the computer to node B, which reads the same file and sees the
 command's effect once, a repeated drain changes nothing, node A replaying its
-old order is refused, a controller that restarts resumes the placement on
+old order is refused, an ordinary run with the broker's run binding writes on
+the node's disk, every connection is mutual TLS from a test authority and
+nodes outside it are refused, a controller that restarts resumes the placement on
 the node holding its disk and reads the same file, a node killed without
 sealing keeps the computer closed, and `qualify_failover` reports a lost
 node as `withheld`. These are

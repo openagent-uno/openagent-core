@@ -27,6 +27,14 @@ previous writer held when it stopped, and nothing it does afterwards reaches
 the canonical volume or a turn. It does not provide fencing of a node that
 keeps running unobserved, egress closure or live migration of processes.
 
+The connection is TLS in the ordinary configuration: the controller
+presents its certificate and requires one from the node, both from the
+host's own trust chain (`ssl` contexts the host builds); a node refuses a
+controller outside that chain and the controller refuses a node without a
+valid certificate. The node's certificate is handed to the host's
+`authenticate` with the attestation. Plain TCP exists only when both sides
+pass `plaintext=True`, on a loopback address, for a laboratory.
+
 Wire protocol (one JSON object per line on the node's connection):
 
 1. node -> controller ``{"type": "hello", "allocation", "machine",
@@ -47,10 +55,13 @@ import contextlib
 import fcntl
 import hashlib
 import hmac
+import inspect
 import io
+import ipaddress
 import json
 import os
 import secrets
+import ssl as _ssl
 import tarfile
 import time
 from dataclasses import asdict, dataclass
@@ -348,12 +359,18 @@ class RemoteComputers(GuestTransport):
     """
 
     def __init__(self, home, dispatcher: PlacementDispatcher, *, listen=("127.0.0.1", 0), advertise=None,
-                 lease_seconds=60, connect_seconds=60, seal_seconds=60):
+                 lease_seconds=60, connect_seconds=60, seal_seconds=60, ssl=None, plaintext=False):
         self.home = Path(home).resolve(strict=True)
         if self.home.stat().st_uid != os.getuid() or self.home.stat().st_mode & 0o077:
             raise PermissionError("Remote computers require a private operator-owned directory")
         if not 0 < lease_seconds <= 300 or not 0 < connect_seconds <= 600 or not 0 < seal_seconds <= 600:
             raise ValueError("Invalid lease, connect or seal duration")
+        if ssl is None:
+            if not plaintext or not _loopback(listen[0]):
+                raise ValueError("Remote computers require TLS; plain TCP is a loopback laboratory option only")
+        elif not isinstance(ssl, _ssl.SSLContext) or ssl.verify_mode != _ssl.CERT_REQUIRED:
+            raise ValueError("The controller's TLS context must require the node's certificate")
+        self.ssl = ssl
         self.dispatcher, self.listen, self.advertise = dispatcher, listen, advertise
         self.lease_seconds, self.connect_seconds, self.seal_seconds = lease_seconds, connect_seconds, seal_seconds
         self.volumes = SealedVolumes(self.home / "volumes")
@@ -371,7 +388,7 @@ class RemoteComputers(GuestTransport):
         self.broker = broker
 
     async def start(self):
-        self._server = await asyncio.start_server(self._accept, *self.listen, limit=MAX_FRAME)
+        self._server = await asyncio.start_server(self._accept, *self.listen, limit=MAX_FRAME, ssl=self.ssl)
         host, port = self._server.sockets[0].getsockname()[:2]
         self.address = self.advertise or f"{host}:{port}"
         return self.address
@@ -495,8 +512,13 @@ class RemoteComputers(GuestTransport):
             return await refuse("unauthenticated", detail)
         authenticate = getattr(self.dispatcher, "authenticate", None)
         if callable(authenticate):
+            tls = writer.get_extra_info("ssl_object")
+            peer = tls.getpeercert(binary_form=True) if tls is not None else None
             try:
-                attested = await authenticate(order, hello.get("attestation"))
+                if _accepts_peer(authenticate):
+                    attested = await authenticate(order, hello.get("attestation"), peer=peer)
+                else:
+                    attested = await authenticate(order, hello.get("attestation"))
             except Exception:
                 attested = False
             if attested is not True:
@@ -532,16 +554,38 @@ class RemoteComputers(GuestTransport):
             ready.set_result(machine)
 
 
+def _loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _accepts_peer(function):
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    return "peer" in parameters or any(p.kind is p.VAR_KEYWORD for p in parameters.values())
+
+
 # The node's side
 
 
-async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Path, Path], Awaitable[Any]]):
+async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Path, Path], Awaitable[Any]], *,
+                          ssl=None, plaintext=False):
     """Run one placement on this node until it is sealed or its connection ends.
 
     `build_host(disk, state)` returns a capability host (with providers over
     `disk`) owned by the node's operator. The disk of each placement is its
     own directory under `home`; a placement that ended without sealing keeps
     its directory, which is never canonical.
+
+    `ssl` is the node's client context: it must verify the controller's
+    certificate and name (the host's trust chain) and carry the node's own
+    certificate. Plain TCP needs `plaintext=True` and a loopback controller.
     """
     from openagent_capability_host.stdio import serve
 
@@ -559,14 +603,29 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
     for directory in (disk, fence, state):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     host_name, port = order.controller.rsplit(":", 1)
-    reader, writer = await asyncio.open_connection(host_name, int(port), limit=MAX_FRAME)
+    if ssl is None:
+        if not plaintext or not _loopback(host_name):
+            return {"outcome": "refused", "code": "tls_required"}
+    elif not isinstance(ssl, _ssl.SSLContext) or ssl.verify_mode != _ssl.CERT_REQUIRED or not ssl.check_hostname:
+        return {"outcome": "refused", "code": "tls_unverified"}
+    try:
+        reader, writer = await asyncio.open_connection(host_name, int(port), limit=MAX_FRAME, ssl=ssl,
+                                                       server_hostname=host_name if ssl is not None else None)
+    except (_ssl.SSLError, ConnectionError):
+        # Either side refused the other's certificate.
+        return {"outcome": "refused", "code": "tls_refused"}
     try:
         writer.write((json.dumps({"type": "hello", "allocation": order.allocation, "machine": order.machine_id,
                                   "generation": order.generation, "attestation": attestation,
                                   "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation)})
                       + "\n").encode())
-        await writer.drain()
-        welcome = json.loads(await reader.readline() or b"{}")
+        try:
+            await writer.drain()
+            welcome = json.loads(await reader.readline() or b"{}")
+        except (_ssl.SSLError, ConnectionError):
+            # Under TLS 1.3 a controller that refuses this node's certificate
+            # is seen here, after the handshake.
+            return {"outcome": "refused", "code": "tls_refused"}
         if welcome.get("type") != "welcome":
             return {"outcome": "refused", "code": welcome.get("code", "closed")}
         if welcome.get("archive"):

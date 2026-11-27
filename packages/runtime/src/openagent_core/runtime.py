@@ -238,6 +238,21 @@ class RuntimeModule(Protocol):
     async def close(self) -> None: ...
 
 
+class RunContextBinding(Protocol):
+    """A host service that binds a run's verified context for its execution.
+
+    Registered under `RunContextBinding` in the runtime's service registry.
+    `bind(request, context)` returns an async context manager entered right
+    before the executor runs and left when it ends, whatever the outcome. It
+    yields the context the executor sees: the same one, or one narrowed to
+    capabilities the host mounted for this run only (for example the remote
+    sources of the computer assigned to the run). It must not widen the
+    authority of the context it was given.
+    """
+
+    def bind(self, request: RunRequest, context: ExecutionContext): ...
+
+
 @dataclass(slots=True)
 class _SessionLock:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1013,7 +1028,23 @@ class Runtime:
                             # webhook fence. Recheck its trusted inherited
                             # context immediately before executor/model IO.
                             await privacy.origins_for_execution(context,request.run_id)
-                        result=await executor.execute(request,context,self)
+                        binding=self.service(RunContextBinding)
+                        if binding is None:
+                            result=await executor.execute(request,context,self)
+                        else:
+                            # The host's run-scoped capabilities exist for exactly
+                            # this execution; the executor sees the bound context.
+                            async with binding.bind(request,context) as bound:
+                                if (bound.tenant_id,bound.session_id,bound.initiator)!=(context.tenant_id,context.session_id,context.initiator):
+                                    raise PermissionError('A run binding must keep the verified identity')
+                                # Its sources were registered after admission: the run
+                                # sees the catalog as it is once they are mounted.
+                                bound_revision=self.capabilities.snapshot_revision()
+                                self._run_capability_revisions[request.run_id]=bound_revision
+                                with execution_scope(self,bound,request.run_id,
+                                                     module_generation=graph.profile.generation,
+                                                     capability_revision=bound_revision):
+                                    result=await executor.execute(request,bound,self)
                         await self._authorize(context,'run.publish',request.session_id,context.tenant_id)
                         # Cancellation is an intention until execution ends.
                         record=await self.services.store.get(request.run_id)

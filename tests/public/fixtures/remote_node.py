@@ -7,7 +7,10 @@ placement with `serve_placement`, ``{"op": "stop", "machine": ...}`` ends it,
 old worker that comes back by itself). Each placement serves the filesystem
 and shell providers over its own disk. Outcomes are appended to
 ``outcomes.jsonl`` in the home.
-Arguments: home directory, file that receives the order port.
+Arguments: home directory, file that receives the order port. With
+``OPENAGENT_TEST_NODE_TLS`` naming a JSON file ``{"ca", "cert", "key"}`` the
+node connects over TLS with that identity and trust; without it, plain TCP
+on loopback.
 """
 import asyncio
 import json
@@ -32,13 +35,26 @@ async def build_host(disk, state):
     return host
 
 
+def tls():
+    path = os.environ.get("OPENAGENT_TEST_NODE_TLS")
+    if not path:
+        return {"plaintext": True}
+    import ssl
+
+    files = json.loads(Path(path).read_text())
+    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=files["ca"])
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(files["cert"], files["key"])
+    return {"ssl": context}
+
+
 async def main(home, port_file):
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     running = {}
 
     async def run(order):
         try:
-            outcome = await serve_placement(order, home, build_host)
+            outcome = await serve_placement(order, home, build_host, **tls())
         except asyncio.CancelledError:
             outcome = {"outcome": "stopped"}
         except Exception as error:  # A refused or failed placement is reported, not fatal.

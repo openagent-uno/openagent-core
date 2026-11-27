@@ -1501,6 +1501,17 @@ class TaskComputerBroker:
                     except (sa.exc.SQLAlchemyError, OSError):
                         pass
 
+    def run_binding(self, capability_catalog, select):
+        """A `RunContextBinding` that gives a run the computer the host assigns it.
+
+        `select(request, context)` is host policy: it returns the
+        `ComputerTask` this run uses, or None for a run without a computer.
+        The binding provisions it (idempotent), attaches it under the run's own
+        verified context and keeps its remote sources mounted for exactly the
+        run's execution, as `tools` does around `Runtime.submit`.
+        """
+        return _RunComputer(self, capability_catalog, select)
+
     def _offered(self, server, tool, standing, rights):
         """Whether some invocation of this declared tool is open to narrower rights."""
         if desktop_tool(tool["name"], tool.get("input_schema"), tool.get("_meta", {})):
@@ -1689,3 +1700,21 @@ class TaskComputerBroker:
             close = getattr(packets, "aclose", None)
             if callable(close):
                 await close()
+
+
+class _RunComputer:
+    def __init__(self, broker, capability_catalog, select):
+        self.broker, self.catalog, self.select = broker, capability_catalog, select
+
+    @asynccontextmanager
+    async def bind(self, request, context):
+        task = await self.select(request, context)
+        if task is None:
+            yield context
+            return
+        if not isinstance(task, ComputerTask):
+            raise TypeError("A run's computer must be a ComputerTask")
+        await self.broker.provision(context, task)
+        lease = await self.broker.attach(context, task)
+        async with self.broker.tools(self.catalog, context, lease) as bound:
+            yield bound

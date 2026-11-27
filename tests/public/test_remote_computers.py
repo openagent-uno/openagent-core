@@ -39,19 +39,72 @@ PROVIDERS = all(
 NODE = Path(__file__).parent / "fixtures" / "remote_node.py"
 
 
+def issue(root, name, ca, *, server=False, hosts=()):
+    """A certificate for `name` from `ca` (None: a self-signed authority)."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    issuer_key, issuer = (key, subject) if ca is None else (ca["key"], ca["cert"].subject)
+    builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(key.public_key())
+               .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(minutes=1))
+               .not_valid_after(now + datetime.timedelta(hours=1)))
+    builder = builder.add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+    if ca is not None:
+        builder = builder.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca["key"].public_key()), critical=False)
+    if ca is None:
+        builder = builder.add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True).add_extension(
+            x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+    else:
+        builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True).add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH if server else ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+        if hosts:
+            import ipaddress
+
+            builder = builder.add_extension(x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address(h)) for h in hosts]), critical=False)
+    cert = builder.sign(issuer_key, hashes.SHA256())
+    (root / f"{name}.crt").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (root / f"{name}.key").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                         serialization.NoEncryption()))
+    (root / f"{name}.key").chmod(0o600)
+    return {"cert": cert, "key": key, "crt_path": str(root / f"{name}.crt"), "key_path": str(root / f"{name}.key")}
+
+
+def controller_context(ca_path, identity):
+    import ssl
+
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=ca_path)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_cert_chain(identity["crt_path"], identity["key_path"])
+    return context
+
+
 class Nodes:
     """The host's dispatcher in this laboratory: two node processes, chosen by target."""
 
     def __init__(self, root, environment):
         self.root, self.environment = root, environment
-        self.processes, self.ports, self.log, self.holder = {}, {}, [], {}
+        self.processes, self.ports, self.log, self.holder, self.tls = {}, {}, [], {}, {}
 
-    def boot(self, name):
+    def boot(self, name, tls=None):
         home = self.root / name
         port_file = self.root / f"{name}.port"
         port_file.unlink(missing_ok=True)
+        environment = dict(self.environment)
+        tls = tls if tls is not None else self.tls.get(name)
+        if tls is not None:
+            (self.root / f"{name}-tls.json").write_text(json.dumps(tls))
+            environment["OPENAGENT_TEST_NODE_TLS"] = str(self.root / f"{name}-tls.json")
         self.processes[name] = subprocess.Popen(
-            [sys.executable, "-P", "-s", str(NODE), str(home), str(port_file)], env=self.environment,
+            [sys.executable, "-P", "-s", str(NODE), str(home), str(port_file)], env=environment,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(200):
             if port_file.exists() and port_file.read_text():
@@ -103,9 +156,18 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
                        "PYTHONPATH": os.pathsep.join(p for p in sys.path if p and Path(p).is_dir())}
         self.nodes = Nodes(self.root, environment)
         self.addCleanup(self.nodes.close)
+        # The host's own trust chain: one authority, the controller's server
+        # certificate and one client certificate per node.
+        pki = self.root / "pki"
+        pki.mkdir(mode=0o700)
+        self.ca = issue(pki, "authority", None)
+        self.controller_identity = issue(pki, "controller", self.ca, server=True, hosts=("127.0.0.1",))
         for name in ("node-a", "node-b"):
+            node = issue(pki, name, self.ca)
+            self.nodes.tls[name] = {"ca": self.ca["crt_path"], "cert": node["crt_path"], "key": node["key_path"]}
             self.nodes.boot(name)
-        self.machines = RemoteComputers(controller, self.nodes, connect_seconds=20)
+        self.machines = RemoteComputers(controller, self.nodes, connect_seconds=20,
+                                        ssl=controller_context(self.ca["crt_path"], self.controller_identity))
         await self.machines.start()
         self.addAsyncCleanup(self.machines.close)
         self.policy, self.steps = Policy(), Steps()
@@ -195,6 +257,44 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
         _, outputs = await self.turn(self.alice, [["read_text_file", {"path": "effects.txt"}]])
         self.assertEqual(self.text(outputs[0]), "once")
 
+    async def test_an_ordinary_run_uses_the_computer_the_host_assigns(self):
+        from openagent_core import RunContextBinding
+        from openagent_core.capabilities import CapabilityCatalog
+        from openagent_core.modules import ServiceRegistry
+
+        catalog = CapabilityCatalog(self.policy)
+        selected = []
+
+        async def select(request, context):
+            # Host policy: Alice's runs use the desk; anyone else's run has no computer.
+            selected.append(context.initiator.subject_id)
+            return self.desk if context.initiator.subject_id == "alice" else None
+
+        runtime = Runtime(RuntimeSettings("agent"), RuntimeServices(
+            SqliteRuntimeStore(self.root / "bound-runs.db"), self.steps, self.policy, catalog,
+            registry=ServiceRegistry({RunContextBinding: self.broker.run_binding(catalog, select)})))
+        await runtime.start()
+        self.addAsyncCleanup(runtime.close)
+
+        async def run(context, steps):
+            record = await runtime.submit(RunRequest(uuid4().hex, context.session_id, uuid4().hex, json.dumps(steps)), context)
+            return await asyncio.wait_for(runtime.wait(record.run_id, context), 90)
+
+        done = await run(self.alice, [["write_file", {"path": "bound.txt", "content": "written by a run"}],
+                                      ["read_text_file", {"path": "bound.txt"}]])
+        self.assertEqual(done.status, "success", done)
+        self.assertEqual(self.text(done.output[1]), "written by a run")
+        # The write happened on the node's placement disk, not on this host.
+        written = [path for path in (self.root / "node-a").rglob("bound.txt") if "disk" in path.parts]
+        self.assertEqual([path.read_text() for path in written], ["written by a run"])
+        self.assertEqual(self.nodes.log[-1]["node"], "node-a")
+        # The mount ends with the run: nothing of the computer stays in the catalog.
+        self.assertFalse([tool for tool in await catalog.discover(self.alice)])
+        # A run the host gives no computer sees none of its tools.
+        refused = await run(self.operator, [["read_text_file", {"path": "bound.txt"}]])
+        self.assertEqual(refused.status, "failed")
+        self.assertEqual(selected, ["alice", "operator"])
+
     async def test_a_placement_resumes_its_own_disk_after_the_controller_restarted(self):
         first, _ = await self.turn(self.alice, [["write_file", {"path": "notes.txt", "content": "kept on its node"}]])
         # The controller stops: the placement's connection ends without a seal.
@@ -204,7 +304,8 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(0.05)
         # A new controller over the same directory and broker state.
-        self.machines = RemoteComputers(self.root / "controller", self.nodes, connect_seconds=20)
+        self.machines = RemoteComputers(self.root / "controller", self.nodes, connect_seconds=20,
+                                        ssl=controller_context(self.ca["crt_path"], self.controller_identity))
         await self.machines.start()
         self.addAsyncCleanup(self.machines.close)
         self.broker = TaskComputerBroker(self.engine, self.policy, self.machines, self.machines,
@@ -287,8 +388,11 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
     async def test_the_host_authenticates_which_node_connected(self):
         attested = []
 
-        async def authenticate(order, attestation):
+        peers = []
+
+        async def authenticate(order, attestation, peer=None):
             attested.append(attestation)
+            peers.append(peer)
             return attestation == {"node": order.target or "node-a", "machine": order.machine_id}
 
         # Each node presents what its host gave it; here the dispatcher adds it.
@@ -312,7 +416,54 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
         _, outputs = await self.turn(self.alice, [["write_file", {"path": "x.txt", "content": "x"}]])
         self.assertFalse(any(output.get("isError") for output in outputs))
         self.assertEqual(attested[-1], {"node": "node-a", "machine": attested[-1]["machine"]})
+        # The host also sees the node's own certificate from the TLS channel.
+        from cryptography import x509
+
+        self.assertEqual(x509.load_der_x509_certificate(peers[-1]).subject.rfc4514_string(), "CN=node-a")
         self.nodes.start = start
+
+    async def test_the_channel_is_refused_outside_the_hosts_trust_chain(self):
+        from openagent_core.remote_computers import RemoteComputers as Remote
+
+        # Plain TCP is never the ordinary configuration.
+        with self.assertRaises(ValueError):
+            Remote(self.root / "controller", self.nodes)
+        with self.assertRaises(ValueError):
+            Remote(self.root / "controller", self.nodes, listen=("0.0.0.0", 0), plaintext=True)
+        pki = self.root / "pki"
+        rogue = issue(pki, "rogue-authority", None)
+        stranger = issue(pki, "node-x", rogue)
+        self.machines.connect_seconds = 3
+        cases = {
+            # A node whose certificate is from another authority: the controller refuses it.
+            "node-x": ({"ca": self.ca["crt_path"], "cert": stranger["crt_path"], "key": stranger["key_path"]}, "tls_refused"),
+            # A node that trusts another authority refuses this controller.
+            "node-y": ({**self.nodes.tls["node-a"], "ca": rogue["crt_path"]}, "tls_refused"),
+            # A node without TLS never reaches a TLS controller.
+            "node-z": ({}, None),
+        }
+        for name, (tls, code) in cases.items():
+            self.nodes.boot(name, tls=tls or None)
+            task = ComputerTask("project", "desk-" + name, "sealed-base", owner=PrincipalRef("host", self.tenant, "agent", "agent"))
+            await self.broker.grant_access(self.admin, task, self.alice.initiator, COMPUTER_OPERATE, session_id=self.alice.session_id)
+            await self.broker.provision(self.alice, task)
+            self.nodes.start = lambda order, name=name: (self.nodes.holder.__setitem__(order.machine_id, name),
+                                                        self.nodes.log.append({"node": name, "order": order.to_wire()}),
+                                                        self.nodes.send(name, {"op": "start", "order": order.to_wire()}))[2]
+            with self.assertRaises(CapabilityUnavailable):
+                await self.broker.attach(self.alice, task)
+            for _ in range(100):
+                if self.nodes.outcomes(name):
+                    break
+                await asyncio.sleep(0.05)
+            outcome = self.nodes.outcomes(name)[-1]
+            if code is None:
+                # Plain TCP to the TLS listener: the node never gets a welcome.
+                self.assertEqual(outcome["outcome"], "refused", outcome)
+            else:
+                self.assertEqual((outcome["outcome"], outcome.get("code")), ("refused", code), outcome)
+        # Nothing reached the controller's order logic, and nothing was written.
+        self.assertEqual(self.machines.refusals, [])
 
 
 class SealedVolumeRecord(unittest.TestCase):
