@@ -1,0 +1,592 @@
+"""Task computers placed on remote nodes, moved between them through a sealed canonical volume.
+
+`RemoteComputers` is a placement provider and transport for machines that run
+on other hosts ("nodes"). The host decides which node runs a placement: Core
+hands it a `PlacementOrder` through the host's `PlacementDispatcher` and never
+chooses, trusts or reaches a node by itself. The node then connects back to
+this controller (connections start at the node), proves the order with an
+HMAC of its secret, and serves the computer over the guest protocol.
+
+Each node writes only its own disk. The authority's copy of a computer is
+the canonical volume kept by `SealedVolumes` next to this controller: a move
+is a planned transfer in which the previous placement stops, archives its
+disk and hands the archive over ("seals"); the next placement starts from
+that exact archive. The record admits one writer at a time, refuses retired
+placements and generations at or below its floor, and accepts a seal only
+from the current writer, once. An old node that comes back after a move can
+neither serve the computer again nor replace the canonical volume.
+
+A placement that stopped without sealing (a crashed, powered-off or
+partitioned node) cannot be proven stopped: its disk may still be written.
+`exclude` raises, the transfer stays in `fencing` and the computer stays
+closed, as for any unproven move. Recovering it needs isolation of that node
+by the host or an operator's explicit decision outside this contract.
+
+The guarantee is exactly that of the planned move: the archive is what the
+previous writer held when it stopped, and nothing it does afterwards reaches
+the canonical volume or a turn. It does not provide fencing of a node that
+keeps running unobserved, egress closure or live migration of processes.
+
+Wire protocol (one JSON object per line on the node's connection):
+
+1. node -> controller ``{"type": "hello", "allocation", "machine",
+   "generation", "mac"}``, ``mac = HMAC-SHA256(secret,
+   "allocation\\nmachine\\ngeneration")``;
+2. controller -> node ``{"type": "welcome", "restore": sha256 | null,
+   "archive": base64 | null}`` or ``{"type": "refused", "code"}``;
+3. then the guest protocol of `openagent_capability_host.stdio`, plus
+   ``{"id", "type": "seal"}`` whose answer carries ``{"sha256", "archive"}``
+   after the node stopped its capability host and every process it started.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import io
+import json
+import os
+import secrets
+import tarfile
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Protocol
+
+from ._guest_channel import GuestChannel
+from ._guest_transport import GuestTransport
+from .capabilities import CapabilityUnavailable
+from .computer_tasks import ComputerConnection, ComputerExclusion
+
+# One frame carries a whole archive in this reference transport.
+MAX_FRAME = 32 * 1024 * 1024
+MAX_ARCHIVE = 24 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class PlacementOrder:
+    """What a node needs to run one placement. `secret` never leaves the host's channel to that node."""
+
+    allocation: str
+    machine_id: str
+    generation: int
+    controller: str
+    secret: str
+    restore_sha256: str | None = None
+    target: str | None = None
+    # A resumed placement continues the disk its node already holds, at the
+    # same generation. The host must deliver it to that node; a node without
+    # that disk refuses it instead of starting empty.
+    resume: bool = False
+
+    def to_wire(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class PlacementDispatcher(Protocol):
+    """The host's side: choose a node it authorizes, deliver the order, release it."""
+
+    async def start(self, order: PlacementOrder) -> None:
+        """Deliver the order to a node. Idempotent for (machine_id, generation).
+
+        A `resume` order goes to the node that already ran this machine and
+        generation; any other order to a node the host authorizes for it."""
+        ...
+
+    async def stop(self, allocation: str, machine_id: str) -> None:
+        """Release a placement's node resources once it sealed, or on revocation."""
+        ...
+
+
+def order_mac(secret: str, allocation: str, machine: str, generation: int) -> str:
+    message = f"{allocation}\n{machine}\n{generation}".encode()
+    return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
+
+def archive_directory(directory: Path) -> bytes:
+    """A deterministic archive of a disk: sorted entries, fixed owner and times."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        for path in sorted(Path(directory).rglob("*")):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                continue
+            info = archive.gettarinfo(str(path), arcname=str(path.relative_to(directory)))
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mtime = 0
+            info.mode &= 0o755
+            if path.is_file():
+                with path.open("rb") as stream:
+                    archive.addfile(info, stream)
+            else:
+                archive.addfile(info)
+    data = buffer.getvalue()
+    if len(data) > MAX_ARCHIVE:
+        raise ValueError("The computer's disk exceeds this transport's archive limit")
+    return data
+
+
+def restore_archive(data: bytes, sha256: str, directory: Path) -> None:
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("The archive does not match its digest")
+    directory = Path(directory)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r") as archive:
+        for member in archive.getmembers():
+            if not (member.isfile() or member.isdir()) or member.name.startswith("/") or ".." in Path(member.name).parts:
+                raise ValueError("The archive holds an entry outside the disk")
+        archive.extractall(directory, filter="data")
+
+
+class VolumeRefused(CapabilityUnavailable):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class SealedVolumes:
+    """The canonical volume of each computer on the authority's own disk.
+
+    The record keeps the admitted successor, the live writer, retired
+    placements, the generation floor, the highest admission epoch, every
+    sealed archive and the proof of each transfer. It is updated under an
+    exclusive file lock, so concurrent controllers on this host agree.
+    """
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _dir(self, allocation):
+        name = hashlib.sha256(allocation.encode()).hexdigest()[:32]
+        path = self.root / name
+        (path / "archives").mkdir(mode=0o700, parents=True, exist_ok=True)
+        return path
+
+    @contextlib.contextmanager
+    def _record(self, allocation):
+        path = self._dir(allocation)
+        with (path / "record.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            file = path / "record.json"
+            record = json.loads(file.read_text()) if file.exists() else {
+                "allocation": allocation, "floor": 0, "epoch": 0, "writer": None, "admitted": None,
+                "retired": [], "latest": None, "archives": {}, "transfers": {}, "revoked": False}
+
+            def save():
+                temporary = file.with_suffix(".tmp")
+                temporary.write_text(json.dumps(record, sort_keys=True))
+                os.replace(temporary, file)
+
+            yield record, save
+
+    def state(self, allocation) -> dict[str, Any]:
+        with self._record(allocation) as (record, _):
+            return json.loads(json.dumps(record))
+
+    def begin(self, allocation, machine, generation) -> str | None:
+        """Admit `machine` at `generation` as the only writer. Returns the archive it starts from."""
+        with self._record(allocation) as (record, save):
+            if record["revoked"]:
+                raise VolumeRefused("revoked", "The computer was revoked")
+            if machine in record["retired"]:
+                raise VolumeRefused("retired", "This placement was retired by a move")
+            if generation <= record["floor"]:
+                raise VolumeRefused("stale_generation", "This generation is at or below the volume's floor")
+            writer = record["writer"]
+            if writer is not None and writer["machine"] != machine:
+                raise VolumeRefused("busy", "Another placement writes this computer")
+            if record["admitted"] is not None and record["admitted"] != machine:
+                raise VolumeRefused("not_admitted", "Another placement is admitted next")
+            if writer is not None:
+                # The same placement reconnecting continues its own disk: never
+                # restarted from an older archive, never at another generation.
+                if writer["generation"] != generation:
+                    raise VolumeRefused("stale_generation", "This placement continues at its own generation")
+                return None
+            record["writer"] = {"machine": machine, "generation": generation}
+            record["admitted"] = machine
+            record["floor"] = max(record["floor"], generation - 1)
+            save()
+            return record["latest"]
+
+    def attest(self, allocation, machine, generation, epoch) -> None:
+        with self._record(allocation) as (record, save):
+            writer = record["writer"]
+            if writer != {"machine": machine, "generation": generation}:
+                raise VolumeRefused("not_writer", "Only the live writer may be admitted")
+            if epoch is not None:
+                if epoch < record["epoch"]:
+                    raise VolumeRefused("stale_epoch", "This admission epoch is below one already issued")
+                record["epoch"] = epoch
+            save()
+
+    def seal(self, allocation, machine, generation, data: bytes, sha256: str) -> str:
+        """Accept the stopped writer's archive once, retire it, and make it canonical."""
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise VolumeRefused("digest_mismatch", "The archive does not match its digest")
+        with self._record(allocation) as (record, save):
+            if record["writer"] != {"machine": machine, "generation": generation}:
+                raise VolumeRefused("not_writer", "Only the live writer may seal the computer")
+            path = self._dir(allocation) / "archives" / sha256
+            if not path.exists():
+                temporary = path.with_suffix(".tmp")
+                temporary.write_bytes(data)
+                os.replace(temporary, path)
+            record["archives"][sha256] = {"machine": machine, "generation": generation, "at": round(time.time(), 3)}
+            record["latest"] = sha256
+            record["retired"] = sorted({*record["retired"], machine})
+            record["writer"] = None
+            record["admitted"] = None
+            record["floor"] = max(record["floor"], generation)
+            save()
+            return sha256
+
+    def read(self, allocation, sha256) -> bytes:
+        data = (self._dir(allocation) / "archives" / sha256).read_bytes()
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise VolumeRefused("corrupt", "A sealed archive no longer matches its digest")
+        return data
+
+    def proof(self, allocation, transfer) -> ComputerExclusion | None:
+        """The transfer's proof once its source sealed; also records it."""
+        with self._record(allocation) as (record, save):
+            known = record["transfers"].get(transfer.transfer_id)
+            if known is not None:
+                return ComputerExclusion("stopped", known["sha256"], epoch=known["epoch"])
+            source = transfer.source_machine
+            sealed = [sha for sha, row in record["archives"].items()
+                      if row["machine"] == source and (transfer.source_generation is None or row["generation"] == transfer.source_generation)]
+            if source not in record["retired"] or record["latest"] not in sealed:
+                return None
+            record["transfers"][transfer.transfer_id] = {"sha256": record["latest"], "epoch": record["epoch"]}
+            save()
+            return ComputerExclusion("stopped", record["latest"], epoch=record["epoch"])
+
+    def admit(self, allocation, transfer, machine) -> None:
+        with self._record(allocation) as (record, save):
+            if record["revoked"]:
+                raise VolumeRefused("revoked", "The computer was revoked")
+            if transfer.transfer_id not in record["transfers"]:
+                raise VolumeRefused("unproven", "The transfer has no proof yet")
+            if record["admitted"] not in (None, machine):
+                raise VolumeRefused("not_admitted", "Another placement is admitted next")
+            record["admitted"] = machine
+            save()
+
+    def revoke(self, allocation) -> None:
+        with self._record(allocation) as (record, save):
+            record["revoked"], record["admitted"] = True, None
+            save()
+
+
+class _SocketProcess:
+    """The proc-like face `GuestChannel` expects, over a node's network connection."""
+
+    class _Input:
+        def __init__(self, writer):
+            self.writer = writer
+
+        def write(self, data):
+            self.writer.write(data)
+
+        async def drain(self):
+            await self.writer.drain()
+
+        def is_closing(self):
+            return self.writer.is_closing()
+
+        def close(self):
+            self.writer.close()
+
+    def __init__(self, reader, writer):
+        self.stdout, self.stdin = reader, self._Input(writer)
+        self._writer = writer
+        self.returncode = None
+
+    def kill(self):
+        self._writer.close()
+
+    async def wait(self):
+        with contextlib.suppress(Exception):
+            await self._writer.wait_closed()
+        self.returncode = 0
+        return 0
+
+
+class _NoLock:
+    def close(self):
+        pass
+
+
+class _Machine:
+    def __init__(self, channel, generation, allocation):
+        self.channel, self.generation, self.allocation = channel, generation, allocation
+
+    @property
+    def alive(self):
+        return not self.channel.reader.done() and not self.channel.proc.stdin.is_closing()
+
+
+class RemoteComputers(GuestTransport):
+    """Placements on nodes chosen by the host, with a canonical volume sealed between them.
+
+        dispatcher = HostDispatcher(...)        # the host's adapter
+        machines = RemoteComputers(home, dispatcher, listen=("0.0.0.0", 7700), advertise="ctl.example:7700")
+        await machines.start()
+        broker = TaskComputerBroker(engine, authorizer, machines, machines)
+        machines.bind(broker)
+    """
+
+    def __init__(self, home, dispatcher: PlacementDispatcher, *, listen=("127.0.0.1", 0), advertise=None,
+                 lease_seconds=60, connect_seconds=60, seal_seconds=60):
+        self.home = Path(home).resolve(strict=True)
+        if self.home.stat().st_uid != os.getuid() or self.home.stat().st_mode & 0o077:
+            raise PermissionError("Remote computers require a private operator-owned directory")
+        if not 0 < lease_seconds <= 300 or not 0 < connect_seconds <= 600 or not 0 < seal_seconds <= 600:
+            raise ValueError("Invalid lease, connect or seal duration")
+        self.dispatcher, self.listen, self.advertise = dispatcher, listen, advertise
+        self.lease_seconds, self.connect_seconds, self.seal_seconds = lease_seconds, connect_seconds, seal_seconds
+        self.volumes = SealedVolumes(self.home / "volumes")
+        self.broker = None
+        self._machines: dict[str, _Machine] = {}
+        self._orders: dict[str, tuple[PlacementOrder, asyncio.Future]] = {}
+        self._targets: dict[str, str | None] = {}
+        self._opening = asyncio.Lock()
+        self._server = None
+        self.refusals: list[dict[str, Any]] = []
+
+    def bind(self, broker):
+        if broker.transport is not self:
+            raise ValueError("The broker must use these machines as its transport")
+        self.broker = broker
+
+    async def start(self):
+        self._server = await asyncio.start_server(self._accept, *self.listen, limit=MAX_FRAME)
+        host, port = self._server.sockets[0].getsockname()[:2]
+        self.address = self.advertise or f"{host}:{port}"
+        return self.address
+
+    async def close(self):
+        for machine_id, machine in list(self._machines.items()):
+            machine.channel.proc.kill()
+            await asyncio.gather(machine.channel.reader, return_exceptions=True)
+        self._machines.clear()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    @staticmethod
+    def _name(key, suffix):
+        return "remote-" + key[:24] + "-" + suffix
+
+    # Provider hooks
+
+    async def ensure(self, allocation):
+        return self._name(allocation.key, "a")
+
+    async def place(self, allocation, transfer):
+        machine = self._name(allocation.key, hashlib.sha256(transfer.transfer_id.encode()).hexdigest()[:12])
+        await asyncio.to_thread(self.volumes.admit, allocation.key, transfer, machine)
+        self._targets[machine] = transfer.target
+        return machine
+
+    async def connection(self, allocation, machine_id):
+        raise CapabilityUnavailable("A remote computer connects only at an admission epoch")
+
+    async def connection_at(self, allocation, machine_id, *, admission_epoch, stale_generation=None):
+        async with self._opening:
+            machine = self._machines.get(machine_id)
+            if machine is not None and stale_generation is not None and machine.generation <= stale_generation:
+                # The broker fenced this registration: it is never served again.
+                machine.channel.proc.kill()
+                machine = None
+            if machine is None or not machine.alive:
+                machine = await self._open(allocation, machine_id, stale_generation)
+        await asyncio.to_thread(self.volumes.attest, allocation.key, machine_id, machine.generation, admission_epoch)
+        return ComputerConnection(machine_id, machine_id, machine.generation, time.time() + self.lease_seconds)
+
+    async def _open(self, allocation, machine_id, stale_generation):
+        state = await asyncio.to_thread(self.volumes.state, allocation.key)
+        writer = state["writer"]
+        if writer is not None and writer["machine"] == machine_id and (stale_generation is None or writer["generation"] > stale_generation):
+            # Its unsealed writes exist only on its node: resume there.
+            order = PlacementOrder(allocation.key, machine_id, writer["generation"], self.address, secrets.token_hex(32),
+                                   None, self._targets.get(machine_id), resume=True)
+        else:
+            generation = max(state["floor"], stale_generation or 0) + 1
+            order = PlacementOrder(allocation.key, machine_id, generation, self.address, secrets.token_hex(32),
+                                   state["latest"], self._targets.get(machine_id))
+        ready = asyncio.get_running_loop().create_future()
+        self._orders[machine_id] = (order, ready)
+        try:
+            await self.dispatcher.start(order)
+            async with asyncio.timeout(self.connect_seconds):
+                return await ready
+        except TimeoutError as exc:
+            raise CapabilityUnavailable("The placement's node did not connect in time") from exc
+        finally:
+            if self._orders.get(machine_id, (None, None))[1] is ready:
+                self._orders.pop(machine_id, None)
+
+    async def exclude(self, allocation, transfer):
+        proof = await asyncio.to_thread(self.volumes.proof, allocation.key, transfer)
+        if proof is not None:
+            return proof
+        machine = self._machines.get(transfer.source_machine)
+        if machine is None or not machine.alive:
+            raise CapabilityUnavailable(
+                "The previous placement cannot be proven stopped: it did not seal its volume")
+        async with asyncio.timeout(self.seal_seconds):
+            sealed = await machine.channel.request({"type": "seal"})
+        data = base64.b64decode(sealed["archive"], validate=True)
+        await asyncio.to_thread(self.volumes.seal, allocation.key, transfer.source_machine, machine.generation,
+                                data, sealed["sha256"])
+        machine.channel.proc.kill()
+        await asyncio.gather(machine.channel.reader, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await self.dispatcher.stop(allocation.key, transfer.source_machine)
+        proof = await asyncio.to_thread(self.volumes.proof, allocation.key, transfer)
+        if proof is None:
+            raise CapabilityUnavailable("The previous placement's seal was not recorded")
+        return proof
+
+    async def fence(self, allocation):
+        await asyncio.to_thread(self.volumes.revoke, allocation.key)
+        for machine_id, machine in list(self._machines.items()):
+            if machine.allocation == allocation.key:
+                machine.channel.proc.kill()
+                with contextlib.suppress(Exception):
+                    await self.dispatcher.stop(allocation.key, machine_id)
+
+    # The node's connection
+
+    async def _accept(self, reader, writer):
+        async def refuse(code, detail=None):
+            self.refusals.append({"code": code, **(detail or {})})
+            with contextlib.suppress(Exception):
+                writer.write((json.dumps({"type": "refused", "code": code}) + "\n").encode())
+                await writer.drain()
+                writer.close()
+
+        try:
+            async with asyncio.timeout(10):
+                hello = json.loads(await reader.readline())
+            allocation, machine_id, generation = hello["allocation"], hello["machine"], int(hello["generation"])
+        except Exception:
+            return await refuse("invalid_hello")
+        detail = {"machine": machine_id, "generation": generation}
+        pending = self._orders.get(machine_id)
+        if pending is None:
+            # No order is open for it: an old placement coming back by itself.
+            return await refuse("no_order", detail)
+        order, ready = pending
+        if (order.allocation, order.generation) != (allocation, generation) or not hmac.compare_digest(
+                order_mac(order.secret, allocation, machine_id, generation), str(hello.get("mac", ""))):
+            return await refuse("unauthenticated", detail)
+        try:
+            restore = await asyncio.to_thread(self.volumes.begin, allocation, machine_id, generation)
+            archive = None if restore is None else base64.b64encode(
+                await asyncio.to_thread(self.volumes.read, allocation, restore)).decode()
+        except VolumeRefused as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            return await refuse(exc.code, detail)
+        writer.write((json.dumps({"type": "welcome", "restore": restore, "archive": archive}) + "\n").encode())
+        await writer.drain()
+
+        def remove(closed):
+            known = self._machines.get(machine_id)
+            if known is not None and known.channel is closed:
+                self._machines.pop(machine_id, None)
+
+        channel = GuestChannel(_SocketProcess(reader, writer), _NoLock(), (machine_id, generation), 10**7, remove, MAX_FRAME)
+        machine = _Machine(channel, generation, allocation)
+        self._machines[machine_id] = machine
+        try:
+            # The node answers only after it restored its disk and holds it.
+            await channel.request({"type": "catalog"})
+        except Exception as exc:
+            channel.proc.kill()
+            if not ready.done():
+                ready.set_exception(CapabilityUnavailable("The node could not serve the computer"))
+            return
+        if not ready.done():
+            ready.set_result(machine)
+
+
+# The node's side
+
+
+async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Path, Path], Awaitable[Any]]):
+    """Run one placement on this node until it is sealed or its connection ends.
+
+    `build_host(disk, state)` returns a capability host (with providers over
+    `disk`) owned by the node's operator. The disk of each placement is its
+    own directory under `home`; a placement that ended without sealing keeps
+    its directory, which is never canonical.
+    """
+    from openagent_capability_host.stdio import serve
+
+    from .computer_volumes import LocalVolume
+
+    order = PlacementOrder(**order)
+    home = Path(home)
+    root = home / "placements" / hashlib.sha256(order.allocation.encode()).hexdigest()[:32] / f"{order.machine_id}-{order.generation}"
+    disk, fence, state = root / "disk", root / "fence", root / "state"
+    if order.resume and not disk.is_dir():
+        return {"outcome": "refused", "code": "no_disk"}
+    for directory in (disk, fence, state):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    host_name, port = order.controller.rsplit(":", 1)
+    reader, writer = await asyncio.open_connection(host_name, int(port), limit=MAX_FRAME)
+    try:
+        writer.write((json.dumps({"type": "hello", "allocation": order.allocation, "machine": order.machine_id,
+                                  "generation": order.generation,
+                                  "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation)})
+                      + "\n").encode())
+        await writer.drain()
+        welcome = json.loads(await reader.readline() or b"{}")
+        if welcome.get("type") != "welcome":
+            return {"outcome": "refused", "code": welcome.get("code", "closed")}
+        if welcome.get("archive"):
+            await asyncio.to_thread(restore_archive, base64.b64decode(welcome["archive"]), welcome["restore"], disk)
+        # This node's own fence: one writer process for this placement's disk.
+        claim = await asyncio.to_thread(LocalVolume(fence, order.allocation).claim, order.machine_id, order.generation,
+                                        contained=False)
+        host = await build_host(disk, state)
+        inner = asyncio.StreamReader(limit=MAX_FRAME)
+        serving = asyncio.create_task(serve(host, inner, writer))
+        sealed = None
+        try:
+            while line := await reader.readline():
+                try:
+                    request = json.loads(line)
+                except ValueError:
+                    continue
+                if request.get("type") == "seal":
+                    sealed = request.get("id")
+                    break
+                inner.feed_data(line)
+        finally:
+            inner.feed_eof()
+            await asyncio.gather(serving, return_exceptions=True)
+            await host.close()
+            # Every process the providers started has ended with the host.
+            claim.stop()
+        if sealed is None:
+            return {"outcome": "disconnected"}
+        data = await asyncio.to_thread(archive_directory, disk)
+        digest = hashlib.sha256(data).hexdigest()
+        writer.write((json.dumps({"type": "response", "id": sealed, "ok": True,
+                                  "result": {"sha256": digest, "archive": base64.b64encode(data).decode()}},
+                                 separators=(",", ":")) + "\n").encode())
+        await writer.drain()
+        return {"outcome": "sealed", "sha256": digest}
+    finally:
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()

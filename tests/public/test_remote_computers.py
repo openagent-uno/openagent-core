@@ -1,0 +1,316 @@
+"""Agent turns on computers placed on two remote nodes.
+
+Each node is a separate operating-system process with its own home
+directory. Orders reach it on a loopback TCP port, as a host's dispatcher
+would deliver them, and its placements connect back to the controller over
+TCP. Turns run through the runtime and the broker. The move is a planned
+drain: the node stops, seals its disk into the canonical volume and the next
+node starts from it. Failures injected here are a node killed without
+sealing and an old node replaying its order. They do not prove fencing of a
+node that keeps running unobserved, egress closure or two physical hosts.
+"""
+
+import asyncio
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from openagent_core import ExecutionContext, PrincipalRef, RunRequest, Runtime, RuntimeServices, RuntimeSettings
+from openagent_core.capabilities import CapabilityUnavailable
+from openagent_core.computer_tasks import COMPUTER_OPERATE, ComputerTask, TaskComputerBroker
+from openagent_core.remote_computers import RemoteComputers, restore_archive
+from openagent_storage_sqlite import SqliteRuntimeStore
+from test_computer_ownership import Policy
+from test_computer_shared_devices import Steps
+
+PROVIDERS = all(
+    importlib.util.find_spec(name)
+    for name in ("openagent_capability_host", "openagent_filesystem", "openagent_shell")
+)
+NODE = Path(__file__).parent / "fixtures" / "remote_node.py"
+
+
+class Nodes:
+    """The host's dispatcher in this laboratory: two node processes, chosen by target."""
+
+    def __init__(self, root, environment):
+        self.root, self.environment = root, environment
+        self.processes, self.ports, self.log, self.holder = {}, {}, [], {}
+
+    def boot(self, name):
+        home = self.root / name
+        port_file = self.root / f"{name}.port"
+        port_file.unlink(missing_ok=True)
+        self.processes[name] = subprocess.Popen(
+            [sys.executable, "-P", "-s", str(NODE), str(home), str(port_file)], env=self.environment,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(200):
+            if port_file.exists() and port_file.read_text():
+                self.ports[name] = int(port_file.read_text())
+                return
+            import time
+            time.sleep(0.05)
+        raise RuntimeError(f"{name} did not start")
+
+    def kill(self, name):
+        self.processes[name].send_signal(signal.SIGKILL)
+        self.processes[name].wait()
+
+    def close(self):
+        for process in self.processes.values():
+            if process.poll() is None:
+                process.terminate()
+                process.wait(10)
+
+    async def send(self, name, request):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.ports[name])
+        writer.write((json.dumps(request) + "\n").encode())
+        await writer.drain()
+        await reader.readline()
+        writer.close()
+
+    async def start(self, order):
+        name = self.holder.get(order.machine_id) if order.resume else (order.target or "node-a")
+        self.holder[order.machine_id] = name
+        self.log.append({"node": name, "order": order.to_wire()})
+        await self.send(name, {"op": "start", "order": order.to_wire()})
+
+    async def stop(self, allocation, machine_id):
+        if machine_id in self.holder:
+            await self.send(self.holder[machine_id], {"op": "stop", "machine": machine_id})
+
+    def outcomes(self, name):
+        path = self.root / name / "outcomes.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@unittest.skipUnless(PROVIDERS, "Requires the capability host with the filesystem and shell providers")
+class RemoteNodes(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        controller = self.root / "controller"
+        controller.mkdir(mode=0o700)
+        environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                       "PYTHONPATH": os.pathsep.join(p for p in sys.path if p and Path(p).is_dir())}
+        self.nodes = Nodes(self.root, environment)
+        self.addCleanup(self.nodes.close)
+        for name in ("node-a", "node-b"):
+            self.nodes.boot(name)
+        self.machines = RemoteComputers(controller, self.nodes, connect_seconds=20)
+        await self.machines.start()
+        self.addAsyncCleanup(self.machines.close)
+        self.policy, self.steps = Policy(), Steps()
+        self.engine = create_async_engine("sqlite+aiosqlite:///" + str(self.root / "control.db"))
+        self.addAsyncCleanup(self.engine.dispose)
+        self.broker = TaskComputerBroker(self.engine, self.policy, self.machines, self.machines,
+                                         control_hold_seconds=60, reviewed_servers=("filesystem", "shell"),
+                                         running_recheck_seconds=0.2)
+        self.machines.bind(self.broker)
+        await self.broker.initialize()
+        self.runtime = Runtime(RuntimeSettings("agent"),
+                               RuntimeServices(SqliteRuntimeStore(self.root / "runs.db"), self.steps, self.policy))
+        await self.runtime.start()
+        self.addAsyncCleanup(self.runtime.close)
+        self.tenant = uuid4().hex
+        self.desk = ComputerTask("project", "desk", "sealed-base", owner=PrincipalRef("host", self.tenant, "agent", "agent"))
+        self.admin, self.alice, self.operator = (self.context(name) for name in ("admin", "alice", "operator"))
+        await self.broker.grant_access(self.admin, self.desk, self.alice.initiator, COMPUTER_OPERATE, session_id=self.alice.session_id)
+        await self.broker.grant_access(self.admin, self.desk, self.operator.initiator, {"computer.transfer"}, session_id=self.operator.session_id)
+
+    def context(self, user):
+        p = PrincipalRef("host", self.tenant, user)
+        return ExecutionContext(p, p, p, "room-" + user, "agent", (p,))
+
+    async def turn(self, context, steps, *, status="success"):
+        await self.broker.provision(context, self.desk)
+        lease = await self.broker.attach(context, self.desk)
+        async with self.broker.tools(self.runtime.capabilities, context, lease) as bound:
+            record = await self.runtime.submit(RunRequest(uuid4().hex, bound.session_id, uuid4().hex, json.dumps(steps)), bound)
+            done = await asyncio.wait_for(self.runtime.wait(record.run_id, bound), 90)
+            if status is not None:
+                self.assertEqual(done.status, status, done)
+            return lease, done.output
+
+    @staticmethod
+    def text(result):
+        return result["content"][0]["text"]
+
+    async def test_work_assigned_to_a_node_moves_with_its_files_on_drain(self):
+        first, outputs = await self.turn(self.alice, [
+            ["write_file", {"path": "report.txt", "content": "quarterly figures"}],
+            ["shell_exec", {"command": "printf once >> effects.txt"}],
+        ])
+        self.assertFalse(any(output.get("isError") for output in outputs), outputs)
+        self.assertEqual([row["node"] for row in self.nodes.log], ["node-a"])
+        first_order = self.nodes.log[0]["order"]
+
+        # Drain node A: it seals its disk; node B starts from that archive.
+        done = await self.broker.transfer(self.operator, self.desk, "drain-a-1", target="node-b")
+        self.assertEqual((done.state, done.exclusion.kind), ("completed", "stopped"))
+        record = self.machines.volumes.state(first.allocation)
+        self.assertEqual(record["latest"], done.exclusion.evidence_sha256)
+        self.assertIn(first.machine_id, record["retired"])
+        canonical = self.root / "canonical"
+        restore_archive(self.machines.volumes.read(first.allocation, record["latest"]), record["latest"], canonical)
+        self.assertEqual((canonical / "report.txt").read_text(), "quarterly figures")
+
+        # The same drain repeated returns the same record and seals nothing more.
+        again = await self.broker.transfer(self.operator, self.desk, "drain-a-1", target="node-b")
+        self.assertEqual((again.state, again.exclusion.evidence_sha256), ("completed", done.exclusion.evidence_sha256))
+        self.assertEqual(len(self.machines.volumes.state(first.allocation)["archives"]), 1)
+
+        moved, outputs = await self.turn(self.alice, [
+            ["read_text_file", {"path": "report.txt"}],
+            ["read_text_file", {"path": "effects.txt"}],
+        ])
+        self.assertEqual([self.text(output) for output in outputs], ["quarterly figures", "once"])
+        self.assertEqual(self.nodes.log[-1]["node"], "node-b")
+        # Same computer: same allocation and owner, a new placement above the old one.
+        self.assertEqual((moved.allocation, moved.owner), (first.allocation, first.owner))
+        self.assertNotEqual(moved.machine_id, first.machine_id)
+        self.assertGreater(moved.generation, first.generation)
+        self.assertGreater(moved.epoch, done.epoch)
+        self.assertEqual(sum(1 for row in self.nodes.log if row["order"]["machine_id"] == moved.machine_id), 1)
+
+        # Node A comes back and replays its old order: refused, nothing canonical changes.
+        before = self.machines.volumes.state(first.allocation)
+        await self.nodes.send("node-a", {"op": "replay", "order": first_order})
+        for _ in range(100):
+            if any(row.get("outcome") == "refused" for row in self.nodes.outcomes("node-a")):
+                break
+            await asyncio.sleep(0.05)
+        self.assertIn({"machine": first.machine_id, "generation": first.generation, "outcome": "refused", "code": "no_order"},
+                      self.nodes.outcomes("node-a"))
+        self.assertEqual(self.machines.volumes.state(first.allocation), before)
+        # The effect ran once, on node A, before the move: node B never ran it again.
+        _, outputs = await self.turn(self.alice, [["read_text_file", {"path": "effects.txt"}]])
+        self.assertEqual(self.text(outputs[0]), "once")
+
+    async def test_a_node_lost_without_sealing_keeps_the_computer_closed(self):
+        first, _ = await self.turn(self.alice, [["write_file", {"path": "notes.txt", "content": "kept"}]])
+        self.nodes.kill("node-a")
+        await asyncio.sleep(0.5)
+        with self.assertRaises(CapabilityUnavailable) as refused:
+            await self.broker.transfer(self.operator, self.desk, "recover-1", target="node-b")
+        self.assertIn("cannot be proven stopped", str(refused.exception))
+        status = await self.broker.transfer_status(self.operator, self.desk, "recover-1")
+        self.assertEqual((status.state, status.exclusion), ("fencing", None))
+        with self.assertRaises(CapabilityUnavailable):
+            await self.broker.attach(self.alice, self.desk)
+        # Nothing canonical exists to start node B from, and node B was never ordered.
+        self.assertIsNone(self.machines.volumes.state(first.allocation)["latest"])
+        self.assertEqual([row["node"] for row in self.nodes.log], ["node-a"])
+        # Node A's own disk keeps the unsealed file: data is not deleted.
+        disks = list((self.root / "node-a" / "placements").rglob("notes.txt"))
+        self.assertEqual([path.read_text() for path in disks], ["kept"])
+
+    async def test_the_failover_qualification_withholds_a_lost_node(self):
+        from openagent_core.capabilities import CapabilityCatalog
+        from openagent_core.computer_qualification import qualify_failover
+
+        broker, nodes, user, controller = self.broker, self.nodes, self.alice, self.machines
+        catalog = CapabilityCatalog(self.policy)
+
+        class Harness:
+            async def _use(self, lease, name, arguments):
+                async with broker.tools(catalog, user, lease) as bound:
+                    tool = next(t for t in await catalog.discover(bound) if t.name == name)
+                    return await catalog.call_tool(tool.tool_ref, arguments, bound)
+
+            async def write(self, lease, text):
+                await self._use(lease, "write_file", {"path": "note.txt", "content": text})
+
+            async def read(self, lease):
+                return (await self._use(lease, "read_text_file", {"path": "note.txt"}))["content"][0]["text"]
+
+            async def crash(self, lease):
+                nodes.kill("node-a")
+                await asyncio.sleep(0.3)
+
+            async def revive(self, lease):
+                # Node A boots again and replays every order it ever received.
+                # It could write only if the controller accepted one of them.
+                nodes.boot("node-a")
+                refused = len(controller.refusals)
+                replays = [row["order"] for row in nodes.log if row["node"] == "node-a"]
+                for order in replays:
+                    await nodes.send("node-a", {"op": "replay", "order": order})
+                for _ in range(100):
+                    if len(controller.refusals) - refused >= len(replays):
+                        break
+                    await asyncio.sleep(0.05)
+                return len(controller.refusals) - refused < len(replays)
+
+            async def recover(self, lease):
+                pass  # No isolation of a lost node exists in this laboratory.
+
+        report = await qualify_failover(broker, Harness(), user=self.alice, operator=self.operator, task=self.desk,
+                                        transfer_id="failover-1")
+        self.assertEqual(report.exclusion, "withheld")
+        self.assertEqual(report.steps, ["written", "crashed", "withheld", "still withheld after recovery"])
+        self.assertTrue(all(row["code"] in ("no_order",) for row in self.machines.refusals))
+
+
+class SealedVolumeRecord(unittest.TestCase):
+    """The canonical record alone decides who may write and what is canonical."""
+
+    def setUp(self):
+        from openagent_core.remote_computers import SealedVolumes
+        self.volumes = SealedVolumes(Path(self.enterContext(TemporaryDirectory())) / "volumes")
+
+    def transfer(self, tid, source, generation):
+        from openagent_core.computer_tasks import ComputerTransfer
+        return ComputerTransfer("alloc", tid, "fencing", 2, source, source, generation)
+
+    def test_one_writer_one_seal_and_no_return(self):
+        import hashlib
+        from openagent_core.remote_computers import VolumeRefused
+        v = self.volumes
+        self.assertIsNone(v.begin("alloc", "m-a", 1))
+        with self.assertRaises(VolumeRefused) as busy:
+            v.begin("alloc", "m-b", 2)
+        self.assertEqual(busy.exception.code, "busy")
+        # Reconnecting continues its own disk at its own generation, never from an archive.
+        self.assertIsNone(v.begin("alloc", "m-a", 1))
+        with self.assertRaises(VolumeRefused):
+            v.begin("alloc", "m-a", 2)
+        data = b"disk-a"
+        sha = hashlib.sha256(data).hexdigest()
+        with self.assertRaises(VolumeRefused) as other:
+            v.seal("alloc", "m-b", 2, data, sha)
+        self.assertEqual(other.exception.code, "not_writer")
+        v.seal("alloc", "m-a", 1, data, sha)
+        with self.assertRaises(VolumeRefused):
+            v.seal("alloc", "m-a", 1, b"later", hashlib.sha256(b"later").hexdigest())
+        proof = v.proof("alloc", self.transfer("t1", "m-a", 1))
+        self.assertEqual((proof.kind, proof.evidence_sha256), ("stopped", sha))
+        self.assertEqual(v.proof("alloc", self.transfer("t1", "m-a", 1)), proof)
+        for machine, generation, code in (("m-a", 2, "retired"), ("m-b", 1, "stale_generation")):
+            with self.assertRaises(VolumeRefused) as refused:
+                v.begin("alloc", machine, generation)
+            self.assertEqual(refused.exception.code, code)
+        v.admit("alloc", self.transfer("t1", "m-a", 1), "m-b")
+        with self.assertRaises(VolumeRefused) as not_admitted:
+            v.begin("alloc", "m-c", 2)
+        self.assertEqual(not_admitted.exception.code, "not_admitted")
+        self.assertEqual(v.begin("alloc", "m-b", 2), sha)
+        v.revoke("alloc")
+        with self.assertRaises(VolumeRefused):
+            v.begin("alloc", "m-d", 9)
+
+    def test_a_proof_needs_the_sources_seal(self):
+        self.volumes.begin("alloc", "m-a", 1)
+        self.assertIsNone(self.volumes.proof("alloc", self.transfer("t1", "m-a", 1)))
+
+
+if __name__ == "__main__":
+    unittest.main()

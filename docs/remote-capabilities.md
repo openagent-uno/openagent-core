@@ -717,6 +717,60 @@ enforcing it, which the qualification rejects. No Kubernetes, CSI or network
 block storage backend was available for this candidate; such an adapter is
 unqualified until it passes this qualification on its real backend.
 
+### Computers on remote nodes
+
+`openagent_core.remote_computers.RemoteComputers(home, dispatcher)` is a
+placement provider and transport for machines that run on other hosts. Core
+never chooses or reaches a node: the host's `PlacementDispatcher` receives a
+`PlacementOrder` (allocation, machine, generation, controller address, a
+per-order secret, the canonical archive to start from and the transfer's
+opaque `target`) and delivers it to a node it authorizes. The node connects
+back to the controller, proves the order with an HMAC of the secret, and
+serves the guest protocol with `serve_placement(order, home, build_host)`.
+
+```python
+machines = RemoteComputers(private_home, host_dispatcher, listen=("0.0.0.0", 7700), advertise="ctl.example:7700")
+await machines.start()
+broker = TaskComputerBroker(engine, authorizer, machines, machines)
+machines.bind(broker)
+```
+
+Each node writes only its own disk. The authority's copy is the canonical
+volume in `SealedVolumes` next to the controller:
+
+- A move is planned. `exclude` asks the current placement to seal: it stops
+  its capability host and every process it started, archives its disk and
+  returns the archive, which becomes canonical. The proof is `stopped` with
+  the archive's digest. The next placement starts from exactly that archive.
+- The record admits one writer at a time, refuses retired placements,
+  generations at or below its floor and any machine other than the admitted
+  successor, and accepts one seal, from the current writer only. A node that
+  comes back with an old order is refused (`no_order`) and cannot replace
+  the canonical volume.
+- A placement that reconnects without a move resumes its own disk at the same
+  generation (`resume`), delivered to the node that holds it; it is never
+  restarted from an older archive, which would silently drop confirmed
+  writes. A node without that disk refuses the order.
+- A placement lost without sealing (a crashed, powered-off or partitioned
+  node) cannot be proven stopped: `exclude` raises, the transfer stays in
+  `fencing` and the computer stays closed. Its node keeps its unsealed disk.
+  Recovering it needs isolation of that node or an explicit operator
+  decision outside this contract.
+
+The reference transport carries an archive in one frame (24 MiB) and uses
+plain TCP; a host runs it over its own authenticated, encrypted channel to
+its nodes. It is not fencing of a node that keeps running unobserved, egress
+closure or live migration.
+
+`tests/public/test_remote_computers.py` runs two node daemons as separate
+processes with their own homes on loopback TCP: agent turns through the
+runtime and the broker write a file and run a command on node A, a drain
+moves the computer to node B, which reads the same file and sees the
+command's effect once, a repeated drain changes nothing, node A replaying its
+old order is refused, a node killed without sealing keeps the computer
+closed, and `qualify_failover` reports a lost node as `withheld`. These are
+processes on one host, not two physical hosts.
+
 ### The guest protocol
 
 `openagent_capability_host.stdio.serve(host, reader, writer)` answers one
