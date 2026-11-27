@@ -757,6 +757,12 @@ volume in `SealedVolumes` next to the controller:
   Recovering it needs isolation of that node or an explicit operator
   decision outside this contract.
 
+A dispatcher may also implement `authenticate(order, attestation)`: the
+node presents in its hello whatever its host gave it with the order (for
+example a document the host's node registry signed for the node that took
+the order), and a connection is accepted only when the host recognises it.
+A connection that fails it is refused as `unattested`.
+
 The reference transport carries an archive in one frame (24 MiB) and uses
 plain TCP; a host runs it over its own authenticated, encrypted channel to
 its nodes. It is not fencing of a node that keeps running unobserved, egress

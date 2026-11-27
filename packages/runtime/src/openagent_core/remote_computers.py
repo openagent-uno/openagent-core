@@ -101,6 +101,12 @@ class PlacementDispatcher(Protocol):
         """Release a placement's node resources once it sealed, or on revocation."""
         ...
 
+    # Optional:
+    # async def authenticate(self, order: PlacementOrder, attestation: Any) -> bool
+    #     The host's proof of which node connected for `order` (for example a
+    #     document its node registry signed for the node that took the order).
+    #     When present, a connection is accepted only if it returns True.
+
 
 def order_mac(secret: str, allocation: str, machine: str, generation: int) -> str:
     message = f"{allocation}\n{machine}\n{generation}".encode()
@@ -487,6 +493,14 @@ class RemoteComputers(GuestTransport):
         if (order.allocation, order.generation) != (allocation, generation) or not hmac.compare_digest(
                 order_mac(order.secret, allocation, machine_id, generation), str(hello.get("mac", ""))):
             return await refuse("unauthenticated", detail)
+        authenticate = getattr(self.dispatcher, "authenticate", None)
+        if callable(authenticate):
+            try:
+                attested = await authenticate(order, hello.get("attestation"))
+            except Exception:
+                attested = False
+            if attested is not True:
+                return await refuse("unattested", detail)
         try:
             restore = await asyncio.to_thread(self.volumes.begin, allocation, machine_id, generation)
             archive = None if restore is None else base64.b64encode(
@@ -533,6 +547,9 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
 
     from .computer_volumes import LocalVolume
 
+    order = dict(order)
+    # The host's proof of this node's identity for the order, presented as is.
+    attestation = order.pop("attestation", None)
     order = PlacementOrder(**order)
     home = Path(home)
     root = home / "placements" / hashlib.sha256(order.allocation.encode()).hexdigest()[:32] / f"{order.machine_id}-{order.generation}"
@@ -545,7 +562,7 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
     reader, writer = await asyncio.open_connection(host_name, int(port), limit=MAX_FRAME)
     try:
         writer.write((json.dumps({"type": "hello", "allocation": order.allocation, "machine": order.machine_id,
-                                  "generation": order.generation,
+                                  "generation": order.generation, "attestation": attestation,
                                   "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation)})
                       + "\n").encode())
         await writer.drain()

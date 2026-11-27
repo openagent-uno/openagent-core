@@ -259,6 +259,36 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.steps, ["written", "crashed", "withheld", "still withheld after recovery"])
         self.assertTrue(all(row["code"] in ("no_order",) for row in self.machines.refusals))
 
+    async def test_the_host_authenticates_which_node_connected(self):
+        attested = []
+
+        async def authenticate(order, attestation):
+            attested.append(attestation)
+            return attestation == {"node": order.target or "node-a", "machine": order.machine_id}
+
+        # Each node presents what its host gave it; here the dispatcher adds it.
+        start = self.nodes.start
+
+        async def start_with_attestation(order, forged=False):
+            name = order.target or "node-a"
+            self.nodes.holder[order.machine_id] = name
+            self.nodes.log.append({"node": name, "order": order.to_wire()})
+            wire = {**order.to_wire(), "attestation": {"node": "node-x" if forged else name, "machine": order.machine_id}}
+            await self.nodes.send(name, {"op": "start", "order": wire})
+
+        self.nodes.authenticate = authenticate
+        self.nodes.start = lambda order: start_with_attestation(order, forged=True)
+        self.machines.connect_seconds = 3
+        with self.assertRaises(CapabilityUnavailable):
+            await self.turn(self.alice, [["write_file", {"path": "x.txt", "content": "x"}]])
+        self.assertIn("unattested", [row["code"] for row in self.machines.refusals])
+        self.nodes.start = start_with_attestation
+        self.machines.connect_seconds = 20
+        _, outputs = await self.turn(self.alice, [["write_file", {"path": "x.txt", "content": "x"}]])
+        self.assertFalse(any(output.get("isError") for output in outputs))
+        self.assertEqual(attested[-1], {"node": "node-a", "machine": attested[-1]["machine"]})
+        self.nodes.start = start
+
 
 class SealedVolumeRecord(unittest.TestCase):
     """The canonical record alone decides who may write and what is canonical."""
