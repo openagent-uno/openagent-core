@@ -126,6 +126,14 @@ class PlacementDispatcher(Protocol):
     #     closes the channel, and so does a whole lease without True.
 
 
+# Version of the open-channel authorization contract: 1 means RemoteComputers
+# asks a dispatcher's `authorized(order)` for every open channel and closes
+# the channel on False or after a lease without an answer. A host reads it
+# to know whether a withdrawn permission ends channels already open; with an
+# older runtime (no constant) it does not.
+CHANNEL_AUTHORIZATION_CONTRACT = 1
+
+
 def order_mac(secret: str, allocation: str, machine: str, generation: int) -> str:
     message = f"{allocation}\n{machine}\n{generation}".encode()
     return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()

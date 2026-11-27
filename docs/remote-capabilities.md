@@ -805,6 +805,11 @@ example) closes it too, as `authorization_lapsed`. The placement then ends
 without sealing. The next use reopens it only through a new order the host
 accepts.
 
+`remote_computers.CHANNEL_AUTHORIZATION_CONTRACT` (1 since this contract)
+tells a host that the installed runtime enforces it; a runtime without the
+constant ignores `authorized`, and the host must not present open channels as
+revocable.
+
 This ends a permission; it does not prove the node stopped. Moving the
 computer still requires its seal or an exclusion proof.
 

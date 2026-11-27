@@ -617,3 +617,10 @@ class SealedVolumeRecord(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChannelAuthorizationContract(unittest.TestCase):
+    def test_the_contract_version_is_public(self):
+        from openagent_core import remote_computers
+
+        self.assertEqual(remote_computers.CHANNEL_AUTHORIZATION_CONTRACT, 1)
