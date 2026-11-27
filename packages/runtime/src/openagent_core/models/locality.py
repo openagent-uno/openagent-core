@@ -280,8 +280,9 @@ def enforce_model(model: Any) -> None:
     raise _refusal(runtime_id or getattr(model, "id", None), policy.mode)
 
 
-def allows_audio_row(row: dict) -> bool:
-    """Whether an audio (transcription or speech) row may be used."""
+def allows_provider_row(row: dict) -> bool:
+    """Whether a catalog row (audio, image or any typed route) may be used:
+    its endpoint is local, or with prefer_local it is a named reserve."""
     policy = effective_policy()
     if not policy.active:
         return True
@@ -289,11 +290,19 @@ def allows_audio_row(row: dict) -> bool:
     if _declared_endpoints():
         local = local_endpoint(row.get("base_url"))
     else:
-        local = metadata.get("locality") == "local"
+        local = metadata.get("locality") == "local" and _normalized_endpoint(row.get("base_url")) is not None
     if local:
         return True
-    reference = f"{row.get('provider_name') or ''}:{row.get('model') or ''}"
+    reference = str(row.get("runtime_id") or f"{row.get('provider_name') or ''}:{row.get('model') or ''}")
     return policy.mode == "prefer_local" and policy._reserve(reference)
+
+
+allows_audio_row = allows_provider_row
+
+
+# Variables a runtime forwards to every subprocess that may send requests on
+# its behalf (builtin MCP servers), so the policy holds there too.
+ENVIRONMENT = ("OPENAGENT_LOCALITY", "OPENAGENT_LOCALITY_RESERVES", "OPENAGENT_LOCALITY_ENDPOINTS")
 
 
 def allows_endpoint(base_url: Any) -> bool:
@@ -311,7 +320,7 @@ def attestation() -> dict:
         endpoints = len(_host_endpoints)
     return {"contract": CONTRACT_VERSION, "mode": policy.mode, "reserves": list(policy.reserves), "source": source,
             "hostLocked": source == "environment", "localEndpoints": endpoints,
-            "enforcement": ["model_attempts", "audio", "embeddings"]}
+            "enforcement": ["model_attempts", "audio", "embeddings", "images", "subprocesses"]}
 
 
 def _reset_for_tests() -> None:

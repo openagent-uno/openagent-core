@@ -519,6 +519,13 @@ def resolve_default_entry(entry: dict[str, Any], db_path: str | None = None) -> 
                 return None
 
         extra_env: dict[str, str] = dict(entry.get("env") or {})
+        # A builtin subprocess may send requests on the runtime's behalf (image
+        # generation, memory search): it enforces the same locality policy.
+        from openagent_core.models.locality import ENVIRONMENT as _LOCALITY_ENVIRONMENT
+        for _name in _LOCALITY_ENVIRONMENT:
+            _value = runtime_environment().get(_name)
+            if _value:
+                extra_env[_name] = _value
         # Every builtin gets OPENAGENT_DB_PATH, whether or not it looks like
         # it needs one. This used to be a hand-kept list of the servers known
         # to touch the shared SQLite DB — and the very next builtin that

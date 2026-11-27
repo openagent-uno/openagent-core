@@ -114,6 +114,9 @@ async def _capability_backend(requested_model: str = "", *, catalog_reference=Fa
         from openagent_core.image_generation import supports_image_generation, provider_image_model_id
         if not supports_image_generation(str(row["kind"] or "llm"), meta):
             continue
+        from openagent_core.models.locality import allows_provider_row
+        if not allows_provider_row({"base_url": row["base_url"], "metadata": meta, "provider_name": row["provider"], "model": row["model"]}):
+            continue
         from openagent_core.image_generation import images_endpoint
         provider_metadata = _json.loads(row["provider_metadata_json"] or "{}")
         if catalog_reference:
@@ -136,7 +139,11 @@ async def _capability_backend(requested_model: str = "", *, catalog_reference=Fa
 
 async def _image_backend(model: str) -> tuple[Optional[tuple[str, str, str]], Optional[str]]:
     """Resolve where to send an image request. Returns ``(backend, reason)``."""
+    from openagent_core.models.locality import allows_endpoint, effective_policy
+    restricted = effective_policy().active
     base = (runtime_environment().get("OPENAGENT_IMAGE_BASE_URL") or "").strip()
+    if base and not allows_endpoint(base):
+        base = ""  # Not a destination the locality policy allows.
     if base:
         return (
             _images_url(base),
@@ -149,8 +156,10 @@ async def _image_backend(model: str) -> tuple[Optional[tuple[str, str, str]], Op
         return backend, None
 
     api_key = (runtime_environment().get("OPENAI_API_KEY") or "").strip()
-    if api_key:
+    if api_key and not restricted:
         return ("https://api.openai.com/v1/images/generations", api_key, model), None
+    if restricted:
+        return None, "no image backend the locality policy allows: only this deployment's local endpoints (and, with prefer_local, the named reserves) may be used."
 
     return None, (
         "no image backend: no enabled model declares the "
@@ -274,6 +283,9 @@ async def generate_video(
 
     Returns ``{ok, local_path, remote_url}`` with ``ok=False`` and a
     ``reason`` when the Fal key is missing or generation fails."""
+    from openagent_core.models.locality import effective_policy
+    if effective_policy().active:
+        return {"ok": False, "reason": "video generation is not available under the locality policy: its only backend is a remote service."}
     api_key = (runtime_environment().get("FAL_KEY") or runtime_environment().get("FAL_API_KEY") or "").strip()
     if not api_key:
         return {

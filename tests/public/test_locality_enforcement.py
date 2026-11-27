@@ -81,7 +81,7 @@ class ModelAttemptTest(unittest.TestCase):
             self.refused(lambda: asyncio.run(attempt(model("https://api.vendor.example/v1", "vendor:large"))))
             self.assertEqual(locality.attestation(), {"contract": 1, "mode": "local_only", "reserves": [], "source": "environment",
                                                       "hostLocked": True, "localEndpoints": 1,
-                                                      "enforcement": ["model_attempts", "audio", "embeddings"]})
+                                                      "enforcement": ["model_attempts", "audio", "embeddings", "images", "subprocesses"]})
         # Without a host choice, configuration applies, and also to models
         # built before it changed.
         with host():
@@ -139,6 +139,78 @@ class AudioAndEmbeddingTest(unittest.TestCase):
             with host(**environment), patch.object(semantic_index, "runtime_environment", return_value=environment):
                 embedder = semantic_index.resolve_embedder()
                 self.assertEqual(embedder and embedder.base_url, expected)
+
+
+class ImageAndSubprocessTest(unittest.TestCase):
+    """Visual generation and builtin subprocesses follow the same policy."""
+
+    def tearDown(self):
+        locality._reset_for_tests()
+
+    def test_typed_catalog_routes_keep_only_allowed_destinations(self):
+        from openagent_core.models.catalog_routes import catalog_routes
+
+        rows = [
+            {"id": 1, "kind": "image", "provider_name": "onsite", "model": "img-local", "runtime_id": "onsite:img-local", "provider_id": 1,
+             "base_url": RELAY, "metadata": {}, "enabled": True, "provider_enabled": True},
+            {"id": 2, "kind": "image", "provider_name": "vendor", "model": "img-cloud", "runtime_id": "vendor:img-cloud", "provider_id": 2,
+             "base_url": "https://api.vendor.example/v1", "metadata": {"locality": "local"}, "enabled": True, "provider_enabled": True},
+            {"id": 3, "kind": "image", "provider_name": "other", "model": "img-reserve", "runtime_id": "other:img-reserve", "provider_id": 3,
+             "base_url": "https://api.other.example/v1", "metadata": {}, "enabled": True, "provider_enabled": True},
+        ]
+
+        class Store:
+            async def list_models_enriched(self, enabled_only=True):
+                return [dict(row) for row in rows]
+
+        class Guard:
+            async def ensure_fresh(self):
+                pass
+
+            def blocked_runtime_ids(self, entries):
+                return set()
+
+        def routed(**environment):
+            with host(**environment):
+                return [row["model"] for row in asyncio.run(catalog_routes(Store(), "image", guard=Guard()))]
+
+        self.assertEqual(routed(), ["img-local", "img-cloud", "img-reserve"])
+        self.assertEqual(routed(OPENAGENT_LOCALITY="local_only", OPENAGENT_LOCALITY_ENDPOINTS=RELAY), ["img-local"])
+        self.assertEqual(routed(OPENAGENT_LOCALITY="prefer_local", OPENAGENT_LOCALITY_ENDPOINTS=RELAY,
+                                OPENAGENT_LOCALITY_RESERVES="other:img-reserve"), ["img-local", "img-reserve"])
+
+    def test_image_and_video_generation_never_fall_back_to_a_remote_service(self):
+        from openagent_core.mcp.servers.media_gen import server
+
+        environment = {"OPENAGENT_LOCALITY": "local_only", "OPENAGENT_LOCALITY_ENDPOINTS": RELAY, "OPENAI_API_KEY": "sk-test",
+                       "OPENAGENT_IMAGE_BASE_URL": "https://api.vendor.example/v1", "FAL_KEY": "fal-test"}
+
+        async def no_catalog(*args, **kwargs):
+            return None
+
+        with host(**environment), patch.object(server, "runtime_environment", return_value=environment), \
+                patch.object(server, "_capability_backend", no_catalog):
+            backend, reason = asyncio.run(server._image_backend(""))
+            self.assertIsNone(backend)
+            self.assertIn("locality policy", reason)
+            video = asyncio.run(server.generate_video("a cat"))
+            self.assertFalse(video["ok"])
+            self.assertIn("locality policy", video["reason"])
+        # A host-declared local image endpoint stays usable.
+        local = dict(environment, OPENAGENT_IMAGE_BASE_URL=RELAY)
+        with host(**local), patch.object(server, "runtime_environment", return_value=local):
+            backend, _ = asyncio.run(server._image_backend(""))
+            self.assertTrue(backend[0].startswith(RELAY))
+
+    def test_builtin_subprocesses_receive_the_policy(self):
+        from openagent_core.mcp import builtins
+
+        environment = {"OPENAGENT_LOCALITY": "local_only", "OPENAGENT_LOCALITY_ENDPOINTS": RELAY}
+        with patch.object(builtins, "runtime_environment", return_value=environment):
+            entry = builtins.resolve_default_entry({"name": "media-gen", "builtin": "media-gen"}, db_path="/tmp/agent.sqlite")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["env"]["OPENAGENT_LOCALITY"], "local_only")
+        self.assertEqual(entry["env"]["OPENAGENT_LOCALITY_ENDPOINTS"], RELAY)
 
 
 if __name__ == "__main__":

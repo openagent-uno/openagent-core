@@ -40,6 +40,10 @@ async def catalog_routes(db, kind, *, preferred_id=None, guard=None):
         rows = [row for row in rows if row.get("kind") == kind]
         rows.sort(key=lambda row: (str(row.get("updated_at") or ""), row["id"]), reverse=True)
     rows = [row for row in rows if row.get("enabled", True) and row.get("provider_enabled", True)]
+    # Typed routes (images, transcription, speech) go only where the locality
+    # policy allows, whatever the preference or fallback order.
+    from .locality import allows_provider_row
+    rows = [row for row in rows if allows_provider_row(row)]
     if preferred_id is not None:
         rows.sort(key=lambda row: row["id"] != preferred_id)
     primary = rows[0]["id"] if rows else None

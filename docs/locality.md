@@ -53,6 +53,19 @@ enforced where a request leaves the runtime, for every request:
 - **Embeddings.** The embedding endpoint must be a host-declared local
   endpoint. Any process that forwards `OPENAGENT_EMBEDDING_*` to a
   subprocess must forward `OPENAGENT_LOCALITY*` too.
+- **Images and video.** Typed catalog routes (`catalog_routes`, used for
+  images, transcription and speech) keep only allowed rows. The builtin
+  `media-gen` server ignores an `OPENAGENT_IMAGE_BASE_URL` that is not local,
+  never falls back to `OPENAI_API_KEY`, selects catalog rows with the same
+  rule, and refuses video generation, whose only backend is remote.
+- **Builtin subprocesses.** Every builtin MCP subprocess receives
+  `OPENAGENT_LOCALITY`, `OPENAGENT_LOCALITY_RESERVES` and
+  `OPENAGENT_LOCALITY_ENDPOINTS` from the runtime, so the policy holds there.
+
+The policy covers the destinations of model providers (chat, vision,
+transcription, speech, images, embeddings). Tools that reach other services
+(web search, connectors, MCP servers configured by the operator) follow their
+own policy; the locality policy does not decide where a tool sends data.
 
 A request may go to:
 
@@ -77,7 +90,7 @@ enforces:
 ```json
 {"contract": 1, "mode": "local_only", "reserves": [], "source": "environment",
  "hostLocked": true, "localEndpoints": 1,
- "enforcement": ["model_attempts", "audio", "embeddings"]}
+ "enforcement": ["model_attempts", "audio", "embeddings", "images", "subprocesses"]}
 ```
 
 A host relies on a restrictive policy only when the runtime it starts
