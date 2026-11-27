@@ -180,40 +180,30 @@ class VolumeRefused(CapabilityUnavailable):
 
 
 class SealedVolumes:
-    """The canonical volume of each computer on the authority's own disk.
+    """The canonical volume of each computer, in the authority's volume store.
 
     The record keeps the admitted successor, the live writer, retired
     placements, the generation floor, the highest admission epoch, every
-    sealed archive and the proof of each transfer. It is updated under an
-    exclusive file lock, so concurrent controllers on this host agree.
+    sealed archive and the proof of each transfer. By default the store is
+    the authority's own disk (`FileVolumeStore`: records under an exclusive
+    file lock, so concurrent controllers on this host agree). A host can pass
+    a `controller_store.SqlVolumeStore` instead: the records are then written
+    only under that controller's current lease, and another controller can
+    take over from the same database.
     """
 
-    def __init__(self, root):
-        self.root = Path(root)
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    def __init__(self, root_or_store):
+        from .controller_store import FileVolumeStore
 
-    def _dir(self, allocation):
-        name = hashlib.sha256(allocation.encode()).hexdigest()[:32]
-        path = self.root / name
-        (path / "archives").mkdir(mode=0o700, parents=True, exist_ok=True)
-        return path
+        if isinstance(root_or_store, (str, os.PathLike)):
+            self.store = FileVolumeStore(root_or_store)
+            self.root = Path(root_or_store)
+        else:
+            self.store = root_or_store
+        self.archives = getattr(self.store, "archives", self.store)
 
-    @contextlib.contextmanager
     def _record(self, allocation):
-        path = self._dir(allocation)
-        with (path / "record.lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            file = path / "record.json"
-            record = json.loads(file.read_text()) if file.exists() else {
-                "allocation": allocation, "floor": 0, "epoch": 0, "writer": None, "admitted": None,
-                "retired": [], "latest": None, "archives": {}, "transfers": {}, "revoked": False}
-
-            def save():
-                temporary = file.with_suffix(".tmp")
-                temporary.write_text(json.dumps(record, sort_keys=True))
-                os.replace(temporary, file)
-
-            yield record, save
+        return self.store.record(allocation)
 
     def state(self, allocation) -> dict[str, Any]:
         with self._record(allocation) as (record, _):
@@ -239,6 +229,10 @@ class SealedVolumes:
                 if writer["generation"] != generation:
                     raise VolumeRefused("stale_generation", "This placement continues at its own generation")
                 return None
+            if record["latest"] is not None and not self.archives.has_archive(allocation, record["latest"]):
+                # The decisions say which archive the computer continues from;
+                # without those bytes it is never started empty instead.
+                raise VolumeRefused("volume_unavailable", "The sealed archive this computer continues from is not available")
             record["writer"] = {"machine": machine, "generation": generation}
             record["admitted"] = machine
             record["floor"] = max(record["floor"], generation - 1)
@@ -260,14 +254,15 @@ class SealedVolumes:
         """Accept the stopped writer's archive once, retire it, and make it canonical."""
         if hashlib.sha256(data).hexdigest() != sha256:
             raise VolumeRefused("digest_mismatch", "The archive does not match its digest")
+        # Content-addressed, written first and outside the record's
+        # transaction: an archive no record names is never used.
+        with self._record(allocation) as (record, _):
+            if record["writer"] != {"machine": machine, "generation": generation}:
+                raise VolumeRefused("not_writer", "Only the live writer may seal the computer")
+        self.archives.write_archive(allocation, sha256, data)
         with self._record(allocation) as (record, save):
             if record["writer"] != {"machine": machine, "generation": generation}:
                 raise VolumeRefused("not_writer", "Only the live writer may seal the computer")
-            path = self._dir(allocation) / "archives" / sha256
-            if not path.exists():
-                temporary = path.with_suffix(".tmp")
-                temporary.write_bytes(data)
-                os.replace(temporary, path)
             record["archives"][sha256] = {"machine": machine, "generation": generation, "at": round(time.time(), 3)}
             record["latest"] = sha256
             record["retired"] = sorted({*record["retired"], machine})
@@ -278,7 +273,12 @@ class SealedVolumes:
             return sha256
 
     def read(self, allocation, sha256) -> bytes:
-        data = (self._dir(allocation) / "archives" / sha256).read_bytes()
+        from .controller_store import VolumeUnavailable
+
+        try:
+            data = self.archives.read_archive(allocation, sha256)
+        except VolumeUnavailable as exc:
+            raise VolumeRefused("volume_unavailable", str(exc)) from None
         if hashlib.sha256(data).hexdigest() != sha256:
             raise VolumeRefused("corrupt", "A sealed archive no longer matches its digest")
         return data
@@ -419,7 +419,8 @@ class RemoteComputers(GuestTransport):
     def __init__(self, home, dispatcher: PlacementDispatcher, *, listen=("127.0.0.1", 0), advertise=None,
                  lease_seconds=60, connect_seconds=60, seal_seconds=60, ssl=None, plaintext=False,
                  fencing: FencingProvider | None = None, fencing_policy: FencingPolicy | None = None,
-                 authorize_seconds=5):
+                 authorize_seconds=5, volumes: "SealedVolumes | None" = None, authority=None,
+                 authority_interval: float | None = None):
         self.home = Path(home).resolve(strict=True)
         if self.home.stat().st_uid != os.getuid() or self.home.stat().st_mode & 0o077:
             raise PermissionError("Remote computers require a private operator-owned directory")
@@ -440,7 +441,19 @@ class RemoteComputers(GuestTransport):
         self.fencing, self.fencing_policy = fencing, fencing_policy
         self.dispatcher, self.listen, self.advertise = dispatcher, listen, advertise
         self.lease_seconds, self.connect_seconds, self.seal_seconds = lease_seconds, connect_seconds, seal_seconds
-        self.volumes = SealedVolumes(self.home / "volumes")
+        # The volume records: on this host's disk by default, or the host's
+        # durable store (`controller_store.SqlVolumeStore`) under `authority`,
+        # a `controller_store.ControllerAuthority` naming the one active
+        # controller of this scope. Without an authority this controller is
+        # always active, as before.
+        self.volumes = volumes if volumes is not None else SealedVolumes(self.home / "volumes")
+        self.authority = authority
+        if authority is not None:
+            interval = authority_interval if authority_interval is not None else (authority.ttl - authority.margin) / 3
+            if not 0 < interval <= (authority.ttl - authority.margin) / 2:
+                raise ValueError("Renew the controller lease at least twice within its lease less the margin")
+            self.authority_interval = interval
+        self._hold = None
         self.broker = None
         self._machines: dict[str, _Machine] = {}
         self._orders: dict[str, tuple[PlacementOrder, asyncio.Future]] = {}
@@ -459,7 +472,30 @@ class RemoteComputers(GuestTransport):
         host, port = self._server.sockets[0].getsockname()[:2]
         self.address = self.advertise or f"{host}:{port}"
         self._watch = asyncio.create_task(self._watch_authorization())
+        if self.authority is not None:
+            # The endpoint nodes reach while this controller is the active one.
+            self.authority.endpoint = self.address
+            self._hold = asyncio.create_task(self.authority.maintain(self.authority_interval, self._authority_changed))
         return self.address
+
+    @property
+    def active(self) -> bool:
+        """Whether this controller may act now (always, without an authority)."""
+        return self.authority is None or self.authority.active
+
+    def _require_active(self):
+        if not self.active:
+            raise CapabilityUnavailable("This computer controller is not the active one")
+
+    def _authority_changed(self, active):
+        if not active:
+            # Taken over, expired or the store is unreachable: nothing this
+            # controller holds may keep producing effects.
+            for machine_id, machine in list(self._machines.items()):
+                self._deauthorize(machine_id, machine, "controller_inactive")
+            for machine_id, (order, ready) in list(self._orders.items()):
+                if not ready.done():
+                    ready.set_exception(CapabilityUnavailable("This computer controller is no longer the active one"))
 
     async def _watch_authorization(self):
         """Close open channels whose placement the host no longer authorizes.
@@ -471,7 +507,12 @@ class RemoteComputers(GuestTransport):
         is the end of a permission, not proof that the node stopped: moving
         the computer still needs its seal or an exclusion proof."""
         while True:
-            await asyncio.sleep(self.authorize_seconds)
+            await asyncio.sleep(self.authorize_seconds if self.authority is None else min(self.authorize_seconds, self.authority_interval))
+            if not self.active:
+                # Seen here too, between two renewals: a paused or partitioned
+                # controller closes its channels before anyone can take over.
+                self._authority_changed(False)
+                continue
             authorized = getattr(self.dispatcher, "authorized", None)
             if not callable(authorized):
                 continue
@@ -499,9 +540,12 @@ class RemoteComputers(GuestTransport):
         machine.channel.proc.kill()
 
     async def close(self):
-        if self._watch is not None:
-            self._watch.cancel()
-            await asyncio.gather(self._watch, return_exceptions=True)
+        for task in (self._watch, self._hold):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        if self.authority is not None:
+            await asyncio.to_thread(self.authority.release)
         for machine_id, machine in list(self._machines.items()):
             machine.channel.proc.kill()
             await asyncio.gather(machine.channel.reader, return_exceptions=True)
@@ -529,6 +573,7 @@ class RemoteComputers(GuestTransport):
         raise CapabilityUnavailable("A remote computer connects only at an admission epoch")
 
     async def connection_at(self, allocation, machine_id, *, admission_epoch, stale_generation=None):
+        self._require_active()
         async with self._opening:
             machine = self._machines.get(machine_id)
             if machine is not None and stale_generation is not None and machine.generation <= stale_generation:
@@ -541,6 +586,7 @@ class RemoteComputers(GuestTransport):
         return ComputerConnection(machine_id, machine_id, machine.generation, time.time() + self.lease_seconds)
 
     async def _open(self, allocation, machine_id, stale_generation):
+        self._require_active()
         state = await asyncio.to_thread(self.volumes.state, allocation.key)
         writer = state["writer"]
         if writer is not None and writer["machine"] == machine_id and (stale_generation is None or writer["generation"] > stale_generation):
@@ -636,6 +682,8 @@ class RemoteComputers(GuestTransport):
         except Exception:
             return await refuse("invalid_hello")
         detail = {"machine": machine_id, "generation": generation}
+        if not self.active:
+            return await refuse("not_active_controller", detail)
         pending = self._orders.get(machine_id)
         if pending is None:
             # No order is open for it: an old placement coming back by itself.
@@ -657,11 +705,13 @@ class RemoteComputers(GuestTransport):
                 attested = False
             if attested is not True:
                 return await refuse("unattested", detail)
+        from .controller_store import StaleAuthority
+
         try:
             restore = await asyncio.to_thread(self.volumes.begin, allocation, machine_id, generation)
             archive = None if restore is None else base64.b64encode(
                 await asyncio.to_thread(self.volumes.read, allocation, restore)).decode()
-        except VolumeRefused as exc:
+        except (VolumeRefused, StaleAuthority) as exc:
             if not ready.done():
                 ready.set_exception(exc)
             return await refuse(exc.code, detail)

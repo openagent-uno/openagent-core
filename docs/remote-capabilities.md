@@ -813,6 +813,82 @@ revocable.
 This ends a permission; it does not prove the node stopped. Moving the
 computer still requires its seal or an exclusion proof.
 
+#### Controller state in a database and one active controller
+
+By default a controller keeps its volume records and archives in
+`SealedVolumes` on its own disk (`controller_store.FileVolumeStore`, the
+same layout as before) and the broker uses the SQLAlchemy engine the host
+gives it. Losing that host loses the controller. `openagent_core.controller_store`
+lets a host keep the state in a database it already runs (SQLite or
+PostgreSQL), so that another controller process can take over:
+
+```python
+engine = sa.create_engine(url)                  # the host's database; one schema per controller scope
+controller_store.initialize(engine)
+authority = ControllerAuthority(engine, scope, holder_name(), ttl=15, margin=3)
+volumes = SealedVolumes(SqlVolumeStore(engine, authority))      # archives in the same database
+machines = RemoteComputers(home, dispatcher, ssl=context, volumes=volumes, authority=authority)
+broker_engine = create_async_engine(url)
+broker = TaskComputerBroker(broker_engine, policy, machines, machines)
+await broker.initialize()                       # DDL, standby included
+authority.fence(broker_engine)                  # every broker transaction under the lease
+await machines.start()                          # renews or takes the lease every (ttl - margin) / 3
+```
+
+- **One active controller.** The lease is one row per scope. Taking over an
+  expired lease increments its token; the token never decreases. The
+  database's clock decides expiry. A controller treats itself as inactive
+  `ttl - margin` after its last successful renewal began, by its own
+  monotonic clock, so it stops before anyone can take over.
+- **Stale actions are refused where they are written.** Every write of the
+  volume records, of the archives and of the fenced broker engine checks, in
+  the same transaction, that the lease row still names this holder and
+  token and has not expired. On PostgreSQL that check takes a share lock on
+  the lease row, so a takeover waits for writes under way. A paused or
+  partitioned controller that comes back gets `StaleAuthority`
+  (`stale_authority`) whatever it believes. The database's transactions are
+  the only consensus.
+- **While inactive**, `RemoteComputers` refuses hellos
+  (`not_active_controller`) and new placements, and closes the channels it
+  held (`controller_inactive`). It notices at its watcher's next tick or
+  renewal.
+- **Decisions, endpoint and data are separate.** The records say who writes
+  and which archive a computer continues from. The lease row carries the
+  active controller's endpoint (`ControllerAuthority.current()`). The
+  archives are data: `SqlVolumeStore(..., archives=...)` may put them in
+  another archive store. A takeover that has the records but not the
+  archive they name refuses to start the computer (`volume_unavailable`)
+  instead of starting it empty. A placement still writing on its node (not
+  sealed) continues there after a takeover, at the same generation, only
+  once the previous controller's connection to that node has ended. A node
+  serves one placement to one connection at a time.
+- **Migration.** `migrate_volumes(FileVolumeStore(old), SqlVolumeStore(...))`
+  and `migrate_tables(old_engine, new_engine, tables)` copy an existing
+  controller's state once, only into empty records and tables, and leave
+  the source untouched. Run them as the active controller.
+- `controller_store.CONTROLLER_STORE_CONTRACT` (1 since this contract) tells a
+  host the installed runtime has it. A host that configured a store must not
+  fall back to local state with an older runtime.
+
+What it does not provide:
+
+- replication of the database itself;
+- fencing of nodes: a placement connected to a controller that lost its
+  lease keeps that connection until the controller closes it or the host's
+  node lease ends;
+- availability of archives beyond the store that holds them.
+
+Regressions:
+
+- `tests/public/test_controller_store.py`: lease, token, concurrent
+  acquisition, stale writes, missing archive, migration and broker fence, on
+  SQLite and, with `OPENAGENT_TEST_POSTGRES_URL`, on PostgreSQL;
+- `tests/public/test_controller_failover.py`: separate coordinator processes
+  and node processes on PostgreSQL. The host is lost, a paused controller
+  returns, two coordinators start concurrently. The effect runs once, the
+  same placement continues, and stale writes are refused. Everything runs on
+  one machine, so this is not a proof of high availability.
+
 #### Excluding a lost placement
 
 `openagent_core.computer_fencing` is the public contract a host uses to prove
