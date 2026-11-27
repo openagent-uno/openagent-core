@@ -97,6 +97,9 @@ class Hypervisor:
 
     async def connection_at(self, allocation, machine_id, *, admission_epoch, stale_generation=None):
         machine = self.running.get(machine_id)
+        if machine is not None and machine.alive and stale_generation is not None:
+            if machine.generation <= stale_generation:
+                machine.kill()
         if machine is None or not machine.alive:
             floor = LocalVolume(self.fence_dir(allocation), allocation.key).state()["floor"]
             machine = await asyncio.to_thread(self.boot, allocation, machine_id, floor + 1)

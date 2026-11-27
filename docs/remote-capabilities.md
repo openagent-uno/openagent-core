@@ -683,6 +683,40 @@ revoked visitor's command inside the machine. These are application-level
 failures on one host. They do not qualify exclusion on network or shared
 block storage, egress closure, or a node that returns after a partition.
 
+### Qualifying another placement backend
+
+An adapter for an orchestrator, hypervisor or storage system implements the
+same provider hooks and keeps its infrastructure outside Core:
+
+| Hook | What the backend must guarantee |
+| --- | --- |
+| `ensure`, `place` | One machine per allocation, the same identity on redelivery |
+| `connection_at(..., admission_epoch, stale_generation)` | Answer only for the placement that holds the volume now; enroll a new generation when `stale_generation` is current; refuse an epoch below one the storage recorded |
+| `exclude` | Return a `ComputerExclusion` only once the previous writer can no longer reach storage or network, without its cooperation, for example an exclusive block-device lock with the old client blocked; otherwise raise and keep raising |
+| `halt` (optional) | Stop a previous placement for a planned move; the proof stays with `exclude` |
+| `fence` | Revocation: stop the machine and refuse its storage to every later placement |
+
+A lease timeout, a deleted pod or a missing node is never proof.
+`openagent_core.computer_qualification.qualify_failover(broker, harness, user=,
+operator=, task=, transfer_id=, restore_floor=)` checks such an adapter in
+its own laboratory. The harness writes and reads the disk through the leased
+placement, makes the placement fail without a clean stop, lets it come back
+by itself and performs the operator's recovery. The qualification attaches,
+writes, fails the placement, moves the computer, repeats the move, revives
+the old placement, checks the old generation, reattaches, reads the data
+back and, with `restore_floor`, reopens after a simulated restore. It fails
+if anything writes twice or a fenced epoch is reused. A move that cannot be
+proven is reported as `withheld` and must keep the computer closed. Run it
+once per failure kind the backend offers: process or pod loss, node power
+loss, storage path loss, network partition and a node that returns.
+
+`tests/public/test_computer_qualification.py` runs it against a contained
+machine process, an uncontained process machine that is proven only after a
+simulated host restart, and a provider that claims exclusion without
+enforcing it, which the qualification rejects. No Kubernetes, CSI or network
+block storage backend was available for this candidate; such an adapter is
+unqualified until it passes this qualification on its real backend.
+
 ### The guest protocol
 
 `openagent_capability_host.stdio.serve(host, reader, writer)` answers one

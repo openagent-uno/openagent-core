@@ -138,6 +138,12 @@ class LocalProcessComputers:
     async def connection_at(self, allocation, machine_id, *, admission_epoch, stale_generation=None):
         async with self._opening:
             machine = self._machines.get(machine_id)
+            if machine is not None and machine.alive and stale_generation is not None:
+                if machine.generation <= stale_generation:
+                    # The broker fenced this registration; enroll again under
+                    # a new generation after a clean stop of the old one.
+                    await self._stop(machine_id, machine)
+                    machine = None
             if machine is None or not machine.alive:
                 machine = await self._start(allocation, machine_id)
         return ComputerConnection(machine_id, machine_id, machine.generation, time.time() + self.lease_seconds)
