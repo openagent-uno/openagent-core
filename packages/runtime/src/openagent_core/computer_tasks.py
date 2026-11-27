@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 import re
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 from uuid import uuid4
 
@@ -18,8 +20,10 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from openagent_core.capabilities import CapabilityUnavailable
 from openagent_core.computer_capacity import _initialize_computer_schema
+from openagent_core.computer_interaction import ComputerInputBusy, desktop_action, desktop_tool
 from openagent_core.contracts import (
     CATALOG_PARTITION_PREFIX,
+    AuthorizationDenied,
     ExecutionContext,
     IdempotencyConflict,
     PrincipalRef,
@@ -29,6 +33,7 @@ from openagent_core.contracts import (
 )
 from openagent_core.remote_mcp import RemoteMcpRegistry
 from openagent_core.remote_mcp import catalog as remote_catalog
+from openagent_core.runtime import current_run_id
 
 schema = sa.MetaData()
 tasks = sa.Table(
@@ -48,9 +53,190 @@ tasks = sa.Table(
     sa.Column("expires_at", sa.Float),
     sa.Column("state", sa.String(16), nullable=False),
 )
+# One durable decision per delegated principal and session. A null session
+# covers every session of that principal. The generation fences every lease
+# issued under an earlier decision. A row never authorizes by itself.
+grants = sa.Table(
+    "oa_computer_access",
+    schema,
+    sa.Column("allocation", sa.String(64), primary_key=True),
+    sa.Column("visitor", sa.String(64), primary_key=True),
+    sa.Column("tenant", sa.String(200), nullable=False),
+    sa.Column("principal", sa.Text, nullable=False),
+    sa.Column("session_id", sa.Text),
+    sa.Column("actions", sa.Text, nullable=False),
+    sa.Column("generation", sa.BigInteger, nullable=False),
+    sa.Column("state", sa.String(16), nullable=False),
+    sa.Column("expires_at", sa.Float),
+    sa.Column("granted_by", sa.Text, nullable=False),
+)
+# The logical record of one move between placements. The task row's state and
+# epoch admit a single open transfer. Physical exclusion is the host's proof.
+transfers = sa.Table(
+    "oa_computer_transfer",
+    schema,
+    sa.Column("allocation", sa.String(64), primary_key=True),
+    sa.Column("transfer", sa.String(200), primary_key=True),
+    sa.Column("target", sa.String(200)),
+    sa.Column("state", sa.String(16), nullable=False),
+    sa.Column("epoch", sa.BigInteger, nullable=False),
+    sa.Column("source_state", sa.String(16), nullable=False),
+    sa.Column("source_machine", sa.String(256), nullable=False),
+    sa.Column("source_host", sa.String(256)),
+    sa.Column("source_generation", sa.BigInteger),
+    sa.Column("exclusion", sa.String(16)),
+    sa.Column("evidence_sha256", sa.String(64)),
+    sa.Column("machine_id", sa.String(256)),
+)
+# Who currently directs a computer shared by several principals and turns. The
+# epoch grows whenever direction passes to another holder, so a device can
+# refuse a change admitted under an earlier holder. Rows are never deleted.
+controls = sa.Table(
+    "oa_computer_control",
+    schema,
+    sa.Column("allocation", sa.String(64), primary_key=True),
+    sa.Column("holder", sa.String(64), nullable=False),
+    sa.Column("kind", sa.String(16), nullable=False),
+    sa.Column("epoch", sa.BigInteger, nullable=False),
+    sa.Column("expires_at", sa.Float, nullable=False),
+)
 
-_PARTITION = re.compile(r"computer-([a-f0-9]{64})-([1-9][0-9]{0,18})")
+# Named owners, delegated access and fenced moves. Hosts can test for it.
+COMPUTER_OWNERSHIP_API_VERSION = 1
+
+_PARTITION = re.compile(
+    r"computer-([a-f0-9]{64})-([1-9][0-9]{0,18})(?:-([a-f0-9]{64})-([1-9][0-9]{0,18}))?"
+)
 _HOST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+_READ_SELECTOR = re.compile(
+    r"computer\.read:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?"
+)
+
+# Actions a durable grant may name. Managing access is never delegable.
+# `computer.use` is ordinary execution of every tool the machine exposes.
+# `computer.read` admits only invocations a reviewed server declares read-only
+# and may be narrowed as `computer.read:<server>` or `computer.read:<server>/<tool>`.
+# The viewer actions admit only the desktop's capture or its direct input.
+COMPUTER_ACTIONS = frozenset(
+    {
+        "computer.provision",
+        "computer.attach",
+        "computer.use",
+        "computer.read",
+        "computer.publish",
+        "computer.suspend",
+        "computer.revoke",
+        "computer.transfer",
+        "computer.checkpoint",
+        "computer.review",
+        "computer.viewer.capture",
+        "computer.viewer.input",
+    }
+)
+COMPUTER_VIEW = frozenset({"computer.viewer.capture", "computer.publish"})
+COMPUTER_CONTROL = COMPUTER_VIEW | {"computer.viewer.input"}
+COMPUTER_READ = frozenset({"computer.read", "computer.publish"})
+COMPUTER_OPERATE = frozenset(
+    {"computer.provision", "computer.attach", "computer.use", "computer.publish", "computer.checkpoint"}
+)
+_CLASSES = {"read_only": 0, "idempotent": 1, "mutating": 2}
+
+
+def invocation_class(tool, arguments):
+    """Resolve the declared effect of one exact invocation, most restrictive first.
+
+    A catalog row may declare `classification` and, for a tool that multiplexes
+    reads and changes behind one argument, `classification_by_argument`.
+    Anything missing, unknown or malformed counts as mutating.
+    """
+    if not isinstance(tool, dict) or not isinstance(arguments, dict):
+        return "mutating"
+    declared = tool.get("classification")
+    base = declared if isinstance(declared, str) and declared in _CLASSES else "mutating"
+    rules = tool.get("classification_by_argument", {})
+    if not isinstance(rules, dict):
+        return "mutating"
+    matched = []
+    for argument, values in rules.items():
+        if not isinstance(values, dict):
+            return "mutating"
+        value = arguments.get(argument)
+        if isinstance(value, str) and value in values:
+            if not isinstance(values[value], str) or values[value] not in _CLASSES:
+                return "mutating"
+            matched.append(values[value])
+    return max(matched, key=_CLASSES.__getitem__) if matched else base
+
+
+def _can_read(tool):
+    """Whether some invocation of a declared tool is read-only."""
+    if invocation_class(tool, {}) == "read_only":
+        return True
+    rules = tool.get("classification_by_argument")
+    return isinstance(rules, dict) and any(
+        isinstance(values, dict) and "read_only" in values.values() for values in rules.values()
+    )
+
+
+def _bounded(value, limit=200):
+    return isinstance(value, str) and bool(value.strip()) and len(value.encode()) <= limit
+
+
+def _visitor(principal, session_id):
+    return hashlib.sha256(canonical_json([principal.key, session_id]).encode()).hexdigest()
+
+
+def _controller(context, kind, *, principal=None, session_id=None):
+    """Who directs a computer: one principal and session, as a person or as a turn."""
+    identity = [(principal or context.initiator).key, session_id or context.session_id, kind]
+    return hashlib.sha256(canonical_json(identity).encode()).hexdigest()
+
+
+def _principal(key):
+    try:
+        return PrincipalRef(**json.loads(key))
+    except (TypeError, ValueError) as exc:
+        raise CapabilityUnavailable("The computer has no valid principal record") from exc
+
+
+def _delegate(context, allocation, principal, session_id):
+    if not isinstance(principal, PrincipalRef) or principal.tenant_id != context.tenant_id:
+        raise AuthorizationDenied("Computer access stays within the caller's tenant")
+    if principal == allocation.owner:
+        raise ValueError("The logical owner needs no delegated access")
+    if session_id is not None and not _bounded(session_id, 300):
+        raise ValueError("Invalid session identity")
+    return _visitor(principal, session_id)
+
+
+@dataclass(frozen=True)
+class _Admission:
+    """The caller's standing on one computer: its logical owner or a current grant."""
+
+    visitor: str | None = None
+    access: int = 0
+    actions: frozenset | None = None
+
+    @property
+    def binding(self):
+        return self.visitor, self.access
+
+    def names(self, action):
+        if self.actions is None or action in self.actions:
+            return True
+        return action == "computer.read" and any(a.startswith("computer.read:") for a in self.actions)
+
+    def reads(self, server, tool=None):
+        if self.actions is None or "computer.read" in self.actions:
+            return True
+        prefix = "computer.read:" + str(server)
+        return prefix in self.actions or (tool is not None and prefix + "/" + str(tool) in self.actions)
+
+    def require(self, action):
+        if not self.names(action):
+            raise AuthorizationDenied(f"Not authorized for {action}")
+        return self.binding
 
 
 @dataclass(frozen=True)
@@ -58,13 +244,15 @@ class ComputerTask:
     project: str
     task: str
     base_version: str
+    # The logical owner, named by trusted host code only. None keeps the
+    # historic identity owned by the authenticated initiator.
+    owner: PrincipalRef | None = None
 
     def __post_init__(self):
-        if any(
-            not isinstance(value, str) or not value.strip() or len(value.encode()) > 200
-            for value in (self.project, self.task, self.base_version)
-        ):
+        if not all(_bounded(value) for value in (self.project, self.task, self.base_version)):
             raise ValueError("A computer task requires bounded project, task and base version IDs")
+        if self.owner is not None and not isinstance(self.owner, PrincipalRef):
+            raise TypeError("A computer owner must be a verified principal")
 
 
 @dataclass(frozen=True)
@@ -80,12 +268,17 @@ class ComputerAllocation:
             raise TypeError("An authenticated context and computer task are required")
         if any(len(value.encode()) > 200 for value in (context.tenant_id, context.agent_id)):
             raise ValueError("Invalid tenant or agent identity")
-        identity = (context.initiator.key, context.agent_id, task.project, task.task)
+        owner = task.owner or context.initiator
+        if owner.tenant_id != context.tenant_id:
+            raise AuthorizationDenied("A computer and its caller must share one tenant")
+        # An initiator-owned computer is the case where the owner is the
+        # caller. Stored allocations depend on this exact derivation.
+        identity = (owner.key, context.agent_id, task.project, task.task)
         return cls(
             hashlib.sha256(canonical_json(identity).encode()).hexdigest(),
-            context.initiator,
+            owner,
             context.agent_id,
-            task,
+            replace(task, owner=None),
         )
 
 
@@ -104,10 +297,92 @@ class ComputerLease:
     machine_id: str
     host_id: str
     generation: int
+    # A delegated principal's lease names its durable grant and generation.
+    # The logical owner keeps the historic two-part partition.
+    visitor: str | None = None
+    access: int = 0
+    owner: PrincipalRef | None = field(default=None, compare=False, repr=False)
 
     @property
     def partition(self):
-        return f"computer-{self.allocation}-{self.epoch}"
+        partition = f"computer-{self.allocation}-{self.epoch}"
+        return partition if self.visitor is None else f"{partition}-{self.visitor}-{self.access}"
+
+
+@dataclass(frozen=True)
+class ComputerAccess:
+    """One durable access decision. Listing it grants nothing."""
+
+    visitor: str
+    principal: PrincipalRef
+    session_id: str | None
+    actions: frozenset
+    generation: int
+    state: str
+    expires_at: float | None
+
+
+@dataclass(frozen=True)
+class ComputerExclusion:
+    """A host's durable attestation that the previous placement can no longer write.
+
+    `fenced` means the storage and network authority excluded the previous
+    writer without its cooperation. `stopped` means the host observed the
+    machine stopped and sealed its volume, as in a planned move.
+    """
+
+    kind: str
+    evidence_sha256: str
+
+    def __post_init__(self):
+        if self.kind not in {"fenced", "stopped"}:
+            raise ValueError("Unknown exclusion proof")
+        if not isinstance(self.evidence_sha256, str) or not _SHA256.fullmatch(self.evidence_sha256):
+            raise ValueError("An exclusion proof requires the SHA-256 of its retained evidence")
+
+
+@dataclass(frozen=True)
+class ComputerTransfer:
+    allocation: str
+    transfer_id: str
+    state: str
+    epoch: int
+    source_machine: str
+    source_host: str | None
+    source_generation: int | None
+    target: str | None = None
+    exclusion: ComputerExclusion | None = None
+    machine_id: str | None = None
+
+
+def _access(row):
+    return ComputerAccess(
+        row["visitor"],
+        _principal(row["principal"]),
+        row["session_id"],
+        frozenset(json.loads(row["actions"])),
+        row["generation"],
+        row["state"],
+        row["expires_at"],
+    )
+
+
+def _move(record):
+    proof = None
+    if record["exclusion"] is not None:
+        proof = ComputerExclusion(record["exclusion"], record["evidence_sha256"])
+    return ComputerTransfer(
+        record["allocation"],
+        record["transfer"],
+        record["state"],
+        record["epoch"],
+        record["source_machine"],
+        record["source_host"],
+        record["source_generation"],
+        record["target"],
+        proof,
+        record["machine_id"],
+    )
 
 
 class TaskComputerProvider(Protocol):
@@ -117,6 +392,23 @@ class TaskComputerProvider(Protocol):
 
     async def connection(self, allocation: ComputerAllocation, machine_id: str) -> ComputerConnection:
         """Return an authenticated current registration for this exact allocation and machine."""
+        ...
+
+
+class ComputerPlacementProvider(TaskComputerProvider, Protocol):
+    """Optional hooks of a provider that can move a computer between placements.
+
+    Core records who may use the computer and which placement is current. The
+    provider owns the machine, its volume and its network path. Both hooks
+    receive the same durable transfer after an interruption.
+    """
+
+    async def exclude(self, allocation: ComputerAllocation, transfer: ComputerTransfer) -> ComputerExclusion:
+        """Make the previous placement unable to write, then attest how. Raise while unproven."""
+        ...
+
+    async def place(self, allocation: ComputerAllocation, transfer: ComputerTransfer) -> str:
+        """Prepare or reconcile the machine of the next placement and return its identity."""
         ...
 
 
@@ -141,11 +433,19 @@ class TaskComputerBroker:
         required_capacity=None,
         clock=time.time,
         max_lease_seconds=300,
+        control_hold_seconds=None,
+        reviewed_servers=(),
     ):
         if engine.dialect.name not in {"sqlite", "postgresql"}:
             raise ValueError("Computer task allocations require SQLite or PostgreSQL")
         if not math.isfinite(max_lease_seconds) or max_lease_seconds <= 0:
             raise ValueError("A positive finite maximum lease duration is required")
+        if control_hold_seconds is not None and (
+            type(control_hold_seconds) not in (int, float) or not 0 < control_hold_seconds <= 300
+        ):
+            raise ValueError("A control hold lasts at most 300 seconds")
+        if isinstance(reviewed_servers, str) or not all(_bounded(name, 128) for name in reviewed_servers):
+            raise ValueError("Expected the names of reviewed machine servers")
         self.engine, self.authorizer, self.provider, self.transport = (
             engine,
             authorizer,
@@ -153,6 +453,13 @@ class TaskComputerBroker:
             transport,
         )
         self.clock, self.max_lease, self.delegations = clock, max_lease_seconds, delegations
+        # Without a hold, changes are not arbitrated between participants.
+        self.control_hold = control_hold_seconds
+        # The machine servers whose declared tool effects the host has
+        # reviewed. Only they can serve a principal without ordinary use.
+        self.reviewed = frozenset(reviewed_servers)
+        self._rows = OrderedDict()
+        self._turns = set()
         if required_capacity is not None and (
             getattr(provider, "capacity", None) is not required_capacity
             or not callable(getattr(provider, "resource_profile", None))
@@ -199,10 +506,80 @@ class TaskComputerBroker:
         async with self.engine.connect() as reader:
             return (await reader.execute(query)).mappings().one_or_none()
 
+    async def _standing(self, context, key, owner, con=None):
+        """Resolve the caller as the logical owner or through its current durable grant.
+
+        The owner acts under host policy alone and keeps the historic lease.
+        Everyone else needs an unexpired decision. A decision for the caller's
+        session takes precedence over one for all of its sessions, so a single
+        session can be closed on its own.
+        """
+        if owner == context.initiator.key:
+            return _Admission()
+        exact = _visitor(context.initiator, context.session_id)
+        every = _visitor(context.initiator, None)
+        query = sa.select(grants).where(
+            grants.c.allocation == key, grants.c.visitor.in_((exact, every))
+        )
+        if con is not None:
+            rows = (await con.execute(query)).mappings().all()
+        else:
+            async with self.engine.connect() as reader:
+                rows = (await reader.execute(query)).mappings().all()
+        found = {row["visitor"]: row for row in rows}
+        grant = found[exact] if exact in found else found.get(every)
+        if grant is None:
+            raise CapabilityUnavailable("The computer assignment is unavailable to this principal")
+        if (
+            grant["state"] != "granted"
+            or grant["tenant"] != context.tenant_id
+            or (grant["expires_at"] is not None and grant["expires_at"] <= self.clock())
+        ):
+            raise AuthorizationDenied("Not authorized for this computer")
+        return _Admission(grant["visitor"], grant["generation"], frozenset(json.loads(grant["actions"])))
+
+    async def _admit(self, context, key, owner, action, con=None):
+        """Require the owner or a current grant that names this exact action."""
+        return (await self._standing(context, key, owner, con)).require(action)
+
+    async def _permit(self, context, allocation, action, *, base=None, con=None):
+        """Current host policy, then the durable admission of a delegated principal."""
+        await self._authorize(context, allocation.key, action, base=base)
+        return await self._admit(context, allocation.key, allocation.owner.key, action, con)
+
+    async def _approves(self, context, key, action):
+        try:
+            await self._authorize(context, key, action)
+        except AuthorizationDenied:
+            return False
+        return True
+
+    async def _presence(self, context, key, owner, approved):
+        """What the caller may do on a computer it can reach.
+
+        Returns its standing and None when ordinary use is admitted. Otherwise
+        the second value is the set of narrower rights that both the grant
+        names and host policy approves: reading, desktop capture and input.
+        """
+        standing = await self._standing(context, key, owner)
+        if standing.actions is None:
+            if not approved:
+                raise AuthorizationDenied("Not authorized for computer.use")
+            return standing, None
+        if approved and "computer.use" in standing.actions:
+            return standing, None
+        held = set()
+        for action in ("computer.read", "computer.viewer.capture", "computer.viewer.input"):
+            if standing.names(action) and await self._approves(context, key, action):
+                held.add(action)
+        if not held:
+            raise AuthorizationDenied("Not authorized for computer.use")
+        return standing, frozenset(held)
+
     async def provision(self, context, task: ComputerTask):
         allocation = ComputerAllocation.for_context(context, task)
         base = (task.project, task.base_version)
-        await self._authorize(context, allocation.key, "computer.provision", base=base)
+        await self._permit(context, allocation, "computer.provision", base=base)
         reserve_capacity = getattr(self.provider, "reserve_allocation_capacity", None)
         if callable(reserve_capacity) and getattr(self.provider, "capacity", None) is not None:
             # Refused requests must not accumulate durable task rows or per-task
@@ -218,9 +595,11 @@ class TaskComputerBroker:
                 .values(
                     allocation=allocation.key,
                     tenant=context.tenant_id,
-                    owner=context.initiator.key,
+                    owner=allocation.owner.key,
                     agent=context.agent_id,
-                    **asdict(task),
+                    project=task.project,
+                    task=task.task,
+                    base_version=task.base_version,
                     epoch=0,
                     state="pending",
                 )
@@ -232,11 +611,11 @@ class TaskComputerBroker:
         if row["state"] == "revoked":
             raise PermissionError("The computer assignment was revoked")
         if row["machine_id"] is not None:
-            await self._authorize(context, allocation.key, "computer.provision", base=base)
+            await self._permit(context, allocation, "computer.provision", base=base)
             return row["machine_id"]
         # The provider must use the same durable key after a lost response or
         # simultaneous caller. Do not keep a database transaction across IO.
-        await self._authorize(context, allocation.key, "computer.provision", base=base)
+        await self._permit(context, allocation, "computer.provision", base=base)
         machine = await self.provider.ensure(allocation)
         if not isinstance(machine, str) or not machine or len(machine.encode()) > 256:
             raise ValueError("Invalid provisioned machine identity")
@@ -247,7 +626,7 @@ class TaskComputerBroker:
                 .values(machine_id=machine, state="offline")
             )
             row = await self._row(allocation.key, con)
-            await self._authorize(context, allocation.key, "computer.provision", base=base)
+            await self._permit(context, allocation, "computer.provision", base=base, con=con)
             if row["state"] == "revoked" or row["machine_id"] != machine:
                 raise CapabilityUnavailable("The exact computer allocation changed during provisioning")
         return machine
@@ -257,14 +636,15 @@ class TaskComputerBroker:
         if context.catalog_partition is not None or context.capabilities:
             raise PermissionError("Resolving a task requires the original verified context")
         allocation = ComputerAllocation.for_context(context, task)
-        await self._authorize(
-            context, allocation.key, "computer.use", base=(task.project, task.base_version)
-        )
-        row = await self._row(allocation.key)
+        key = allocation.key
+        approved = await self._approves(context, key, "computer.use")
+        standing, _ = await self._presence(context, key, allocation.owner.key, approved)
+        await self._authorize_base(context, task.project, task.base_version)
+        row = await self._row(key)
         if not row or row["base_version"] != task.base_version or row["state"] != "online":
             raise CapabilityUnavailable("The current task computer is unavailable")
         candidate = ComputerLease(
-            allocation.key, row["epoch"], row["machine_id"], row["host_id"], row["generation"]
+            key, row["epoch"], row["machine_id"], row["host_id"], row["generation"], *standing.binding
         )
         bound = replace(context, scopes=context.scopes + (CATALOG_PARTITION_PREFIX + candidate.partition,))
         return await self._lease(bound, "computer.use")
@@ -274,6 +654,78 @@ class TaskComputerBroker:
         action = "computer.viewer.capture" if capture else "computer.viewer.input"
         if await self._lease(bound, action) != lease:
             raise CapabilityUnavailable("The viewer assignment is no longer current")
+        if not capture and self.control_hold is not None:
+            await self._direct(bound, lease.allocation)
+
+    async def _direct(self, context, key):
+        """Take or keep direction of a computer for this caller. An idle hold lapses.
+
+        One principal and session directs at a time, as a person or as a
+        running turn. A person takes direction from a turn at once. Nothing
+        takes it from a person, or from another turn, before its hold lapses
+        or is released. The returned epoch grows with every change of holder.
+        """
+        kind = "person" if current_run_id() is None else "turn"
+        holder = _controller(context, kind)
+        now = self.clock()
+        until = now + self.control_hold
+        yields = sa.or_(controls.c.holder == holder, controls.c.expires_at <= now)
+        if kind == "person":
+            yields = sa.or_(yields, controls.c.kind == "turn")
+        insert = pg_insert if self.engine.dialect.name == "postgresql" else sqlite_insert
+        async with self.engine.begin() as con:
+            await con.execute(
+                insert(controls)
+                .values(allocation=key, holder=holder, kind=kind, epoch=1, expires_at=until)
+                .on_conflict_do_update(
+                    index_elements=[controls.c.allocation],
+                    where=yields,
+                    set_={
+                        "epoch": sa.case(
+                            (controls.c.holder == holder, controls.c.epoch), else_=controls.c.epoch + 1
+                        ),
+                        "holder": holder,
+                        "kind": kind,
+                        "expires_at": until,
+                    },
+                )
+            )
+            current = (
+                (await con.execute(sa.select(controls).where(controls.c.allocation == key)))
+                .mappings()
+                .one()
+            )
+        if current["holder"] != holder:
+            raise ComputerInputBusy(max(1, math.ceil(current["expires_at"] - now)))
+        if kind == "turn":
+            self._turns.add((key, holder))
+        return current["epoch"]
+
+    async def _yield_control(self, key, holders):
+        """End these holders' direction now. The epoch stays, so it never repeats."""
+        if self.control_hold is None:
+            return False
+        now = self.clock()
+        async with self.engine.begin() as con:
+            ended = await con.execute(
+                controls.update()
+                .where(
+                    controls.c.allocation == key,
+                    controls.c.holder.in_(holders),
+                    controls.c.expires_at > now,
+                )
+                .values(expires_at=now)
+            )
+            return ended.rowcount == 1
+
+    async def release_control(self, context, lease):
+        """Hand direction back before the hold lapses, for the caller's own direct input."""
+        bound = context
+        if context.catalog_partition is None:
+            bound = replace(context, scopes=context.scopes + (CATALOG_PARTITION_PREFIX + lease.partition,))
+        if await self._lease(bound, "computer.use") != lease:
+            raise CapabilityUnavailable("The viewer assignment is no longer current")
+        return await self._yield_control(lease.allocation, (_controller(bound, "person"),))
 
     def viewer_target_id(self, catalog, bound, descriptor):
         """Project an exact live remote tool into a portable, non-authorizing viewer handle."""
@@ -296,8 +748,9 @@ class TaskComputerBroker:
         """Resolve only the provider-attested registration. Same-generation refresh preserves references."""
         allocation = ComputerAllocation.for_context(context, task)
         key = allocation.key
+        owner = allocation.owner.key
         base = (task.project, task.base_version)
-        await self._authorize(context, key, "computer.attach", base=base)
+        await self._permit(context, allocation, "computer.attach", base=base)
         row = await self._row(key)
         if not row or row["base_version"] != task.base_version or row["state"] not in {"online", "offline", "suspended"}:
             raise CapabilityUnavailable("The task has no eligible computer assignment")
@@ -318,6 +771,7 @@ class TaskComputerBroker:
                     .values(state="offline", epoch=tasks.c.epoch + 1)
                 )
                 row = await self._row(key, con)
+                await self._admit(context, key, owner, "computer.attach", con)
         if row["state"] not in {"online", "offline", "suspended"}:
             raise CapabilityUnavailable("The task assignment is unavailable")
         connection_at = getattr(self.provider, "connection_at", None)
@@ -389,14 +843,18 @@ class TaskComputerBroker:
                     and latest["expires_at"] > self.clock()
                 ):
                     raise CapabilityUnavailable("The computer changed during attachment")
-        return ComputerLease(key, epoch, conn.machine_id, conn.host_id, conn.generation)
+            # A grant revoked while the machine connected leaves no new admission.
+            binding = await self._admit(context, key, owner, "computer.attach", con)
+        return ComputerLease(
+            key, epoch, conn.machine_id, conn.host_id, conn.generation, *binding, owner=allocation.owner
+        )
 
     async def suspend(self, context, task, lease: ComputerLease | None = None):
         """Fence admission before stopping. Redeliver the same lease after interruption."""
         allocation = ComputerAllocation.for_context(context, task)
         key = allocation.key
         base = (task.project, task.base_version)
-        await self._authorize(context, key, "computer.suspend", base=base)
+        await self._permit(context, allocation, "computer.suspend", base=base)
         if lease is None:
             interrupted = await self._row(key)
             if (
@@ -443,7 +901,7 @@ class TaskComputerBroker:
                 or any(current[k] != v for k, v in identity.items())
             ):
                 raise CapabilityUnavailable("The computer lease changed")
-            await self._authorize(context, key, "computer.suspend", base=base)
+            await self._permit(context, allocation, "computer.suspend", base=base, con=con)
             if current["state"] == "suspended":
                 return
         await suspend_at(allocation, epoch)
@@ -473,16 +931,18 @@ class TaskComputerBroker:
 
     async def revoke(self, context, task):
         allocation = ComputerAllocation.for_context(context, task)
-        await self._authorize(context, allocation.key, "computer.revoke")
+        await self._permit(context, allocation, "computer.revoke")
         # Include a tombstone even if revocation wins a race with first provision.
         insert = pg_insert if self.engine.dialect.name == "postgresql" else sqlite_insert
         async with self.engine.begin() as con:
             stmt = insert(tasks).values(
                 allocation=allocation.key,
                 tenant=context.tenant_id,
-                owner=context.initiator.key,
+                owner=allocation.owner.key,
                 agent=context.agent_id,
-                **asdict(task),
+                project=task.project,
+                task=task.task,
+                base_version=task.base_version,
                 epoch=1,
                 state="revoked",
             )
@@ -496,12 +956,353 @@ class TaskComputerBroker:
             row = await self._row(allocation.key, con)
             if row["base_version"] != task.base_version:
                 raise IdempotencyConflict("A task already owns another immutable base version")
-            await self._authorize(context, allocation.key, "computer.revoke")
+            await self._permit(context, allocation, "computer.revoke", con=con)
         fence = getattr(self.provider, "fence", None)
         if callable(fence):
             # Commit the admission fence first. Redelivery retries a provider
             # shutdown interrupted after the durable revocation.
             await fence(allocation)
+
+    async def grant_access(self, context, task, principal, actions, *, session_id=None, expires_at=None):
+        """Admit another principal of this tenant to the task's computer.
+
+        The host authorizes `computer.access.grant` for the caller and names
+        the logical owner in the task. A session ID confines the decision to
+        that session; None covers every session of the principal. Repeating
+        the same decision keeps its generation. Any change issues a new one
+        and fences leases held under the previous decision. The grant adds to
+        the host's own authorization of each action and never replaces it.
+        """
+        allocation = ComputerAllocation.for_context(context, task)
+        key = allocation.key
+        visitor = _delegate(context, allocation, principal, session_id)
+        actions = frozenset() if isinstance(actions, str) else frozenset(actions)
+        if not actions or not all(
+            action in COMPUTER_ACTIONS or (isinstance(action, str) and _READ_SELECTOR.fullmatch(action))
+            for action in actions
+        ):
+            raise ValueError("Expected delegable computer actions")
+        if expires_at is not None and (
+            type(expires_at) not in (int, float) or not math.isfinite(expires_at) or expires_at <= self.clock()
+        ):
+            raise ValueError("Expected a future access expiry")
+        await self._authorize(context, key, "computer.access.grant")
+        wanted = {
+            "actions": canonical_json(sorted(actions)),
+            "state": "granted",
+            "expires_at": None if expires_at is None else float(expires_at),
+        }
+        insert = pg_insert if self.engine.dialect.name == "postgresql" else sqlite_insert
+        async with self.engine.begin() as con:
+            await con.execute(
+                insert(grants)
+                .values(
+                    allocation=key,
+                    visitor=visitor,
+                    tenant=context.tenant_id,
+                    principal=principal.key,
+                    session_id=session_id,
+                    generation=1,
+                    granted_by=context.initiator.key,
+                    **wanted,
+                )
+                .on_conflict_do_nothing(index_elements=[grants.c.allocation, grants.c.visitor])
+            )
+            row = dict(await self._grant(key, visitor, con))
+            if row["tenant"] != context.tenant_id:
+                raise AuthorizationDenied("Computer access stays within the caller's tenant")
+            if any(row[name] != value for name, value in wanted.items()):
+                changed = await con.execute(
+                    grants.update()
+                    .where(
+                        grants.c.allocation == key,
+                        grants.c.visitor == visitor,
+                        grants.c.generation == row["generation"],
+                    )
+                    .values(generation=row["generation"] + 1, granted_by=context.initiator.key, **wanted)
+                )
+                if changed.rowcount != 1:
+                    raise CapabilityUnavailable("The computer access changed concurrently")
+                row.update(wanted, generation=row["generation"] + 1)
+            await self._authorize(context, key, "computer.access.grant")
+        return _access(row)
+
+    async def revoke_access(self, context, task, principal, *, session_id=None):
+        """Close one principal's admission. The computer and other principals continue.
+
+        The exact session, or the decision covering every session, is closed
+        on its own. A closed session decision also overrides a broader grant.
+        A later grant issues a higher generation, so earlier leases stay fenced.
+        """
+        allocation = ComputerAllocation.for_context(context, task)
+        key = allocation.key
+        visitor = _delegate(context, allocation, principal, session_id)
+        await self._authorize(context, key, "computer.access.revoke")
+        insert = pg_insert if self.engine.dialect.name == "postgresql" else sqlite_insert
+        async with self.engine.begin() as con:
+            stmt = insert(grants).values(
+                allocation=key,
+                visitor=visitor,
+                tenant=context.tenant_id,
+                principal=principal.key,
+                session_id=session_id,
+                actions="[]",
+                generation=1,
+                state="revoked",
+                granted_by=context.initiator.key,
+            )
+            await con.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[grants.c.allocation, grants.c.visitor],
+                    where=grants.c.state != "revoked",
+                    set_={
+                        "state": "revoked",
+                        "generation": grants.c.generation + 1,
+                        "granted_by": context.initiator.key,
+                    },
+                )
+            )
+            row = dict(await self._grant(key, visitor, con))
+            if row["tenant"] != context.tenant_id:
+                raise AuthorizationDenied("Computer access stays within the caller's tenant")
+            if session_id is not None:
+                # A closed session stops directing the computer at once. A
+                # decision covering every session leaves any hold to lapse.
+                holders = [
+                    _controller(context, kind, principal=principal, session_id=session_id)
+                    for kind in ("person", "turn")
+                ]
+                await con.execute(
+                    controls.update()
+                    .where(controls.c.allocation == key, controls.c.holder.in_(holders))
+                    .values(expires_at=self.clock())
+                )
+            await self._authorize(context, key, "computer.access.revoke")
+        return _access(row)
+
+    async def access(self, context, task, *, after=None, limit=1000):
+        """Page through one computer's access decisions in a stable order."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Access page limit must be between 1 and 1000")
+        if after is not None and (not isinstance(after, str) or not _SHA256.fullmatch(after)):
+            raise ValueError("Invalid access cursor")
+        allocation = ComputerAllocation.for_context(context, task)
+        key = allocation.key
+        await self._authorize(context, key, "computer.access.read")
+        query = sa.select(grants).where(grants.c.allocation == key, grants.c.tenant == context.tenant_id)
+        if after is not None:
+            query = query.where(grants.c.visitor > after)
+        async with self.engine.connect() as reader:
+            rows = (await reader.execute(query.order_by(grants.c.visitor).limit(limit))).mappings().all()
+        await self._authorize(context, key, "computer.access.read")
+        return tuple(_access(row) for row in rows)
+
+    async def _grant(self, key, visitor, con):
+        query = sa.select(grants).where(grants.c.allocation == key, grants.c.visitor == visitor)
+        return (await con.execute(query)).mappings().one()
+
+    async def _transfer(self, key, transfer_id):
+        query = sa.select(transfers).where(
+            transfers.c.allocation == key, transfers.c.transfer == transfer_id
+        )
+        async with self.engine.connect() as reader:
+            return (await reader.execute(query)).mappings().one_or_none()
+
+    async def transfer(self, context, task, transfer_id, *, target=None):
+        """Move the computer to another placement under one durable transition.
+
+        Core owns the logical authority: one compare-and-set closes admission
+        to the previous placement, and a second one opens the next. Between
+        them only the host can exclude the previous writer from storage and
+        network. Its provider returns a `ComputerExclusion` from
+        `exclude(allocation, transfer)`, which is stored before
+        `place(allocation, transfer)` selects the next machine. Both hooks
+        receive the same transfer on redelivery and must be idempotent.
+
+        Repeat the same ID after any interruption. A provider that cannot
+        prove exclusion raises, the computer stays closed and nothing else
+        reopens it: an expired lease or a missing machine is never proof. The
+        next connection must present a generation above the previous one.
+        """
+        if not _bounded(transfer_id) or (target is not None and not _bounded(target)):
+            raise ValueError("A stable transfer ID and bounded placement are required")
+        exclude, place = getattr(self.provider, "exclude", None), getattr(self.provider, "place", None)
+        if not callable(exclude) or not callable(place):
+            raise CapabilityUnavailable("The provider cannot move a computer between placements")
+        allocation = ComputerAllocation.for_context(context, task)
+        key = allocation.key
+        base = (task.project, task.base_version)
+        await self._permit(context, allocation, "computer.transfer", base=base)
+        record = await self._transfer(key, transfer_id)
+        if record is None:
+            row = await self._row(key)
+            if not row or row["base_version"] != task.base_version:
+                raise CapabilityUnavailable("The task has no eligible computer assignment")
+            if row["state"] in {"online", "offline", "suspended"}:
+                try:
+                    async with self.engine.begin() as con:
+                        fenced = await con.execute(
+                            tasks.update()
+                            .where(
+                                tasks.c.allocation == key,
+                                tasks.c.epoch == row["epoch"],
+                                tasks.c.state == row["state"],
+                            )
+                            .values(state="transferring", epoch=row["epoch"] + 1, expires_at=None)
+                        )
+                        if fenced.rowcount == 1:
+                            await con.execute(
+                                transfers.insert().values(
+                                    allocation=key,
+                                    transfer=transfer_id,
+                                    target=target,
+                                    state="fencing",
+                                    epoch=row["epoch"] + 1,
+                                    source_state=row["state"],
+                                    source_machine=row["machine_id"],
+                                    source_host=row["host_id"],
+                                    source_generation=row["generation"],
+                                )
+                            )
+                            await self._permit(
+                                context, allocation, "computer.transfer", base=base, con=con
+                            )
+                except sa.exc.IntegrityError:
+                    # The same ID was opened and settled in the meantime. The
+                    # rolled-back fence leaves its recorded outcome to decide.
+                    pass
+            record = await self._transfer(key, transfer_id)
+            if record is None:
+                current = await self._row(key)
+                if current and current["state"] == "transferring":
+                    raise IdempotencyConflict("Another transfer of this computer is open")
+                raise CapabilityUnavailable("The computer changed before its transfer was fenced")
+        if record["target"] != target:
+            raise IdempotencyConflict("This transfer already names another placement")
+        if record["state"] == "fencing":
+            # The logical fence is durable. Redelivery repeats this request
+            # until the host attests that the previous writer is excluded.
+            proof = await exclude(allocation, _move(record))
+            if not isinstance(proof, ComputerExclusion):
+                raise CapabilityUnavailable("The host returned no proof of exclusion")
+            async with self.engine.begin() as con:
+                await con.execute(
+                    transfers.update()
+                    .where(
+                        transfers.c.allocation == key,
+                        transfers.c.transfer == transfer_id,
+                        transfers.c.state == "fencing",
+                    )
+                    .values(state="excluded", exclusion=proof.kind, evidence_sha256=proof.evidence_sha256)
+                )
+                await self._permit(context, allocation, "computer.transfer", base=base, con=con)
+            record = await self._transfer(key, transfer_id)
+        if record["state"] == "excluded":
+            machine = await place(allocation, _move(record))
+            if not isinstance(machine, str) or not machine or len(machine.encode()) > 256:
+                raise ValueError("Invalid provisioned machine identity")
+            try:
+                async with self.engine.begin() as con:
+                    # The next enrollment is new. The previous generation stays
+                    # recorded as the floor that no later connection may reuse.
+                    moved = await con.execute(
+                        tasks.update()
+                        .where(
+                            tasks.c.allocation == key,
+                            tasks.c.state == "transferring",
+                            tasks.c.epoch == record["epoch"],
+                        )
+                        .values(
+                            state="offline",
+                            epoch=tasks.c.epoch + 1,
+                            machine_id=machine,
+                            host_id=None,
+                            expires_at=None,
+                        )
+                    )
+                    if moved.rowcount == 1:
+                        await con.execute(
+                            transfers.update()
+                            .where(
+                                transfers.c.allocation == key,
+                                transfers.c.transfer == transfer_id,
+                                transfers.c.state == "excluded",
+                            )
+                            .values(state="completed", machine_id=machine)
+                        )
+                        await self._permit(context, allocation, "computer.transfer", base=base, con=con)
+            except sa.exc.IntegrityError as exc:
+                raise CapabilityUnavailable("The target machine already serves another computer") from exc
+            record = await self._transfer(key, transfer_id)
+        if record["state"] != "completed":
+            raise CapabilityUnavailable("The transfer was aborted or its computer changed")
+        return _move(record)
+
+    async def abort_transfer(self, context, task, transfer_id):
+        """Reopen the previous placement before activation, at a new epoch.
+
+        Its fenced generation stays unusable; the machine must attest a new
+        one. Restoring storage or network access that the host already
+        withdrew is the host's own operation.
+        """
+        if not _bounded(transfer_id):
+            raise ValueError("A stable transfer ID is required")
+        allocation = ComputerAllocation.for_context(context, task)
+        key = allocation.key
+        base = (task.project, task.base_version)
+        await self._permit(context, allocation, "computer.transfer", base=base)
+        async with self.engine.begin() as con:
+            aborted = await con.execute(
+                transfers.update()
+                .where(
+                    transfers.c.allocation == key,
+                    transfers.c.transfer == transfer_id,
+                    transfers.c.state.in_(("fencing", "excluded")),
+                )
+                .values(state="aborted")
+            )
+            if aborted.rowcount == 1:
+                record = (
+                    (
+                        await con.execute(
+                            sa.select(transfers).where(
+                                transfers.c.allocation == key, transfers.c.transfer == transfer_id
+                            )
+                        )
+                    )
+                    .mappings()
+                    .one()
+                )
+                await con.execute(
+                    tasks.update()
+                    .where(
+                        tasks.c.allocation == key,
+                        tasks.c.state == "transferring",
+                        tasks.c.epoch == record["epoch"],
+                    )
+                    .values(
+                        state="suspended" if record["source_state"] == "suspended" else "offline",
+                        epoch=tasks.c.epoch + 1,
+                    )
+                )
+                await self._permit(context, allocation, "computer.transfer", base=base, con=con)
+        record = await self._transfer(key, transfer_id)
+        if record is None or record["state"] != "aborted":
+            raise CapabilityUnavailable("The transfer can no longer be aborted")
+        return _move(record)
+
+    async def transfer_status(self, context, task, transfer_id):
+        """Read one durable transition, including after its coordinator restarted."""
+        if not _bounded(transfer_id):
+            raise ValueError("A stable transfer ID is required")
+        allocation = ComputerAllocation.for_context(context, task)
+        base = (task.project, task.base_version)
+        await self._permit(context, allocation, "computer.transfer", base=base)
+        record = await self._transfer(allocation.key, transfer_id)
+        if record is None:
+            raise CapabilityUnavailable("Unknown computer transfer")
+        await self._permit(context, allocation, "computer.transfer", base=base)
+        return _move(record)
 
     async def checkpoint(self, context, lease, request_id):
         """Freeze a reviewable diff of the exact mounted assignment."""
@@ -520,38 +1321,62 @@ class TaskComputerBroker:
         if not isinstance(request_id, str) or not 0 < len(request_id.encode()) <= 200:
             raise ValueError("Expected a stable checkpoint request ID")
         allocation = ComputerAllocation.for_context(context, task)
-        await self._authorize(
-            context, allocation.key, "computer.review", base=(task.project, task.base_version)
-        )
+        base = (task.project, task.base_version)
+        await self._permit(context, allocation, "computer.review", base=base)
         row = await self._row(allocation.key)
         if not row or row["base_version"] != task.base_version:
             raise CapabilityUnavailable("Computer task is unavailable")
         result = await self.provider.read_checkpoint(allocation, request_id)
-        await self._authorize(
-            context, allocation.key, "computer.review", base=(task.project, task.base_version)
-        )
+        await self._permit(context, allocation, "computer.review", base=base)
         return result
 
-    async def _lease(self, context, action):
+    async def _enter(self, context, action):
+        """Resolve the mounted lease and the caller's current standing on it.
+
+        `computer.use` asks whether the caller can reach the computer at all.
+        The owner needs that exact permission, as before. A delegated principal
+        is also admitted by a narrower right, and the third value then lists
+        what it holds instead of ordinary use. Any other action must be named.
+        """
         partition = context.catalog_partition or ""
         match = _PARTITION.fullmatch(partition)
         if match is None or context.capabilities:
             raise CapabilityUnavailable("A computer-only execution is required")
-        key, epoch = match.groups()
-        await self._authorize(context, key, action)
+        key, epoch, visitor, access = match.groups()
+        reach = action == "computer.use"
+        approved = await self._approves(context, key, action) if reach else None
+        if not reach:
+            await self._authorize(context, key, action)
         row = await self._row(key)
         if (
             not row
-            or row["owner"] != context.initiator.key
             or row["tenant"] != context.tenant_id
             or row["agent"] != context.agent_id
             or row["epoch"] != int(epoch)
             or row["state"] != "online"
             or row["expires_at"] <= self.clock()
         ):
+            if reach and not approved and (not row or row["owner"] == context.initiator.key):
+                raise AuthorizationDenied("Not authorized for computer.use")
+            raise CapabilityUnavailable("The exact computer lease is unavailable")
+        # The partition only selects. The owner or the caller's current grant
+        # must be the one this lease was issued under.
+        if reach:
+            standing, rights = await self._presence(context, key, row["owner"], approved)
+        else:
+            standing, rights = await self._standing(context, key, row["owner"]), None
+            standing.require(action)
+        if standing.binding != (visitor, int(access or 0)):
             raise CapabilityUnavailable("The exact computer lease is unavailable")
         await self._authorize_base(context, row["project"], row["base_version"])
-        return ComputerLease(key, int(epoch), row["machine_id"], row["host_id"], row["generation"])
+        lease = ComputerLease(
+            key, int(epoch), row["machine_id"], row["host_id"], row["generation"], *standing.binding,
+            owner=_principal(row["owner"]),
+        )
+        return lease, standing, rights
+
+    async def _lease(self, context, action):
+        return (await self._enter(context, action))[0]
 
     @asynccontextmanager
     async def tools(self, capability_catalog, context, lease):
@@ -582,9 +1407,27 @@ class TaskComputerBroker:
                 await asyncio.gather(mount.ready, return_exceptions=True)
                 for source in mount.registry.sources:
                     capability_catalog.revoke(source)
+                turn = (lease.allocation, _controller(bound, "turn"))
+                if turn in self._turns:
+                    self._turns.discard(turn)
+                    try:
+                        # A finished turn hands the computer on without waiting for its hold to lapse.
+                        await self._yield_control(turn[0], (turn[1],))
+                    except (sa.exc.SQLAlchemyError, OSError):
+                        pass
+
+    def _offered(self, server, tool, standing, rights):
+        """Whether some invocation of this declared tool is open to narrower rights."""
+        if desktop_tool(tool["name"], tool.get("input_schema"), tool.get("_meta", {})):
+            if "computer.viewer.input" in rights:
+                return True
+            capture = invocation_class(tool, {"action": "get_screenshot"}) == "read_only"
+            if capture and "computer.viewer.capture" in rights:
+                return True
+        return "computer.read" in rights and standing.reads(server, tool["name"]) and _can_read(tool)
 
     async def catalog(self, context, selectors):
-        lease = await self._lease(context, "computer.use")
+        lease, standing, rights = await self._enter(context, "computer.use")
         exact = {"host_id": lease.host_id, "generation": lease.generation}
         if any(k in selectors and selectors[k] != v for k, v in exact.items()):
             raise CapabilityUnavailable("A different computer cannot satisfy this request")
@@ -592,23 +1435,100 @@ class TaskComputerBroker:
         await self._lease(context, "computer.publish")
         if not topology.available:
             return None
-        return {
-            "servers": [r for r in topology.rows if all(r[k] == v for k, v in exact.items())],
-            "truncated": not topology.complete,
-        }
+        rows = [r for r in topology.rows if all(r[k] == v for k, v in exact.items())]
+        for row in rows:
+            self._rows[(row["host_id"], row["generation"], row["server"], row["catalog_digest"])] = row
+            while len(self._rows) > 256:
+                self._rows.popitem(last=False)
+        if rights is not None:
+            # Without ordinary use a principal sees exactly the tools it could
+            # invoke, and only on servers whose declarations the host reviewed.
+            narrowed = []
+            for row in rows:
+                tools = [
+                    tool
+                    for tool in row["tools"]
+                    if row["server"] in self.reviewed and self._offered(row["server"], tool, standing, rights)
+                ]
+                if tools:
+                    narrowed.append({**row, "tools": tools})
+            rows = narrowed
+        return {"servers": rows, "truncated": not topology.complete}
 
-    async def _dispatch(self, context, scope, invoke, *args):
-        await self.admit_target(context, scope.get("host_id"), scope.get("generation"))
+    async def _declared(self, context, scope, name):
+        """The exact tool declaration a reference was issued under."""
+        identity = tuple(scope.get(k) for k in ("host_id", "generation", "server", "catalog_digest"))
+        row = self._rows.get(identity)
+        if row is None:
+            selectors = {k: scope.get(k) for k in ("host_id", "generation", "server")}
+            topology = await remote_catalog(self.transport, context, selectors)
+            for candidate in topology.rows:
+                if tuple(candidate.get(k) for k in ("host_id", "generation", "server", "catalog_digest")) == identity:
+                    row = self._rows[identity] = candidate
+        tool = next((t for t in row["tools"] if t["name"] == name), None) if row else None
+        if tool is None:
+            raise CapabilityUnavailable("The exact remote catalog changed")
+        return tool
+
+    async def _judge(self, context, scope, name, arguments):
+        """Declared effect of one invocation and its desktop role, from a reviewed server only."""
+        reviewed = scope.get("server") in self.reviewed
+        if arguments is None:
+            # A declared interface resource is read through its server.
+            return "read_only", None, reviewed
+        tool = await self._declared(context, scope, name)
+        if not reviewed:
+            return "mutating", None, False
+        desktop = None
+        if desktop_tool(tool["name"], tool.get("input_schema"), tool.get("_meta", {})):
+            desktop = desktop_action(arguments)
+        return invocation_class(tool, arguments), desktop, True
+
+    @staticmethod
+    def _right(standing, rights, scope, name, effect, desktop, reviewed):
+        """The narrower right that admits this exact invocation, if any."""
+        if not reviewed:
+            return None
+        if desktop == "capture" and effect == "read_only" and "computer.viewer.capture" in rights:
+            return "computer.viewer.capture"
+        if desktop == "input" and "computer.viewer.input" in rights:
+            return "computer.viewer.input"
+        if effect == "read_only" and "computer.read" in rights and standing.reads(scope.get("server"), name):
+            return "computer.read"
+        return None
+
+    @staticmethod
+    def _same_target(lease, host_id, generation):
+        if host_id != lease.host_id or type(generation) is not int or generation != lease.generation:
+            raise CapabilityUnavailable("A different computer cannot satisfy this request")
+
+    async def _dispatch(self, context, scope, invoke, name, arguments=None):
+        lease, standing, rights = await self._enter(context, "computer.use")
+        self._same_target(lease, scope.get("host_id"), scope.get("generation"))
+        admission = {}
+        effect = "mutating"
+        if rights is not None or self.control_hold is not None:
+            effect, desktop, reviewed = await self._judge(context, scope, name, arguments)
+        if rights is not None:
+            subject = None if arguments is None else name
+            right = self._right(standing, rights, scope, subject, effect, desktop, reviewed)
+            if right is None:
+                raise AuthorizationDenied("Not authorized for computer.use")
+            if right != "computer.viewer.input":
+                # The device edge can refuse anything above what was admitted.
+                admission["ceiling"] = "read_only"
+        if self.control_hold is not None and effect != "read_only":
+            admission["control"] = await self._direct(context, lease.allocation)
         await self._lease(context, "computer.publish")
-        result = await invoke(context, scope, *args)
+        target = {**scope, "admission": admission} if admission else scope
+        result = await invoke(context, target, name, *(() if arguments is None else (arguments,)))
         await self._lease(context, "computer.publish")
         return result
 
     async def admit_target(self, context, host_id, generation):
         """The receiving host calls this with authenticated context and its own current enrollment."""
         lease = await self._lease(context, "computer.use")
-        if host_id != lease.host_id or type(generation) is not int or generation != lease.generation:
-            raise CapabilityUnavailable("A different computer cannot satisfy this request")
+        self._same_target(lease, host_id, generation)
         return lease
 
     async def call(self, context, scope, name, arguments):
@@ -616,3 +1536,38 @@ class TaskComputerBroker:
 
     async def read(self, context, scope, uri):
         return await self._dispatch(context, scope, self.transport.read, uri)
+
+    async def stream(self, context, scope, name, options):
+        """Live media of the mounted desktop, admitted and rechecked as a capture.
+
+        Every packet leaves only while the caller still holds this exact lease,
+        capture permission and publication. A principal without ordinary use
+        also needs the desktop on a reviewed server to declare capture read-only.
+        """
+        produce = getattr(self.transport, "stream", None)
+        if not callable(produce):
+            raise CapabilityUnavailable("The provider has no live media transport")
+
+        async def admit():
+            lease, standing, rights = await self._enter(context, "computer.use")
+            self._same_target(lease, scope.get("host_id"), scope.get("generation"))
+            await self._lease(context, "computer.viewer.capture")
+            tool = await self._declared(context, scope, name)
+            if not desktop_tool(tool["name"], tool.get("input_schema"), tool.get("_meta", {})):
+                raise CapabilityUnavailable("Live media belongs to the desktop")
+            if rights is not None:
+                judged = await self._judge(context, scope, name, {"action": "get_screenshot"})
+                if self._right(standing, rights, scope, name, *judged) != "computer.viewer.capture":
+                    raise AuthorizationDenied("Not authorized for computer.viewer.capture")
+            await self._lease(context, "computer.publish")
+
+        await admit()
+        packets = produce(context, {**scope, "admission": {"ceiling": "read_only"}}, name, options)
+        try:
+            async for packet in packets:
+                await admit()
+                yield packet
+        finally:
+            close = getattr(packets, "aclose", None)
+            if callable(close):
+                await close()

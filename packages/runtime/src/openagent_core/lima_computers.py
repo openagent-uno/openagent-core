@@ -461,13 +461,16 @@ if [ -s /run/sshd.pid ]; then kill -HUP "$(cat /run/sshd.pid)"; fi
         if body["type"] in {"call", "read_resource"}:
             # The device protocol expects a certified account, network and
             # instance. Only the trusted context and enrollment supply these.
+            # A desktop and its browser profile belong to the computer's
+            # logical owner, who is the caller unless access was delegated.
+            owner = lease.owner if lease.visitor is not None and lease.owner else context.initiator
             body = {
                 **body,
                 "principal": {
-                    "kind": context.initiator.kind,
-                    "account_id": hashlib.sha256(context.initiator.key.encode()).hexdigest(),
+                    "kind": owner.kind,
+                    "account_id": hashlib.sha256(owner.key.encode()).hexdigest(),
                     "network_id": hashlib.sha256(
-                        canonical_json([context.initiator.authority, context.tenant_id]).encode()
+                        canonical_json([owner.authority, context.tenant_id]).encode()
                     ).hexdigest(),
                     "client_instance_id": lease.host_id,
                     "device_id": lease.machine_id,
@@ -533,16 +536,16 @@ if [ -s /run/sshd.pid ]; then kill -HUP "$(cat /run/sshd.pid)"; fi
 
     async def call(self, context, scope, name, arguments):
         await self._exact(context, scope)
-        return await self._rpc(
-            context,
-            scope,
-            {
-                "type": "call",
-                "server": scope["server"],
-                "tool": name,
-                "args": arguments,
-            },
-        )
+        body = {"type": "call", "server": scope["server"], "tool": name, "args": arguments}
+        # What the broker admitted travels with the call, so that a guest
+        # capability host can refuse more than that by its own manifest and
+        # refuse a change admitted under an earlier holder of the computer.
+        admission = scope.get("admission") or {}
+        if "ceiling" in admission:
+            body["ceiling"] = admission["ceiling"]
+        if "control" in admission:
+            body["control_epoch"] = admission["control"]
+        return await self._rpc(context, scope, body)
 
     async def read(self, context, scope, uri):
         await self._exact(context, scope)

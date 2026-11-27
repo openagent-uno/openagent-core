@@ -30,6 +30,13 @@ from openagent_tool_protocol.types import (
 )
 
 
+_RISK = {
+    ToolClassification.READ_ONLY: 0,
+    ToolClassification.IDEMPOTENT: 1,
+    ToolClassification.MUTATING: 2,
+}
+
+
 @dataclass(slots=True)
 class _AdmittedCall:
     provider: CapabilityServer
@@ -272,7 +279,17 @@ class CapabilityHost:
         idempotency_key: str | None = None,
         deadline_ms: int | float | None = None,
         arguments_sha256: str | None = None,
+        ceiling: str | None = None,
+        control_epoch: int | None = None,
     ) -> ToolResult:
+        """Admit and run one call.
+
+        A trusted gateway that admitted the caller for less than ordinary use
+        passes `ceiling`: the call is refused before any effect when this
+        host's own manifest classifies the exact arguments above it. It
+        passes `control_epoch` with a change so that one admitted under an
+        earlier holder of the computer is refused once a later holder acted.
+        """
         call_id = call_id or uuid.uuid4().hex
         started = time.monotonic()
         principal = self._normalize_principal(principal)
@@ -280,6 +297,10 @@ class CapabilityHost:
             raise HostError("invalid_principal", "principal is required")
         if not isinstance(args, dict):
             raise HostError("invalid_arguments", "args must be an object")
+        if ceiling is not None and ceiling not in {item.value for item in ToolClassification}:
+            raise HostError("invalid_request", "unknown classification ceiling")
+        if control_epoch is not None and (type(control_epoch) is not int or control_epoch < 1):
+            raise HostError("invalid_request", "control_epoch must be a positive integer")
         actual_arguments_hash = self.idempotency.arguments_sha256(args)
         if arguments_sha256 is not None and arguments_sha256 != actual_arguments_hash:
             raise HostError(
@@ -298,6 +319,8 @@ class CapabilityHost:
             idempotency_key=idempotency_key,
             started=started,
             arguments_sha256=actual_arguments_hash,
+            ceiling=ceiling,
+            control_epoch=control_epoch,
         )
         if isinstance(admitted, ToolResult):
             return admitted
@@ -525,6 +548,8 @@ class CapabilityHost:
         idempotency_key: str | None,
         started: float,
         arguments_sha256: str,
+        ceiling: str | None = None,
+        control_epoch: int | None = None,
     ) -> _AdmittedCall | ToolResult:
         """Cross the consent boundary and register dispatch atomically.
 
@@ -575,9 +600,33 @@ class CapabilityHost:
                     tool_manifest,
                     classification=tool_manifest.classification_for(args),
                 )
+                if ceiling is not None and (
+                    _RISK[tool_manifest.classification] > _RISK[ToolClassification(ceiling)]
+                ):
+                    # The gateway admitted less than this exact call would do.
+                    # This host's own manifest decides, not the caller's copy.
+                    await self._audit_denial(
+                        call_id, principal, server, tool, args, "classification_exceeded"
+                    )
+                    raise HostError(
+                        "classification_exceeded",
+                        f"this call was admitted only as {ceiling}",
+                        {
+                            "classification": tool_manifest.classification.value,
+                            "ceiling": ceiling,
+                        },
+                    )
                 await self._validate_provider(provider, server, tool, args, principal, call_id)
 
                 mutating = tool_manifest.classification != ToolClassification.READ_ONLY
+                if mutating and control_epoch is not None:
+                    try:
+                        await self.lease.fence(control_epoch)
+                    except HostError:
+                        await self._audit_denial(
+                            call_id, principal, server, tool, args, "stale_control"
+                        )
+                        raise
                 safe_retry = tool_manifest.classification in {
                     ToolClassification.READ_ONLY,
                     ToolClassification.IDEMPOTENT,

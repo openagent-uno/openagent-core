@@ -61,6 +61,39 @@ class MutatingLease:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS control_fence (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    epoch INTEGER NOT NULL
+                )
+                """
+            )
+
+    async def fence(self, epoch: int) -> None:
+        """Admit a change only from the latest holder a trusted gateway named.
+
+        The gateway raises its epoch whenever direction of this computer
+        passes to another participant. A change admitted under an earlier
+        holder that arrives late is refused before any effect.
+        """
+        await asyncio.to_thread(self._fence_sync, epoch)
+
+    def _fence_sync(self, epoch: int) -> None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT epoch FROM control_fence WHERE singleton=1").fetchone()
+            if row is not None and epoch < row["epoch"]:
+                raise HostError(
+                    "stale_control",
+                    "another participant now directs this computer",
+                    {"epoch": row["epoch"]},
+                )
+            conn.execute(
+                "INSERT INTO control_fence(singleton, epoch) VALUES(1, ?) "
+                "ON CONFLICT(singleton) DO UPDATE SET epoch=excluded.epoch",
+                (epoch,),
+            )
 
     async def enter(self, principal: str, call_id: str, tool: str) -> None:
         deadline = time.monotonic() + self.wait_seconds

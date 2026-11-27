@@ -33,6 +33,21 @@ Tool references keep the same public identity across model and app surfaces.
 The MCP adapter resolves standard guest tool names within the exact originating
 source, preserving established discovery and workflow names.
 
+A tool row may also declare its effect, in the wire form of the tool
+protocol's manifest: `classification` is `read_only`, `idempotent` or
+`mutating`, and `classification_by_argument` maps one string argument's values
+to a classification for tools that mix reads and changes. Core reads them
+with `openagent_core.computer_tasks.invocation_class(tool, arguments)`. The
+most restrictive matching rule applies, and anything missing or malformed
+counts as mutating. The registry itself ignores these fields. A
+[task computer broker](#what-a-principal-without-ordinary-use-can-reach)
+uses them to decide what a principal without ordinary use may invoke.
+
+A transport may implement `stream(context, scope, name, options)` as an
+asynchronous iterator of media packets. A source then serves
+`CapabilityCatalog.stream_tool` for its declared tools through that same exact
+transport. Without it the source has no live media.
+
 ## Optional engine adapters
 
 `ToolInventoryContext` exposes a bounded current tool result through an ephemeral
@@ -113,8 +128,11 @@ profiles, shell processes and the capability host's state belong on the assigned
 machine. The machine can reconnect while the runtime runs on another worker.
 
 A `ComputerTask(project, task, base_version)` identifies an immutable starting
-version. The allocation key includes the authenticated initiator, its identity
-authority and tenant, the agent, project and task. Reusing the same task with a
+version. The allocation key includes the computer's logical owner, with its
+identity authority and tenant, the agent, project and task. The owner is the
+authenticated initiator unless trusted host code names another principal of
+the same tenant, as described under
+[owned computers](#owned-computers-and-delegated-access). Reusing the same task with a
 different base fails. Supply a stable task for a persistent personal computer.
 Supply distinct task IDs for parallel isolated workspaces forked from a project
 version. The provider owns volume snapshots, writable overlays, browser profiles,
@@ -187,6 +205,379 @@ cookie page. It restarts both hosts, then checks each user's file, shell output
 and browser cookie through new generations. It uses a deterministic model
 boundary and fixture infrastructure on one OS account. A deployment qualifies
 its own VM isolation, certified transport, cancellation and snapshot provider.
+
+### Owned computers and delegated access
+
+This section describes an unreleased source candidate built on `1.1.0b179`.
+Its [compatibility notes](#compatibility-of-the-ownership-candidate) list what
+changes for existing hosts and what is not yet qualified.
+
+A host can give a computer an owner other than whoever happens to start a
+turn. Name the owner in the task:
+
+```python
+agent = PrincipalRef(authority, tenant, agent_id, "agent")
+desk = ComputerTask("workspace", "desk", base_version, owner=agent)
+```
+
+Every caller of the same agent that passes this task reaches the same
+allocation, machine and disk, whichever session or initiating principal the
+call comes from. Use the agent's own principal for a computer that belongs to
+the agent. Use a member's principal for a computer that the member lends; it
+stays theirs. The owner
+must belong to the caller's tenant. Only host code builds a task. The viewer
+gateway's task resolver is the place to name the owner for an opaque alias. A
+request body can never select one.
+
+The owner acts under the host authorizer alone, exactly as an initiator does
+on its own computer today. Any other principal also needs a durable grant:
+
+```python
+from openagent_core.computer_tasks import COMPUTER_CONTROL, COMPUTER_OPERATE
+
+await broker.grant_access(admin_context, desk, member, COMPUTER_OPERATE, session_id=room)
+await broker.grant_access(admin_context, desk, guest, COMPUTER_CONTROL, session_id=room,
+                          expires_at=deadline)
+await broker.revoke_access(admin_context, desk, guest, session_id=room)
+entries = await broker.access(admin_context, desk)
+```
+
+The host authorizes `computer.access.grant`, `computer.access.revoke` and
+`computer.access.read` on the `computer-task` resource for the caller of these
+methods. A grant cannot carry those three actions, so access management is
+never delegated through a grant. The grantee must belong to the same tenant.
+
+A grant names the broker actions it admits. `COMPUTER_ACTIONS` is the full
+set. Four presets cover the common cases.
+
+| Preset | Actions | Typical holder |
+| --- | --- | --- |
+| `COMPUTER_OPERATE` | provision, attach, use, publish, checkpoint | A principal whose turns run on the computer |
+| `COMPUTER_VIEW` | viewer capture, publish | A person watching the desktop |
+| `COMPUTER_CONTROL` | the view actions and viewer input | A person who may also type and click |
+| `COMPUTER_READ` | read, publish | A person or service that may read what the machine exposes |
+
+A grant is an additional condition. The broker first asks the host authorizer
+about the exact action, as before, and then requires the grant to name it. A
+host policy that refuses a caller still refuses it when a grant exists.
+
+#### What a principal without ordinary use can reach
+
+Four actions let a principal reach a computer, and they are not equivalent.
+
+| Action | Admits |
+| --- | --- |
+| `computer.use` | Ordinary execution of every tool the machine exposes, subject to `tool.call` policy |
+| `computer.read` | Only invocations that a reviewed server declares read-only for their exact arguments |
+| `computer.viewer.capture` | Only the desktop's screen capture and its live media |
+| `computer.viewer.input` | Only the desktop's pointer and keyboard actions |
+
+The logical owner needs `computer.use`, as before. A delegated principal is
+admitted when its grant names at least one of the four and host policy
+approves that same action. A grant with only `computer.publish` reaches
+nothing. Narrow `computer.read` to one server with `computer.read:<server>`
+or to one tool with `computer.read:<server>/<tool>`.
+
+The broker decides at dispatch, for every call, resource read and media
+stream that enters the machine through the capability catalog. It does not
+rely on which tools a client was shown or which route it used.
+
+- **Reviewed servers.** Pass `reviewed_servers` when constructing the broker:
+  the names of the machine servers whose declared tool effects the host has
+  reviewed, typically those built into its sealed image. A server's own claim
+  proves nothing until the host names it. With no reviewed server, a principal
+  without ordinary use reaches nothing.
+- **Reads.** A call passes under `computer.read` when the tool's row on a
+  reviewed server classifies those exact arguments as `read_only`. The row is
+  the one pinned by the catalog digest of the caller's reference. An interface
+  resource is a read of its whole server.
+- **Desktop.** Capture is the desktop tool's `get_screenshot` when its row
+  declares that read-only. Input is one of the pointer and keyboard actions of
+  the [direct desktop contract](#direct-desktop-interaction). Arguments other
+  than `action`, `coordinate` and `text` are refused.
+- **Discovery.** Such a principal is shown exactly the tools it could invoke.
+  A reference or scope for any other tool is refused when used.
+- **The device edge.** The broker adds `admission` to the scope it passes to
+  the transport: `{"ceiling": "read_only"}` when it admitted a read or a
+  capture. A device edge built on `openagent-capability-host` passes it as
+  `ceiling`, and that host refuses, before any effect, a call that its own
+  manifest classifies above it. The Lima provider forwards the field in its
+  request to the guest.
+
+```python
+broker = TaskComputerBroker(engine, authorizer, provider, transport,
+                            reviewed_servers={"filesystem", "computer-control"})
+await broker.grant_access(admin_context, desk, guest,
+                          {"computer.read:filesystem", "computer.publish"}, session_id=room)
+```
+
+Host policy still decides live. When it stops approving `computer.use` for a
+principal whose grant also names a read, that principal keeps only the read:
+its mounted references to other tools end at their next use.
+
+Pass `session_id` to confine a grant to one session. Leave it out to cover
+every session of that principal, for example for scheduled work that opens a
+new session each time. When both exist, the decision for the caller's session
+applies. Revoking one session therefore closes it even when a grant for every
+session remains. `expires_at` is a Unix time after which the grant stops
+admitting.
+
+Each decision has a generation. Repeating an identical grant keeps it. A
+change of actions or expiry, a revocation and a later grant each issue the
+next one. A delegated lease records the grant and generation it was issued
+under, and its catalog partition carries both. After any change, the leases,
+mounted tools and viewer handles issued under the earlier decision stop
+working, including when access is granted again later. A media stream ends
+with them when it is bound to the grant as described below. The principal
+attaches or resolves the computer again to continue. The computer's epoch
+does not move, so other principals keep their leases and running turns.
+
+Revocation closes new admissions for that principal at once. A call the
+machine already received may have taken effect. Its result is withheld from
+the revoked principal, in the same way as after the whole computer is revoked.
+A principal with no grant at all is told that the computer is unavailable, as
+any non-owner was before. A principal whose grant was revoked, has expired or
+lacks the action receives an authorization error.
+
+Each principal and session mounts its own catalog registrations. A tool
+reference or viewer handle issued to one of them does not work for another.
+The device edge must admit calls with `broker.admit_target(context, host_id,
+generation)`, as documented above, and must not compare the caller with the
+owner. The reference Lima provider presents the owner's account to the guest
+for every caller, so that everyone opens the same desktop session and browser
+profile. Durable invocation receipts still record the actual initiator.
+
+#### Viewer handles of delegated principals
+
+`GET /targets` adds a positive integer `access` for a delegated viewer. Send
+it back with `epoch` and `generation` on `POST /interact`. A missing or
+different value yields 409 with `stale_computer_target`; refresh the target
+list. Owners receive and send the same fields as before.
+
+#### Live media of a mounted desktop
+
+When the provider's transport implements `stream`, the mounted desktop tool
+serves live media through the broker. Open it with the ordinary entry point
+and the mounted context:
+
+```python
+async with broker.tools(runtime.capabilities, viewer_context, lease) as bound:
+    (target,) = await ComputerInteraction(runtime).targets(bound)
+    packets = ComputerInteraction(runtime).stream(bound, target["tool_ref"], {"fps": 15})
+```
+
+The broker requires `computer.viewer.capture` from the owner as well as from
+a delegated principal, because running turns on a computer does not include
+watching it. It checks the exact lease, that permission and publication
+before the encoder starts and before each packet leaves. A principal without
+ordinary use also needs the desktop on a reviewed server. While the encoder
+is idle, the direct desktop service repeats the check every two seconds
+through the catalog. Revocation, an expired grant or a withdrawn policy ends
+the stream and releases the encoder; a frame already produced is not sent.
+The desktop tool's row carries `openagent/liveMedia` in `_meta` when the
+provider can stream.
+
+A producer that a host registers outside the broker, as described under
+[live desktop in an authorized session](#live-desktop-in-an-authorized-session),
+follows session and producer authorization only. Pass a trusted `admit`
+callback to `ComputerInteraction.stream` to bind such a stream to a computer
+grant. Core calls it at the same points and ends the stream when it raises.
+
+#### One participant changing the computer at a time
+
+Several people and several running turns can be admitted to change one
+computer. Construct the broker with `control_hold_seconds`, greater than 0
+and at most 300, to give one of them direction at a time. Without the option
+nothing is arbitrated, as before.
+
+- **What takes direction.** Every invocation that is not declared read-only on
+  a reviewed server: a keystroke in the viewer, and equally a file write or a
+  shell command in a turn. Reads, captures and media never wait.
+- **Who holds it.** One principal and session, either as a person acting
+  directly or as its running turn. Each further change by the holder renews
+  the hold. An idle hold lapses after the configured interval.
+- **Passing it on.** A person takes direction from a running turn at once.
+  Nothing takes it from a person, or from another turn, before the hold lapses
+  or is released. A finished turn releases its hold when its mount closes.
+  `POST .../release` with the viewer handle, or `broker.release_control`,
+  releases a person's hold. Revoking the holder's session releases it too.
+- **What the others see.** Nothing is dispatched for them. A turn receives a
+  tool result with `error_type: computer_input_busy`, `effects: none` and
+  `retry_after_seconds`, and continues. The viewer route returns 409 with
+  `computer_input_busy`, `retry_after_seconds` and a `Retry-After` header.
+  Their leases, mounts and reads are unaffected.
+- **The device edge.** Each change of holder raises an epoch, which the broker
+  passes as `admission["control"]`. A device edge built on
+  `openagent-capability-host` passes it as `control_epoch`, and that host
+  refuses a change admitted under an earlier holder that arrives after a
+  later holder acted. Its existing machine-local lease still serializes the
+  calls themselves.
+
+Every gateway worker and runtime that serves a computer must use the same
+setting. A worker running an earlier release does not arbitrate.
+
+Run [examples/shared-computer.py](../examples/shared-computer.py) for a local
+walkthrough with an in-memory machine:
+
+```sh
+PYTHONPATH=packages/runtime/src python3 examples/shared-computer.py
+```
+
+It needs Python 3.11+, SQLAlchemy asyncio and aiosqlite, and prints:
+
+```text
+bob reads: drafted in room-1
+bob is offered: ['read']
+bob writes: denied
+same computer: True
+carol: no access
+bob after revocation: denied
+alice continues: drafted in room-1
+moved: completed stopped
+after the move: drafted in room-1
+epoch advanced: True
+```
+
+### Moving a computer between placements
+
+A computer keeps its allocation, owner and grants when it moves to another
+machine or host. Two parties share the work, and the contract keeps them
+apart.
+
+| Responsibility | Owner |
+| --- | --- |
+| Who owns the computer and who may use it | Core, in the task and access rows |
+| Which placement is current, and the epoch that admits it | Core, by compare-and-set on the task row |
+| The record of each move and of the proof received | Core, in the transfer row |
+| Stopping or isolating the previous machine | The host's provider |
+| Excluding the previous writer from storage and network | The host's provider and its storage authority |
+| Choosing a compatible target and attaching the volume there | The host's provider |
+
+Core cannot observe a disk or a network path. It refuses to open the next
+placement until the host has attested that the previous one can no longer
+write, and it records that attestation.
+
+A provider that can move computers implements two more methods. Both receive
+the same `ComputerTransfer` again after an interruption and must be
+idempotent for its `transfer_id`.
+
+```python
+async def exclude(self, allocation, transfer) -> ComputerExclusion: ...
+async def place(self, allocation, transfer) -> str: ...
+```
+
+`exclude` returns `ComputerExclusion(kind, evidence_sha256)` once the previous
+placement cannot write. Use `fenced` when the storage and network authority
+excluded the previous writer without its cooperation. Use `stopped` when the
+host observed the machine stopped and sealed its volume, as in a planned move.
+The digest identifies evidence that the host retains. While exclusion is not
+proven, `exclude` raises. `place` prepares the machine of the next placement
+and returns its identity.
+
+```python
+done = await broker.transfer(context, task, "move-2026-11-26-a", target="pool-b")
+```
+
+`transfer` requires `computer.transfer` and base-version permission, and a
+grant naming `computer.transfer` for a caller that is not the owner. `target`
+is an optional opaque placement chosen by the host. The call proceeds in
+three durable steps.
+
+1. **Fence.** One compare-and-set moves the task row to `transferring` at a
+   new epoch and records the transfer with the previous machine, enrollment
+   and generation. Every lease, mounted tool, viewer handle and stream ends.
+   `attach`, `current_lease` and `suspend` refuse the computer.
+2. **Receive the proof.** The broker calls `exclude` outside any transaction
+   and stores the returned kind and digest.
+3. **Activate.** The broker calls `place`, then a second compare-and-set
+   records the new machine and reopens the computer as `offline` at the next
+   epoch. A regular `attach` brings it online with fresh leases.
+
+Repeat the same ID after a lost response, a failed hook or a coordinator
+restart. The call resumes at the recorded step and returns the same completed
+record once done. `transfer_status` reads that record. While a transfer is
+open, a different ID fails with `IdempotencyConflict`, and so does the same ID
+with a different target. Revoking the computer during a transfer wins, and
+the transfer can no longer complete.
+
+Nothing other than a stored proof reopens a fenced computer. An expired
+lease, a missing heartbeat or a deleted machine is not proof, because an
+isolated host may still be writing. If the host cannot prove exclusion, the
+computer stays closed until it can, or until an operator aborts.
+`abort_transfer` returns the computer to its previous placement at a new
+epoch, before activation only. The fenced generation stays unusable, so the
+previous machine must attest a new one. If the host had already withdrawn
+storage or network access, restoring it is the host's own operation.
+
+The task row keeps the previous generation as a floor. The first connection
+on the next placement must present a higher generation, and the broker passes
+the floor to `reconnect` and `connection_at` as the stale generation. A
+previous machine that comes back with its old generation is rejected, and its
+delayed `disconnected` callback changes nothing. A computer can later move
+back to a machine it used before, under a new generation.
+
+A capacity reservation stays bound to its pool. A provider that moves a
+computer inside one pool releases running capacity when it observes the stop
+and reserves it again on attach, as it does for suspension. Moving between
+pools is not supported by `SqlComputerCapacity`. The Lima reference provider
+manages one hypervisor and does not implement the two methods; `transfer`
+fails for it before changing anything.
+
+### Compatibility of the ownership candidate
+
+No package version changes with this source candidate. Publication and
+host adoption are separate steps. A host can test
+`getattr(computer_tasks, "COMPUTER_OWNERSHIP_API_VERSION", 0) >= 1` before
+naming an owner, granting access or moving a computer.
+
+- **Existing callers.** A task without an owner derives the same allocation
+  key, lease and `computer-<allocation>-<epoch>` partition as before. No
+  additional query runs for it. The viewer routes return and accept the same
+  fields.
+- **Existing records.** `oa_computer_task` is unchanged and rows are not
+  rewritten. `initialize()` adds `oa_computer_access`,
+  `oa_computer_transfer` and `oa_computer_control`. An existing personal
+  computer can be shared in place: name its recorded owner in the task and
+  grant access. Its key does not change, so the provider keeps the same
+  machine and disk. Making such a computer the agent's own, under an agent
+  owner, changes the key and needs a provider-assisted move that this
+  candidate does not include.
+- **New authorizer actions.** `computer.read`, `computer.transfer`,
+  `computer.access.grant`, `computer.access.revoke` and
+  `computer.access.read`. The owner of a computer is asked `computer.use`
+  exactly as before. A host that never names an owner, grants access or
+  moves a computer is not asked about the new actions. An authorizer that
+  approves unknown actions should deny the access actions for ordinary
+  principals before a host exposes these methods.
+- **Transports.** A transport may receive `admission` in the scope of a call
+  and may implement `stream`. Both are optional. A device edge that ignores
+  `admission` still gets only calls the broker admitted.
+- **Capability host.** `CapabilityHost.call` accepts optional `ceiling` and
+  `control_epoch`. Without them it behaves as before. A device shim must
+  forward both for the device itself to refuse; the standalone product's
+  shim does not forward them yet.
+- **Mixed versions.** A worker running an earlier release never derives a
+  delegated lease, rejects a delegated partition and refuses a computer in
+  the `transferring` state. It does not arbitrate changes.
+- **Tenants.** An owner, a grantee and every row must match the caller's
+  tenant. There is no cross-tenant grant.
+
+Not included: a session listing of who is currently connected, re-keying an
+existing computer to a new owner, capacity transfer between pools, and
+renewal of epochs after a database is restored to an earlier point in time.
+After such a restore, a host should revoke or reattach its computers before
+serving them.
+
+`tests/public/test_computer_ownership.py` covers the broker on SQLite and,
+with `OPENAGENT_TEST_POSTGRES_URL`, on PostgreSQL.
+`tests/public/test_gateway_shared_computer.py` drives two gateway workers, a
+runtime with its SQLite ledger, running turns and the viewer routes. Both use
+fixture machines. `tests/public/test_computer_shared_devices.py` serves the
+shared computer from a real capability host with the filesystem and shell
+providers and, when `OPENAGENT_TEST_CHROME_SIDECAR` and
+`OPENAGENT_CHROME_BINARY` are set, a dedicated Chrome sidecar. No native
+desktop capture, virtual machine guest or media encoder has been exercised
+with this candidate.
 
 ### Lima virtual machines
 
@@ -418,8 +809,9 @@ For `/api/v1/sessions/{session_id}/computers/{computer_id}`:
 
 | Request | Response |
 | --- | --- |
-| `GET /targets` | JSON with positive integer `epoch` and `generation`, plus `targets` entries containing `target_id`, `label` and optional live-media metadata in `live_media`. |
-| `POST /interact` | Send the returned `epoch`, `generation`, `target_id` and `action`. Include `coordinate` or `text` when required by the action. Returns the MCP result, including image content for `get_screenshot`. |
+| `GET /targets` | JSON with positive integer `epoch` and `generation`, plus `targets` entries containing `target_id`, `label` and optional live-media metadata in `live_media`. A [delegated viewer](#viewer-handles-of-delegated-principals) also receives `access`. |
+| `POST /interact` | Send the returned `epoch`, `generation`, `target_id` and `action`, and `access` when it was returned. Include `coordinate` or `text` when required by the action. Returns the MCP result, including image content for `get_screenshot`. |
+| `POST /release` | Send the returned `epoch`, `generation` and `access`. Ends the caller's own [hold on the computer](#one-participant-changing-the-computer-at-a-time) and returns `released`, which is false when it held none. |
 
 A client can reuse a target across HTTP requests and gateway workers that
 share broker state and route transport to the owning controller. Each

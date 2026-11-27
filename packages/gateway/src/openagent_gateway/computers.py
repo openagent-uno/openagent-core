@@ -5,7 +5,7 @@ import re
 
 from aiohttp import web
 from openagent_core.capabilities import CapabilityUnavailable
-from openagent_core.computer_interaction import ComputerInteraction
+from openagent_core.computer_interaction import ComputerInputBusy, ComputerInteraction
 
 _ID = re.compile(r"[^/\\?#\x00]{1,300}")
 _TARGET = re.compile(r"[a-f0-9]{64}")
@@ -53,37 +53,76 @@ class ComputerViewerGateway:
                     ]
                     await self.broker.admit_target(bound, lease.host_id, lease.generation)
                     await viewer.authorize_access(context, interactive=False)
-                    return web.json_response(
-                        {"epoch": lease.epoch, "generation": lease.generation, "targets": items},
-                        headers=_PRIVATE,
-                    )
+                    handle = {"epoch": lease.epoch, "generation": lease.generation, "targets": items}
+                    if lease.visitor is not None:
+                        # A delegated viewer's handle also ends with its grant.
+                        handle["access"] = lease.access
+                    return web.json_response(handle, headers=_PRIVATE)
+
+        def versions(body, lease, fields):
+            """Validate the handle a client presents. False means it is stale."""
+            if not isinstance(body, dict) or set(body) - fields:
+                raise ValueError("Unexpected desktop request fields")
+            presented = (body.get("epoch"), body.get("generation"))
+            if any(type(v) is not int or v < 1 for v in presented):
+                raise ValueError("Expected a positive epoch and generation")
+            access = body.get("access")
+            if access is not None and (type(access) is not int or access < 1):
+                raise ValueError("Expected a positive access generation")
+            current = lease.access if lease.visitor is not None else None
+            return presented == (lease.epoch, lease.generation) and access == current
+
+        def stale():
+            return web.json_response({"error": "stale_computer_target"}, status=409, headers=_PRIVATE)
+
+        def busy(wait):
+            return web.json_response(
+                {"error": "computer_input_busy", "retry_after_seconds": wait},
+                status=409,
+                headers={**_PRIVATE, "Retry-After": str(wait)},
+            )
 
         async def interact(request):
             async with assignment(request, interactive=True) as (context, lease):
                 body = await request.json()
-                fields = {"epoch", "generation", "target_id", "action", "coordinate", "text"}
-                if not isinstance(body, dict) or set(body) - fields:
-                    raise ValueError("Unexpected desktop request fields")
-                versions = (body.get("epoch"), body.get("generation"))
-                if any(type(v) is not int or v < 1 for v in versions):
-                    raise ValueError("Expected a positive epoch and generation")
+                fields = {"epoch", "generation", "access", "target_id", "action", "coordinate", "text"}
+                current = versions(body, lease, fields)
                 selected = body.get("target_id")
                 if not isinstance(selected, str) or not _TARGET.fullmatch(selected):
                     raise ValueError("Expected the exact viewer target")
-                if versions != (lease.epoch, lease.generation):
-                    return web.json_response(
-                        {"error": "stale_computer_target"}, status=409, headers=_PRIVATE
-                    )
+                if not current:
+                    return stale()
                 async with self.broker.tools(catalog, context, lease) as bound:
                     capture = body.get("action") == "get_screenshot"
-                    await self.broker.authorize_viewer_action(bound, lease, capture=capture)
+                    try:
+                        await self.broker.authorize_viewer_action(bound, lease, capture=capture)
+                    except ComputerInputBusy as held:
+                        return busy(held.retry_after_seconds)
                     async for ident, item in desktops(bound):
                         if ident == selected:
                             wire = {k: v for k, v in body.items() if k in {"action", "coordinate", "text"}}
                             result = await viewer.interact(bound, {"tool_ref": item["tool_ref"], **wire})
-                            await self.broker.authorize_viewer_action(bound, lease, capture=capture)
+                            receipt = result.get("structuredContent") if isinstance(result, dict) else None
+                            if isinstance(receipt, dict) and receipt.get("error_type") == ComputerInputBusy.code:
+                                # Direction passed to someone else before dispatch. Nothing was applied.
+                                return busy(receipt.get("retry_after_seconds", 1))
+                            try:
+                                await self.broker.authorize_viewer_action(bound, lease, capture=capture)
+                            except ComputerInputBusy:
+                                # Authorization held and the input was applied.
+                                # Another participant took the lapsed hold meanwhile.
+                                pass
                             return web.json_response(result, headers=_PRIVATE)
                     raise CapabilityUnavailable("The selected desktop is unavailable")
 
+        async def release(request):
+            async with assignment(request, interactive=True) as (context, lease):
+                body = await request.json()
+                if not versions(body, lease, {"epoch", "generation", "access"}):
+                    return stale()
+                released = await self.broker.release_control(context, lease)
+                return web.json_response({"released": released}, headers=_PRIVATE)
+
         app.router.add_get(route + "/targets", targets, allow_head=False)
         app.router.add_post(route + "/interact", interact)
+        app.router.add_post(route + "/release", release)

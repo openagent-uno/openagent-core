@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from openagent_capability_host import CapabilityHost, HostPaths, PluginSpec
-from openagent_tool_protocol import HostError, ServerManifest, ToolManifest, ToolResult
+from openagent_tool_protocol import HostError, ServerManifest, ToolClassification, ToolManifest, ToolResult
 
 
 class Echo:
@@ -81,3 +81,66 @@ def test_duplicate_registration_is_rejected_before_side_effects(tmp_path):
     with pytest.raises(ValueError, match="unique"):
         CapabilityHost(paths=HostPaths(home), servers=(Echo("a"), Echo("b")))
     assert not home.exists()
+
+
+class Desk:
+    manifest = ServerManifest("desk", "1", "Injected fixture", (
+        ToolManifest("look", "Read the fixture", {"type": "object"}),
+        ToolManifest("change", "Change the fixture", {"type": "object"}, ToolClassification.MUTATING),
+        ToolManifest("computer", "Capture or type", {"type": "object"}, ToolClassification.MUTATING,
+                     classification_by_argument={"action": {"get_screenshot": ToolClassification.READ_ONLY}}),
+    ))
+
+    def __init__(self):
+        self.calls = []
+
+    async def call(self, name, arguments):
+        self.calls.append(name)
+        return ToolResult.text("done")
+
+    async def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_ceiling_and_control_epoch_refuse_before_any_effect(tmp_path):
+    desk = Desk()
+    host = CapabilityHost(paths=HostPaths(tmp_path / "desk"), servers=(desk,))
+    await host.start()
+    await host.set_consent(True)
+    try:
+        # Admitted only to read: this host's own manifest decides each exact call.
+        await host.call("desk", "look", {}, principal="owner", ceiling="read_only")
+        await host.call("desk", "computer", {"action": "get_screenshot"}, principal="owner", ceiling="read_only")
+        for tool, arguments in (("change", {}), ("computer", {"action": "type", "text": "x"}), ("computer", {})):
+            with pytest.raises(HostError) as refused:
+                await host.call("desk", tool, arguments, principal="owner", ceiling="read_only")
+            assert refused.value.code == "classification_exceeded"
+        assert desk.calls == ["look", "computer"]
+        with pytest.raises(HostError, match="ceiling"):
+            await host.call("desk", "look", {}, principal="owner", ceiling="harmless")
+
+        # A change admitted under an earlier holder of the computer arrives too late.
+        for epoch in (5, 5, 7):
+            await host.call("desk", "change", {}, principal="owner", control_epoch=epoch)
+        with pytest.raises(HostError) as stale:
+            await host.call("desk", "change", {}, principal="owner", control_epoch=6)
+        assert (stale.value.code, stale.value.data) == ("stale_control", {"epoch": 7})
+        # Reading is never fenced, and a caller without an epoch behaves as before.
+        await host.call("desk", "look", {}, principal="owner", control_epoch=1)
+        await host.call("desk", "change", {}, principal="owner")
+        assert desk.calls == ["look", "computer", "change", "change", "change", "look", "change"]
+        with pytest.raises(HostError, match="control_epoch"):
+            await host.call("desk", "change", {}, principal="owner", control_epoch=0)
+    finally:
+        await host.close()
+
+    restarted = CapabilityHost(paths=HostPaths(tmp_path / "desk"), servers=(Desk(),))
+    await restarted.start()
+    try:
+        with pytest.raises(HostError) as stale:
+            await restarted.call("desk", "change", {}, principal="owner", control_epoch=6)
+        assert stale.value.code == "stale_control"
+        await restarted.call("desk", "change", {}, principal="owner", control_epoch=8)
+    finally:
+        await restarted.close()

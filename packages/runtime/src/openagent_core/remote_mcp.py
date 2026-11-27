@@ -124,6 +124,23 @@ class RemoteMcpSource:
     async def call_app_tool(self,name,arguments,context):
         return await self.call_tool(name,arguments,context)
 
+    async def stream_tool(self, name, options, context):
+        """Optional live media of one declared tool, through the same exact transport."""
+        row = await self._current(context)
+        if not isinstance(name, str) or not any(tool['name'] == name for tool in row['tools']):
+            raise PermissionError('Tool is not declared by the exact originating MCP')
+        stream = getattr(self.transport, 'stream', None)
+        if not callable(stream):
+            raise CapabilityUnavailable('The exact remote source has no live media transport')
+        packets = stream(context, self._scope(), name, dict(options))
+        try:
+            async for packet in packets:
+                yield packet
+        finally:
+            close = getattr(packets, 'aclose', None)
+            if callable(close):
+                await close()
+
     async def read_resource(self,uri,context):
         row=await self._current(context)
         if row.get('resource_protocol') != PROTOCOL:

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Mapping, TypedDict
 
-from .capabilities import CapabilityUnavailable, ToolDescriptor, tool_visible
+from .capabilities import CapabilityUnavailable, ToolDescriptor, ToolPreconditionFailed, tool_visible
 from .contracts import AuthorizationDenied, ExecutionContext, ResourceRef
 from .runtime import Runtime, execution_scope
 
@@ -15,6 +15,23 @@ class ComputerTarget(TypedDict):
     tool_ref: str
     label: str
     live_media: str | None
+
+
+class ComputerInputBusy(ToolPreconditionFailed):
+    """Another participant currently directs this computer. Nothing was dispatched."""
+
+    code = "computer_input_busy"
+    recovery = (
+        "Another participant is directing this computer. Nothing was changed. "
+        "Continue with steps that only read, or retry later."
+    )
+
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("Another participant currently directs this computer")
+        self.retry_after_seconds = retry_after_seconds
+
+    def receipt(self):
+        return {**super().receipt(), "retry_allowed": True, "retry_after_seconds": self.retry_after_seconds}
 
 
 _POINTER_ACTIONS = {
@@ -29,17 +46,15 @@ _STREAM_OPTIONS = frozenset({"display_id", "fps", "max_duration_seconds"})
 _SCROLL = re.compile(r"(?:up|down|left|right)(?::(?:[1-9][0-9]{0,2}|[12][0-9]{3}|3000))?")
 
 
-def _is_desktop(tool: ToolDescriptor, source_id: str | None) -> bool:
-    if source_id is not None and tool.source_id != source_id:
+def desktop_tool(name: Any, input_schema: Any, metadata: Any) -> bool:
+    """Whether a declared tool is the app-visible desktop of this contract."""
+    if name not in {"computer", "computer_control_computer"} or not tool_visible(metadata, "app"):
         return False
-    if tool.name not in {"computer", "computer_control_computer"} or not tool_visible(tool.metadata, "app"):
-        return False
-
     # Browser tools can also be named "computer". Match the desktop input
     # schema, never the displayed label or the opaque reference's spelling.
-    properties = tool.input_schema.get("properties")
+    properties = input_schema.get("properties") if isinstance(input_schema, Mapping) else None
     action = properties.get("action") if isinstance(properties, Mapping) else None
-    required = tool.input_schema.get("required", ())
+    required = input_schema.get("required", ()) if isinstance(input_schema, Mapping) else None
     if (not isinstance(action, Mapping) or not isinstance(required, (list, tuple))
             or any(key not in ("action", "coordinate", "text") for key in required)):
         return False
@@ -47,6 +62,22 @@ def _is_desktop(tool: ToolDescriptor, source_id: str | None) -> bool:
     return "enum" not in action or (
         isinstance(actions, (list, tuple)) and all(value in actions for value in _DESKTOP_ACTIONS)
     )
+
+
+def desktop_action(arguments: Any) -> str | None:
+    """Classify exact viewer arguments as `capture`, `input` or neither."""
+    if not isinstance(arguments, Mapping) or set(arguments) - {"action", "coordinate", "text"}:
+        return None
+    action = arguments.get("action")
+    if action == "get_screenshot":
+        return "capture"
+    return "input" if isinstance(action, str) and action in _ACTIONS else None
+
+
+def _is_desktop(tool: ToolDescriptor, source_id: str | None) -> bool:
+    if source_id is not None and tool.source_id != source_id:
+        return False
+    return desktop_tool(tool.name, tool.input_schema, tool.metadata)
 
 
 def _parse_action(body: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -126,13 +157,15 @@ class ComputerInteraction:
 
     async def stream(
         self, context: ExecutionContext, tool_ref: str, options: Mapping[str, Any],
-        *, source_id: str | None = None,
+        *, source_id: str | None = None, admit: Callable[[], Awaitable[None]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Open exact desktop media within the current human session.
 
         The host supplies the trusted source selector and owns its producer
         registration. Core revalidates the viewer and the exact capability
-        during delivery and while waiting for an idle producer.
+        during delivery and while waiting for an idle producer. An optional
+        trusted `admit` callback runs at the same points and ends the stream
+        by raising, for a host condition such as a computer access grant.
         """
         if not isinstance(tool_ref, str) or not 1 <= len(tool_ref) <= 512:
             raise ValueError("Exact computer reference required")
@@ -149,6 +182,8 @@ class ComputerInteraction:
 
         async def authorize(*, check_source: bool = False) -> None:
             await self._authorize(context, "run.execute")
+            if admit is not None:
+                await admit()
             await self._runtime.authorize(context, "tool.call", resource, audience=context.audience)
             if check_source:
                 await self._runtime.authorize(context, "tool.publish", resource, audience=context.audience)

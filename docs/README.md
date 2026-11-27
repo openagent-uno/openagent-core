@@ -99,6 +99,8 @@
 - [Session retention](session-retention.md): what retention deletes and why interactive conversations are only bounded by `days`.
 - [Unreleased deferred-tool child-card provenance](session-history.md#branching-a-conversation-at-a-message)
   ([source qualification](qualification/deferred-child-link-2026-11-12.json)).
+- [Unreleased owned computers, delegated access and fenced moves between placements](remote-capabilities.md#owned-computers-and-delegated-access)
+  (source candidate; [compatibility and open qualification](remote-capabilities.md#compatibility-of-the-ownership-candidate)).
 
 - [Beta81: explicit stream stop terminal boundary](releases/v1.1.0-beta.81.md).
 

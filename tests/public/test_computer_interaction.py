@@ -261,6 +261,31 @@ async def test_waiting_producer_is_closed_after_revocation(setup, monkeypatch, r
 
 
 @pytest.mark.asyncio
+async def test_host_admission_is_rechecked_while_the_producer_is_idle(setup, monkeypatch):
+    from openagent_core import computer_interaction
+
+    monkeypatch.setattr(computer_interaction, "_STREAM_AUTHORIZATION_INTERVAL_SECONDS", 0.01)
+    service, _, context, _, _ = setup
+    tool_ref, desktop = await registered_stream(setup)
+    state = {"admitted": True, "checks": 0}
+
+    async def admit():
+        state["checks"] += 1
+        if not state["admitted"]:
+            raise PermissionError("The viewer's computer access ended")
+
+    stream = service.stream(context, tool_ref, {"fps": 10}, source_id="assigned-display", admit=admit)
+    assert await anext(stream) == {"seq": 0}
+    packet = asyncio.create_task(anext(stream))
+    await asyncio.wait_for(desktop.waiting.wait(), 1)
+    before = state["checks"]
+    state["admitted"] = False
+    with pytest.raises(PermissionError):
+        await asyncio.wait_for(packet, 1)
+    assert desktop.closed.is_set() and before >= 2 and state["checks"] > before
+
+
+@pytest.mark.asyncio
 async def test_late_media_is_suppressed_and_disconnect_releases_the_producer(setup):
     service, _, context, policy, _ = setup
     tool_ref, desktop = await registered_stream(setup)

@@ -44,6 +44,7 @@ pythonpath = [
   "sdk/python/src",
   "../openagent-tools/packages/execution/src",
   "../openagent-tools/packages/shell/src",
+  "../openagent-tools/packages/filesystem/src",
   "../openagent-tools/packages/tool-protocol/src",
   "packages/module-sessions/src",
   "packages/module-search/src",
