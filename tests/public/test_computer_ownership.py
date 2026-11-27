@@ -31,7 +31,13 @@ from openagent_core.computer_tasks import (
     TaskComputerBroker,
     invocation_class,
 )
-from openagent_core.contracts import ExecutionContext, IdempotencyConflict, PrincipalRef, canonical_json
+from openagent_core.contracts import (
+    CATALOG_PARTITION_PREFIX,
+    ExecutionContext,
+    IdempotencyConflict,
+    PrincipalRef,
+    canonical_json,
+)
 
 # Each server declares the effect of its tools, as a reviewed machine image does.
 DESKTOP = {
@@ -986,6 +992,120 @@ class OwnedComputers(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             TaskComputerBroker(self.engine, self.policy, self.fleet, self.fleet, control_hold_seconds=0)
 
+
+    async def test_a_running_call_ends_when_its_caller_loses_access_or_direction(self):
+        from openagent_core.runtime import _current_run
+
+        alice, bob = self.context("alice"), self.context("bob")
+        await self.admit(alice, COMPUTER_OPERATE | COMPUTER_CONTROL)
+        await self.admit(bob, COMPUTER_OPERATE | COMPUTER_CONTROL)
+        first = await self.start(alice)
+        held = await self.worker(control_hold_seconds=5, running_recheck_seconds=0.02)
+        seen = await held.current_lease(bob, self.desk)
+        started, ended = asyncio.Event(), []
+
+        async def long_job():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                ended.append(self.fleet.calls[-1])
+                raise
+
+        async with AsyncExitStack() as stack:
+            a = await stack.enter_async_context(held.tools(self.catalog, alice, first))
+            b = await stack.enter_async_context(held.tools(self.catalog, bob, seen))
+
+            # Revoking a visitor stops the command it is running on the device.
+            self.fleet.before_return = long_job
+            job = asyncio.create_task(self.use(b, "write", text="from bob"))
+            await started.wait()
+            await held.revoke_access(self.admin, self.desk, bob.initiator, session_id=bob.session_id)
+            with self.assertRaises(PermissionError):
+                await asyncio.wait_for(job, 5)
+            self.assertEqual(ended, [("bob", first.machine_id, "write")])
+            self.assertEqual(self.fleet.disks[first.allocation]["note"], "")
+
+            # A person takes direction from a running turn, and the turn's change stops.
+            started.clear()
+            token = _current_run.set("run-1")
+            try:
+                turn = asyncio.create_task(self.use(a, "computer", action="type", text="turn"))
+            finally:
+                _current_run.reset(token)
+            await started.wait()
+            self.fleet.before_return = None
+            await held.authorize_viewer_action(a, first, capture=False)
+            with self.assertRaises(CapabilityUnavailable) as stopped:
+                await asyncio.wait_for(turn, 5)
+            self.assertIn("outcome is unknown", str(stopped.exception))
+            self.assertEqual(ended[-1], ("alice", first.machine_id, "computer"))
+            self.assertEqual(self.fleet.disks[first.allocation]["typed"], [])
+
+            # A person's own long change keeps direction past the idle hold.
+            started.clear()
+            self.fleet.before_return = long_job
+            mine = asyncio.create_task(self.use(a, "write", text="long"))
+            await started.wait()
+            self.fleet.before_return = None
+            self.now += 6
+            await asyncio.sleep(0.1)
+            await self.admit(bob, COMPUTER_CONTROL)
+            again = await held.current_lease(bob, self.desk)
+            with self.assertRaises(ComputerInputBusy):
+                await held.authorize_viewer_action(
+                    replace(bob, scopes=bob.scopes + (CATALOG_PARTITION_PREFIX + again.partition,)), again, capture=False
+                )
+            mine.cancel()
+            await asyncio.gather(mine, return_exceptions=True)
+        with self.assertRaises(ValueError):
+            TaskComputerBroker(self.engine, self.policy, self.fleet, self.fleet, running_recheck_seconds=0)
+
+    async def test_a_restored_authority_reopens_every_computer_above_a_host_floor(self):
+        alice, bob = self.context("alice"), self.context("bob")
+        operator = self.context("operator", "operations")
+        await self.admit(alice, COMPUTER_OPERATE | COMPUTER_CONTROL)
+        await self.admit(bob, COMPUTER_CONTROL)
+        await self.admit(operator, {"computer.transfer"})
+        held = await self.worker(control_hold_seconds=5)
+        first = await self.start(alice)
+        other = ComputerTask("project", "other", "snapshot-7", owner=self.agent)
+        await self.broker.grant_access(self.admin, other, operator.initiator, {"computer.transfer"}, session_id=operator.session_id)
+        await self.broker.grant_access(self.admin, other, alice.initiator, COMPUTER_OPERATE, session_id=alice.session_id)
+        moving = await self.start(alice, other)
+        with self.assertRaises(CapabilityUnavailable):
+            await held.transfer(operator, other, "move-1")
+        async with held.tools(self.catalog, alice, first) as a:
+            await self.use(a, "write", text="before")
+        self.assertEqual(self.fleet.admitted[-1], {"control": 1})
+
+        floor = 1_800_000_000_000
+        with self.assertRaises(ValueError):
+            await held.reopen_after_restore(0)
+        await held.reopen_after_restore(floor)
+        # Every lease handed out before is closed, and no epoch below the floor is issued again.
+        with self.assertRaises(CapabilityUnavailable):
+            await held.current_lease(alice, self.desk)
+        for lease in (first, moving):
+            with self.assertRaises(CapabilityUnavailable):
+                await held.admit_target(self.context("x"), lease.host_id, lease.generation)
+        self.fleet.restart(first.machine_id)
+        again = await held.attach(alice, self.desk)
+        self.assertGreater(again.epoch, floor)
+        self.catalog = CapabilityCatalog(self.policy)
+        async with held.tools(self.catalog, alice, again) as a:
+            self.assertEqual(await self.use(a, "write", text="after"), "saved")
+        self.assertGreater(self.fleet.admitted[-1]["control"], floor)
+
+        # An open transfer resumes where it stopped.
+        self.fleet.proof = ComputerExclusion("stopped", hashlib.sha256(b"sealed").hexdigest())
+        done = await held.transfer(operator, other, "move-1")
+        self.assertEqual(done.state, "completed")
+        self.assertGreater(done.epoch, floor)
+        # Repeating it with the same floor still closes every lease and only moves epochs forward.
+        await held.reopen_after_restore(floor)
+        row = await held._row(again.allocation)
+        self.assertEqual((row["state"], row["epoch"]), ("offline", again.epoch + 1))
 
 @unittest.skipUnless(os.getenv("OPENAGENT_TEST_POSTGRES_URL"), "Requires a dedicated PostgreSQL")
 class PostgresOwnedComputers(OwnedComputers):

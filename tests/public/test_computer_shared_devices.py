@@ -287,6 +287,35 @@ class SharedDevices(unittest.IsolatedAsyncioTestCase):
             result = await self.runtime.capabilities.call_tool(tools["read_text_file"], {"path": "report.txt"}, reading)
             self.assertEqual(self.text(result), "quarterly figures")
 
+    async def test_revoking_a_visitor_stops_its_running_command_on_the_device(self):
+        alice, bob = self.context("alice"), self.context("bob")
+        await self.admit(alice, COMPUTER_OPERATE)
+        await self.admit(bob, COMPUTER_OPERATE)
+        lease, _ = await self.turn(alice, [["write_file", {"path": "plan.txt", "content": "alice"}]])
+        disk = self.root / lease.machine_id
+        seen = await self.broker.current_lease(bob, self.desk)
+        async with self.broker.tools(self.runtime.capabilities, bob, seen) as visiting:
+            tools = {tool.name: tool.tool_ref for tool in await self.runtime.capabilities.discover(visiting)}
+            command = "printf started > started.txt; sleep 4; printf finished > late.txt"
+            running = asyncio.create_task(
+                self.runtime.capabilities.call_tool(
+                    tools["shell_exec"], {"command": command, "timeout": 30000}, visiting
+                )
+            )
+            for _ in range(200):
+                if (disk / "started.txt").exists():
+                    break
+                await asyncio.sleep(0.05)
+            self.assertTrue((disk / "started.txt").exists())
+            began = time.monotonic()
+            await self.broker.revoke_access(self.admin, self.desk, bob.initiator, session_id=bob.session_id)
+            with self.assertRaises((PermissionError, CapabilityUnavailable)):
+                await asyncio.wait_for(running, 10)
+            self.assertLess(time.monotonic() - began, 3.5)
+        await asyncio.sleep(5)
+        self.assertFalse((disk / "late.txt").exists())
+        self.assertEqual((disk / "plan.txt").read_text(), "alice")
+
     async def test_rooms_change_the_computer_in_one_order_and_the_device_refuses_a_late_holder(self):
         from openagent_tool_protocol import HostError
 

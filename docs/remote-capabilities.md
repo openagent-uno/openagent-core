@@ -416,6 +416,24 @@ nothing is arbitrated, as before.
 Every gateway worker and runtime that serves a computer must use the same
 setting. A worker running an earlier release does not arbitrate.
 
+#### Calls still running on the device
+
+A call that the device has not answered yet is checked again every
+`running_recheck_seconds` (default 2, at most 60; `None` restores the
+released behavior of letting an admitted call run to completion). At each
+check the caller must still hold the same lease and standing, and a change
+must still hold direction, which the check also renews so that a long change
+never lapses into another participant's hands. Revoking a grant, fencing the
+lease for a suspension or a move, or a person taking direction from a turn
+cancels the call. The transport receives the cancellation, and a capability
+host stops the provider's work: a shell command is terminated. Because a
+change may already have begun, the caller gets the authorization error or a
+`CapabilityUnavailable` whose message says the outcome is unknown, never a
+`computer_input_busy` receipt with `effects: none`.
+`tests/public/test_computer_shared_devices.py` revokes a visitor while its
+shell command sleeps on a real capability host and checks that the command
+never reaches its final write.
+
 Run [examples/shared-computer.py](../examples/shared-computer.py) for a local
 walkthrough with an in-memory machine:
 
@@ -524,6 +542,28 @@ pools is not supported by `SqlComputerCapacity`. The Lima reference provider
 manages one hypervisor and does not implement the two methods; `transfer`
 fails for it before changing anything.
 
+#### Reopening after the authority database is restored
+
+A point-in-time restore forgets every epoch issued after its backup, so the
+broker would issue them again, and a capability host that recorded a later
+control epoch would refuse every change. Before serving computers from a
+restored database, the host calls the trusted operation
+
+```python
+await broker.reopen_after_restore(int(time.time() * 1000))
+```
+
+with a floor above any epoch that can have been issued; wall-clock
+milliseconds suit epochs that grow by one. Every computer and control epoch
+continues above the floor, every lease and viewer handle issued before is
+closed, an online computer has to attach again, and control holds end. An
+open transfer keeps its state and resumes with the same ID. Repeating the call
+with the same floor only closes leases again.
+
+Grants are not changed: a revocation recorded after the backup is lost with
+it. The host applies such revocations again, from its own records, before it
+reopens. The host's live authorizer is still consulted on every use.
+
 #### A volume fence that outlives the authority database
 
 `openagent_core.computer_volumes` provides the storage side for machines
@@ -568,11 +608,7 @@ changes nothing on the storage side:
 
 A restored row may still list the previous lease as current until it
 expires. Its machine cannot write, because its process is gone and cannot
-claim again. Input control epochs live in `oa_computer_control` and are
-restored with it. A capability host that already recorded a higher control
-epoch keeps refusing changes as `stale_control`, which fails closed, until
-the computer moves to a placement with a fresh capability host. That path
-is derived from the code and not yet qualified.
+claim again, and `reopen_after_restore` closes it.
 
 The guarantee is exactly as strong as `flock` on the filesystem that holds
 the fence directory. A local disk qualifies. A network filesystem without
@@ -624,10 +660,10 @@ naming an owner, granting access or moving a computer.
 
 Not included: a session listing of who is currently connected, re-keying an
 existing computer to a new owner and capacity transfer between pools. After
-the authority database is restored to an earlier point, only a provider
-whose storage keeps its own record, such as `VolumeFencedProvider`, keeps
-superseded writers and epochs out. With any other provider, a host should
-revoke or move its computers before serving them.
+the authority database is restored to an earlier point, a host calls
+`reopen_after_restore` and applies lost revocations again. Only a provider
+whose storage keeps its own record, such as `VolumeFencedProvider`, also
+keeps a superseded writer out by itself.
 `oa_computer_transfer` gained `exclusion_epoch` during this candidate; a
 database created by an earlier build of the same candidate must be
 recreated.

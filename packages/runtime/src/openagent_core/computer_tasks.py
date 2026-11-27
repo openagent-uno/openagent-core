@@ -446,6 +446,7 @@ class TaskComputerBroker:
         max_lease_seconds=300,
         control_hold_seconds=None,
         reviewed_servers=(),
+        running_recheck_seconds=2.0,
     ):
         if engine.dialect.name not in {"sqlite", "postgresql"}:
             raise ValueError("Computer task allocations require SQLite or PostgreSQL")
@@ -455,6 +456,10 @@ class TaskComputerBroker:
             type(control_hold_seconds) not in (int, float) or not 0 < control_hold_seconds <= 300
         ):
             raise ValueError("A control hold lasts at most 300 seconds")
+        if running_recheck_seconds is not None and (
+            type(running_recheck_seconds) not in (int, float) or not 0 < running_recheck_seconds <= 60
+        ):
+            raise ValueError("A running call is rechecked at least once a minute")
         if isinstance(reviewed_servers, str) or not all(_bounded(name, 128) for name in reviewed_servers):
             raise ValueError("Expected the names of reviewed machine servers")
         self.engine, self.authorizer, self.provider, self.transport = (
@@ -469,6 +474,10 @@ class TaskComputerBroker:
         # The machine servers whose declared tool effects the host has
         # reviewed. Only they can serve a principal without ordinary use.
         self.reviewed = frozenset(reviewed_servers)
+        # How often a call still running on the device is checked against the
+        # caller's current access and direction. None keeps admitted calls
+        # running to completion, as released before.
+        self.recheck = running_recheck_seconds
         self._rows = OrderedDict()
         self._turns = set()
         if required_capacity is not None and (
@@ -939,6 +948,48 @@ class TaskComputerBroker:
                 .values(state="offline", epoch=tasks.c.epoch + 1)
             )
             return result.rowcount == 1
+
+    async def reopen_after_restore(self, floor):
+        """Trusted host operation before serving computers from a restored authority database.
+
+        A point-in-time restore forgets the epochs issued after its backup,
+        so the broker would issue them again. Choose a `floor` above any
+        epoch that can have been issued, such as the current wall-clock time
+        in milliseconds. Every computer and every control epoch then
+        continues above it, every lease is closed and an online computer
+        must attach again. An open transfer keeps its place in the state
+        machine. Revocations recorded after the backup are not recovered;
+        the host must apply them again before reopening.
+        """
+        if type(floor) is not int or not 0 < floor < 2**62:
+            raise ValueError("A positive epoch floor is required")
+
+        def above(column):
+            return sa.case((column > floor, column), else_=floor) + 1
+
+        async with self.engine.begin() as con:
+            # An open transfer's epoch equals its computer's, so both move alike.
+            await con.execute(
+                transfers.update()
+                .where(transfers.c.state.in_(("fencing", "excluded")))
+                .values(epoch=above(transfers.c.epoch))
+            )
+            await con.execute(
+                tasks.update()
+                .where(tasks.c.state == "online")
+                .values(state="offline", epoch=above(tasks.c.epoch), expires_at=None)
+            )
+            await con.execute(
+                tasks.update().where(tasks.c.state != "offline").values(epoch=above(tasks.c.epoch))
+            )
+            await con.execute(
+                tasks.update()
+                .where(tasks.c.state == "offline", tasks.c.epoch <= floor)
+                .values(epoch=above(tasks.c.epoch))
+            )
+            await con.execute(controls.update().values(epoch=above(controls.c.epoch), expires_at=self.clock()))
+        self._rows.clear()
+        self._turns.clear()
 
     async def revoke(self, context, task):
         allocation = ComputerAllocation.for_context(context, task)
@@ -1539,9 +1590,42 @@ class TaskComputerBroker:
             admission["control"] = await self._direct(context, lease.allocation)
         await self._lease(context, "computer.publish")
         target = {**scope, "admission": admission} if admission else scope
-        result = await invoke(context, target, name, *(() if arguments is None else (arguments,)))
+        running = invoke(context, target, name, *(() if arguments is None else (arguments,)))
+        result = await self._supervise(context, lease.allocation, running, admission.get("control"))
         await self._lease(context, "computer.publish")
         return result
+
+    async def _supervise(self, context, key, running, control):
+        """Await a device call while its caller keeps access and, for a change, direction.
+
+        Revocation, a fenced lease or a person taking direction from a turn
+        cancels the call at the next check. The transport receives that
+        cancellation. A change may already have begun on the device, so its
+        outcome is reported as unknown, never as not applied. A running
+        change keeps its holder's direction from lapsing.
+        """
+        call = asyncio.ensure_future(running)
+        if self.recheck is None:
+            return await call
+        try:
+            while True:
+                done, _ = await asyncio.wait((call,), timeout=self.recheck)
+                if done:
+                    return call.result()
+                await self._enter(context, "computer.use")
+                if control is not None:
+                    try:
+                        current = await self._direct(context, key)
+                    except ComputerInputBusy:
+                        current = None
+                    if current != control:
+                        raise CapabilityUnavailable(
+                            "Another participant took direction while this change ran; its outcome is unknown"
+                        )
+        except BaseException:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            raise
 
     async def admit_target(self, context, host_id, generation):
         """The receiving host calls this with authenticated context and its own current enrollment."""

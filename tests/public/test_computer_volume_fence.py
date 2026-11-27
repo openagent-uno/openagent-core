@@ -212,6 +212,8 @@ class VolumeFencedMoves(unittest.IsolatedAsyncioTestCase):
         await self.engine.dispose()
         shutil.copy(self.root / "backup.db", self.db)
         restored = await self.authority()
+        floor = int(time.time() * 1000)
+        await restored.reopen_after_restore(floor)
         with self.assertRaises(CapabilityUnavailable):
             await restored.attach(self.alice, self.desk)
         with self.assertRaises(CapabilityUnavailable):
@@ -224,7 +226,7 @@ class VolumeFencedMoves(unittest.IsolatedAsyncioTestCase):
                          (done.machine_id, done.exclusion.evidence_sha256))
         back = await restored.attach(self.alice, self.desk)
         self.assertEqual((back.machine_id, back.generation), (moved.machine_id, moved.generation))
-        self.assertGreater(back.epoch, max(moved.epoch, seen))
+        self.assertGreater(back.epoch, max(moved.epoch, seen, floor))
 
     async def test_a_lost_authority_cannot_admit_a_second_writer(self):
         first = await self.start(self.broker)
