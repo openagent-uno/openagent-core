@@ -144,6 +144,9 @@ def current_admission():
 
 
 def require_async_admission(model):
+    from .models.locality import enforce_model
+    # Where the request may go is checked before anything else, on every path.
+    enforce_model(model)
     from .runtime import has_current_publication_guard
     if has_current_publication_guard():
         raise PermissionError("Source-bound model requests require asynchronous reauthorization")
@@ -153,6 +156,10 @@ def require_async_admission(model):
 
 @asynccontextmanager
 async def provider_attempt(model):
+    from .models.locality import enforce_model
+    # Every attempt, including retries and fallbacks, is checked against the
+    # locality policy in force now, before any byte leaves the runtime.
+    enforce_model(model)
     from .runtime import check_current_publication
     policy = current_admission()
     if policy is None:

@@ -69,10 +69,14 @@ class VoiceService:
         else:
             row = await self.db.latest_audio_model(kind)
             rows = [row] if row is not None else []
+        from .models.locality import allows_audio_row
         result = []
         for row in rows:
-            try:result.append(self._configured_row(row))
+            try:configured = self._configured_row(row)
             except ValueError:continue
+            # Under a locality policy, audio goes only where the policy allows.
+            if allows_audio_row(configured):
+                result.append(configured)
         return result
 
     async def row(self, kind):

@@ -98,8 +98,10 @@ class EnvironmentTest(unittest.TestCase):
     def test_the_host_chooses_the_policy_through_the_runtime_environment(self):
         from unittest.mock import patch
         from openagent_core.models import locality
+        self.addCleanup(locality._reset_for_tests)
         with patch.object(locality, "runtime_environment", return_value={}):
             self.assertEqual(locality.policy_from_environment().mode, "any")
+        locality._reset_for_tests()
         with patch.object(locality, "runtime_environment", return_value={"OPENAGENT_LOCALITY": "local_only"}):
             self.assertEqual(LocalFallbackPolicy().locality.mode, "local_only")
         with patch.object(locality, "runtime_environment",

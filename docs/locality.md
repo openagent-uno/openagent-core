@@ -13,11 +13,19 @@ proxy to a remote vendor.
 
 ## Policy
 
-The host chooses the policy for a runtime with the environment variables
-`OPENAGENT_LOCALITY` (`any`, `local_only`, `prefer_local`) and
-`OPENAGENT_LOCALITY_RESERVES` (comma-separated runtime ids), read when the
-dispatcher is built, or at any time with `set_locality_policy(raw)`, where
-`raw` is `{"mode": …, "reserves": […]}`:
+The host chooses the policy for a runtime with environment variables, read
+once per process:
+
+| Variable | Meaning |
+| --- | --- |
+| `OPENAGENT_LOCALITY` | `any`, `local_only` or `prefer_local` |
+| `OPENAGENT_LOCALITY_RESERVES` | comma-separated runtime ids allowed with `prefer_local` |
+| `OPENAGENT_LOCALITY_ENDPOINTS` | comma-separated base URLs the host declares local |
+
+Without `OPENAGENT_LOCALITY`, configuration may set it with
+`set_locality_policy(raw)`, where `raw` is `{"mode": …, "reserves": […]}`. A
+policy set by the host environment is **locked** for the life of the process:
+configuration can neither widen nor replace it.
 
 | Mode | Roster and fallback chains |
 | --- | --- |
@@ -29,6 +37,54 @@ An unknown mode is treated as `local_only`: a typo never widens where data may
 go. The policy applies after the standby lane of `routing.local_fallback` and
 to automatic catalog recovery as well.
 
+## Enforcement (contract 1)
+
+Filtering the roster and the fallback chains is routing. The guarantee is
+enforced where a request leaves the runtime, for every request:
+
+- **Model attempts.** `provider_admission` checks each attempt, synchronous or
+  streaming, retries and fallbacks included, against the policy in force at
+  that moment. It covers a session pinned to another model, workflow
+  overrides, team members, the router model, a model built from a bare string
+  and a model built before the policy changed.
+- **Audio.** Transcription and speech rows are filtered the same way. Under a
+  policy, transcription never falls back to an `OPENAI_API_KEY` from the
+  environment.
+- **Embeddings.** The embedding endpoint must be a host-declared local
+  endpoint. Any process that forwards `OPENAGENT_EMBEDDING_*` to a
+  subprocess must forward `OPENAGENT_LOCALITY*` too.
+
+A request may go to:
+
+1. a host-declared local endpoint: the request's base URL equals one of
+   `OPENAGENT_LOCALITY_ENDPOINTS`, or lies below it on the same path. When the
+   host declares endpoints, a row's metadata alone is not enough. An agent
+   able to edit its own catalog therefore cannot declare a remote row local;
+2. when the host declared no endpoints, a row whose catalog metadata says
+   `locality: "local"`, for the endpoint it was built for;
+3. with `prefer_local`, a model whose runtime id is a named reserve.
+
+Anything else fails before any byte is sent with `ModelProviderError`, status
+403, code `locality_refused`. It is not retried and it is logged as
+`router.locality_refused`. An endpoint declaration that cannot be parsed
+counts no endpoint as local.
+
+## Attestation
+
+`openagent_core.models.locality.attestation()` returns what the process
+enforces:
+
+```json
+{"contract": 1, "mode": "local_only", "reserves": [], "source": "environment",
+ "hostLocked": true, "localEndpoints": 1,
+ "enforcement": ["model_attempts", "audio", "embeddings"]}
+```
+
+A host relies on a restrictive policy only when the runtime it starts
+attests `contract >= 1` and the mode it asked for. Earlier versions have no
+`attestation()` and ignore the variables: a host must not treat a policy as
+active on them.
+
 ## Unknown outcomes
 
 A provider error whose code is `request_outcome_unknown` means the upstream
@@ -38,4 +94,5 @@ errors keep the code of their body on `ModelProviderError.code`. Servers that
 send this code should also send `x-should-retry: false`, which the OpenAI SDK
 honours, so the client does not repeat the request either.
 
-Tests: `tests/public/test_locality_policy.py`.
+Tests: `tests/public/test_locality_policy.py`,
+`tests/public/test_locality_enforcement.py`.

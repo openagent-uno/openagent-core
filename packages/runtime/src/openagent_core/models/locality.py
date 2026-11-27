@@ -23,17 +23,45 @@ accepted the request and did not finish it, error code
 ``request_outcome_unknown``) is never replayed on another model: the same work
 may already be running, and repeating it elsewhere could duplicate effects or
 send its data where it was not meant to go.
+
+Enforcement (contract version 1)
+--------------------------------
+Filtering the roster and the fallback chains is routing. The guarantee is
+enforced where a request leaves the runtime: every model attempt
+(``provider_admission``), every audio row (transcription and speech) and the
+embedding endpoint. Under an active policy a request is sent only to
+
+* a host-declared local endpoint (``OPENAGENT_LOCALITY_ENDPOINTS``, comma
+  separated base URLs; a request's base URL must equal one or lie below it), or,
+  when the host declared none, a row whose catalog metadata says
+  ``locality: "local"``;
+* with ``prefer_local``, a model whose runtime id is a named reserve.
+
+Anything else fails with ``locality_refused`` (status 403, never retried)
+before any byte is sent, including a session pinned to another model, a model
+built from a bare string, and a model built before the policy changed.
+
+A policy set by the host environment (``OPENAGENT_LOCALITY``) is locked for
+the life of the process: configuration cannot widen or replace it.
+``attestation()`` reports the policy in force, for the host to verify that
+what it asked for is what the runtime applies.
 """
 from __future__ import annotations
 
 from copy import copy
+import threading
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 from openagent_core.configuration import runtime_environment
 from openagent_core.core.logging import elog
 
 MODES = ("any", "local_only", "prefer_local")
 OUTCOME_UNKNOWN = "request_outcome_unknown"
+REFUSED = "locality_refused"
+# Version of the enforcement contract described above. A host checks it
+# before relying on a restrictive policy.
+CONTRACT_VERSION = 1
 
 
 def _ref(value: Any) -> str:
@@ -124,3 +152,169 @@ class LocalityPolicy:
                      removed=[_ref(item) for item in chain if item not in kept])
             setattr(filtered, attr, kept)
         return filtered
+
+
+# ── enforcement ──────────────────────────────────────────────────────────
+
+_lock = threading.Lock()
+_host: "LocalityPolicy | None" = None
+_host_read = False
+_host_endpoints: tuple[str, ...] = ()
+_configured: "LocalityPolicy | None" = None
+
+
+def _normalized_endpoint(url: Any) -> str | None:
+    """scheme://host:port/path without a trailing slash, or None."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        return None
+    default = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{parts.hostname.lower()}:{port or default}{parts.path.rstrip('/')}"
+
+
+def _read_host() -> None:
+    global _host, _host_read, _host_endpoints
+    if _host_read:
+        return
+    environment = runtime_environment()
+    mode = str(environment.get("OPENAGENT_LOCALITY") or "").strip()
+    _host = policy_from_environment() if mode else None
+    endpoints = [_normalized_endpoint(item) for item in str(environment.get("OPENAGENT_LOCALITY_ENDPOINTS") or "").split(",") if item.strip()]
+    if any(item is None for item in endpoints):
+        # A declaration that cannot be read must not widen anything: no
+        # endpoint counts as local.
+        elog("router.locality_endpoints_invalid", level="warning")
+        endpoints = ["invalid:"]
+    _host_endpoints = tuple(item for item in endpoints if item)
+    _host_read = True
+
+
+def host_locked() -> bool:
+    with _lock:
+        _read_host()
+        return _host is not None
+
+
+def configure_policy(raw: Any) -> "LocalityPolicy":
+    """Record the policy from configuration and return the one in force. A
+    policy set by the host environment is never replaced."""
+    global _configured
+    with _lock:
+        _read_host()
+        if _host is not None:
+            if raw is not None:
+                elog("router.locality_config_ignored", level="warning", host_mode=_host.mode)
+            return _host
+        _configured = LocalityPolicy(raw)
+        return _configured
+
+
+def effective_policy() -> "LocalityPolicy":
+    with _lock:
+        _read_host()
+        return _host or _configured or LocalityPolicy()
+
+
+def local_endpoint(base_url: Any) -> bool:
+    """Whether a base URL is a host-declared local endpoint."""
+    with _lock:
+        _read_host()
+        endpoints = _host_endpoints
+    value = _normalized_endpoint(base_url)
+    return bool(value) and any(value == item or value.startswith(item + "/") for item in endpoints)
+
+
+def _declared_endpoints() -> bool:
+    with _lock:
+        _read_host()
+        return bool(_host_endpoints)
+
+
+def stamp_model(model: Any, entry: Any) -> None:
+    """Record, at build time, whether a model's catalog row is local and the
+    endpoint it was built for."""
+    try:
+        model._openagent_catalog_local = bool(entry is not None and is_local_entry(entry))
+        model._openagent_built_endpoint = _normalized_endpoint(getattr(model, "base_url", None))
+    except Exception:  # A model that refuses attributes stays unstamped: refused.
+        pass
+
+
+def _model_is_local(model: Any) -> bool:
+    endpoint = getattr(model, "base_url", None)
+    if _declared_endpoints():
+        return local_endpoint(endpoint)
+    # Without host endpoints, the catalog declaration of the row the model
+    # was built from, for the endpoint it was built for.
+    return bool(getattr(model, "_openagent_catalog_local", False)) and (
+        _normalized_endpoint(endpoint) == getattr(model, "_openagent_built_endpoint", None))
+
+
+def _refusal(model_id: str | None, mode: str) -> Exception:
+    from openagent_core.core.runtime_errors import ModelProviderError
+
+    error = ModelProviderError(
+        f"The locality policy ({mode}) does not allow this model's destination; nothing was sent.",
+        status_code=403, model_name=str(model_id or ""), model_id=str(model_id or ""))
+    error.code = REFUSED
+    return error
+
+
+def enforce_model(model: Any) -> None:
+    """Refuse, before any byte is sent, a model attempt the policy does not
+    allow. Called for every attempt, synchronous or not."""
+    policy = effective_policy()
+    if not policy.active:
+        return
+    runtime_id = str(getattr(model, "_openagent_runtime_id", None) or "")
+    if _model_is_local(model):
+        return
+    if policy.mode == "prefer_local" and runtime_id and policy._reserve(runtime_id):
+        return
+    elog("router.locality_refused", level="warning", mode=policy.mode, model=runtime_id or str(getattr(model, "id", "")),
+         reason="not_local" if runtime_id else "unidentified_model")
+    raise _refusal(runtime_id or getattr(model, "id", None), policy.mode)
+
+
+def allows_audio_row(row: dict) -> bool:
+    """Whether an audio (transcription or speech) row may be used."""
+    policy = effective_policy()
+    if not policy.active:
+        return True
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    if _declared_endpoints():
+        local = local_endpoint(row.get("base_url"))
+    else:
+        local = metadata.get("locality") == "local"
+    if local:
+        return True
+    reference = f"{row.get('provider_name') or ''}:{row.get('model') or ''}"
+    return policy.mode == "prefer_local" and policy._reserve(reference)
+
+
+def allows_endpoint(base_url: Any) -> bool:
+    """Whether a request without a catalog row (embeddings) may go to base_url."""
+    policy = effective_policy()
+    return not policy.active or local_endpoint(base_url)
+
+
+def attestation() -> dict:
+    """The policy this process enforces, for its host to verify."""
+    with _lock:
+        _read_host()
+        policy = _host or _configured or LocalityPolicy()
+        source = "environment" if _host is not None else "configuration" if _configured is not None else "default"
+        endpoints = len(_host_endpoints)
+    return {"contract": CONTRACT_VERSION, "mode": policy.mode, "reserves": list(policy.reserves), "source": source,
+            "hostLocked": source == "environment", "localEndpoints": endpoints,
+            "enforcement": ["model_attempts", "audio", "embeddings"]}
+
+
+def _reset_for_tests() -> None:
+    global _host, _host_read, _host_endpoints, _configured
+    with _lock:
+        _host, _host_read, _host_endpoints, _configured = None, False, (), None

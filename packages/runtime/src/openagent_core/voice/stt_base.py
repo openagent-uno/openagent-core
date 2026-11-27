@@ -242,8 +242,13 @@ async def resolve_stt(db: Any) -> BaseSTT | None:
     3. ``OPENAI_API_KEY`` env var → :class:`OpenAIWhisperSTT`.
     4. Otherwise ``None``.
     """
+    from openagent_core.models.locality import allows_audio_row, effective_policy
+    restricted = effective_policy().active
     if db is not None:
         row = await _voice._resolve_stt_provider(db)
+        if row is not None and not allows_audio_row(row):
+            elog("stt.locality_refused", vendor=row.get("provider_name"), model=row.get("model"))
+            row = None
         if row is not None:
             vendor = (row.get("provider_name") or "").strip().lower()
             if vendor == "deepgram":
@@ -282,7 +287,8 @@ async def resolve_stt(db: Any) -> BaseSTT | None:
     except ImportError:
         pass
 
-    if runtime_environment().get("OPENAI_API_KEY"):
+    # An environment key is a cloud destination no catalog row declares.
+    if not restricted and runtime_environment().get("OPENAI_API_KEY"):
         elog("stt.resolve", kind="openai_whisper")
         return OpenAIWhisperSTT()
 

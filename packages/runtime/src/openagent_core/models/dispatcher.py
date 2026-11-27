@@ -2159,8 +2159,10 @@ class ModelDispatcher(BaseModel):
         """Configure where the agent's models may run (``routing.locality``):
         ``any``, ``local_only`` or ``prefer_local`` with named ``reserves``.
         Rows declare ``metadata.locality: "local"``; see models/locality.py."""
-        from openagent_core.models.locality import LocalityPolicy
-        self._local_fallback.locality = LocalityPolicy(raw)
+        from openagent_core.models.locality import configure_policy
+        # A policy set by the host environment is kept: configuration never
+        # widens or replaces it.
+        self._local_fallback.locality = configure_policy(raw)
         if self._fallback_config is not None:
             self._refresh_fallback_config()
         self._automatic_fallback_config = None

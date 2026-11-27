@@ -1,0 +1,145 @@
+"""Locality enforcement where requests leave the runtime: model attempts,
+audio rows and the embedding endpoint. Neutral fixtures; no network."""
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from openagent_core.core.runtime_errors import ModelProviderError
+from openagent_core.models import locality
+from openagent_core.provider_admission import provider_attempt, require_async_admission
+
+RELAY = "http://127.0.0.1:7441/internal/v1/relay/agent-one/v1"
+LOCAL_ID = "onsite:small-q4@" + "a" * 64
+
+
+def host(**environment):
+    """Run with this host environment, read afresh."""
+    locality._reset_for_tests()
+    return patch.object(locality, "runtime_environment", return_value=environment)
+
+
+def model(base_url, runtime_id=None, catalog_local=None):
+    built = SimpleNamespace(id="m", base_url=base_url)
+    if catalog_local is not None:
+        locality.stamp_model(built, SimpleNamespace(runtime_id=runtime_id, metadata={"locality": "local"} if catalog_local else {}))
+    if runtime_id:
+        built._openagent_runtime_id = runtime_id
+    return built
+
+
+async def attempt(candidate):
+    async with provider_attempt(candidate) as admitted:
+        return admitted
+
+
+class ModelAttemptTest(unittest.TestCase):
+    def tearDown(self):
+        locality._reset_for_tests()
+
+    def refused(self, call):
+        with self.assertRaises(ModelProviderError) as caught:
+            call()
+        self.assertEqual((caught.exception.code, caught.exception.status_code), (locality.REFUSED, 403))
+
+    def test_local_only_sends_only_to_a_host_declared_endpoint(self):
+        with host(OPENAGENT_LOCALITY="local_only", OPENAGENT_LOCALITY_ENDPOINTS=RELAY):
+            local = model(RELAY + "/", LOCAL_ID, catalog_local=True)
+            self.assertIs(asyncio.run(attempt(local)), local)
+            require_async_admission(local)
+            # A cloud row, even one whose catalog metadata claims to be local:
+            # the host's endpoints decide.
+            spoofed = model("https://api.vendor.example/v1", "vendor:large", catalog_local=True)
+            self.refused(lambda: asyncio.run(attempt(spoofed)))
+            self.refused(lambda: require_async_admission(spoofed))
+            # A model built from a bare string carries no runtime identity.
+            self.refused(lambda: asyncio.run(attempt(model("https://api.vendor.example/v1"))))
+            # Same host, a path outside the declared endpoint.
+            self.refused(lambda: asyncio.run(attempt(model("http://127.0.0.1:7441/internal/v1/relay/agent-two/v1", "x:y"))))
+
+    def test_prefer_local_admits_only_the_named_reserves(self):
+        with host(OPENAGENT_LOCALITY="prefer_local", OPENAGENT_LOCALITY_RESERVES="vendor:large", OPENAGENT_LOCALITY_ENDPOINTS=RELAY):
+            asyncio.run(attempt(model("https://api.vendor.example/v1", "vendor:large", catalog_local=False)))
+            self.refused(lambda: asyncio.run(attempt(model("https://api.other.example/v1", "other:medium", catalog_local=False))))
+
+    def test_without_host_endpoints_the_catalog_row_decides_for_its_own_endpoint(self):
+        with host(OPENAGENT_LOCALITY="local_only"):
+            local = model("http://10.0.0.5:8080/v1", LOCAL_ID, catalog_local=True)
+            asyncio.run(attempt(local))
+            # The same object later pointed elsewhere is refused.
+            local.base_url = "https://api.vendor.example/v1"
+            self.refused(lambda: asyncio.run(attempt(local)))
+            self.refused(lambda: asyncio.run(attempt(model("https://api.vendor.example/v1", "vendor:large", catalog_local=False))))
+
+    def test_any_changes_nothing(self):
+        with host():
+            asyncio.run(attempt(model("https://api.vendor.example/v1")))
+
+    def test_the_hosts_policy_is_locked_against_configuration(self):
+        with host(OPENAGENT_LOCALITY="local_only", OPENAGENT_LOCALITY_ENDPOINTS=RELAY):
+            self.assertEqual(locality.configure_policy({"mode": "any"}).mode, "local_only")
+            self.refused(lambda: asyncio.run(attempt(model("https://api.vendor.example/v1", "vendor:large"))))
+            self.assertEqual(locality.attestation(), {"contract": 1, "mode": "local_only", "reserves": [], "source": "environment",
+                                                      "hostLocked": True, "localEndpoints": 1,
+                                                      "enforcement": ["model_attempts", "audio", "embeddings"]})
+        # Without a host choice, configuration applies, and also to models
+        # built before it changed.
+        with host():
+            built = model("https://api.vendor.example/v1", "vendor:large", catalog_local=False)
+            asyncio.run(attempt(built))
+            locality.configure_policy({"mode": "local_only"})
+            self.refused(lambda: asyncio.run(attempt(built)))
+            self.assertEqual(locality.attestation()["source"], "configuration")
+
+    def test_an_unreadable_endpoint_declaration_widens_nothing(self):
+        with host(OPENAGENT_LOCALITY="local_only", OPENAGENT_LOCALITY_ENDPOINTS="not a url"):
+            self.refused(lambda: asyncio.run(attempt(model(RELAY, LOCAL_ID, catalog_local=True))))
+
+
+class AudioAndEmbeddingTest(unittest.TestCase):
+    def tearDown(self):
+        locality._reset_for_tests()
+
+    def test_audio_rows_follow_the_policy(self):
+        from openagent_core.audio import VoiceService
+
+        class Store:
+            async def latest_audio_model(self, kind):
+                return None
+
+        rows = [{"provider_name": "openai", "model": "whisper-fixture", "api_key": "k", "base_url": RELAY, "metadata": {}},
+                {"provider_name": "openai", "model": "cloud-stt", "api_key": "k", "base_url": "https://api.vendor.example/v1", "metadata": {"locality": "local"}}]
+
+        async def configured(db, kind):
+            return [dict(row) for row in rows]
+
+        service = VoiceService(Store())
+        with patch("openagent_core.models.catalog_routes.catalog_routes", configured):
+            service.db.list_models_enriched = lambda: None
+            with host(OPENAGENT_LOCALITY="local_only", OPENAGENT_LOCALITY_ENDPOINTS=RELAY):
+                self.assertEqual([row["model"] for row in asyncio.run(service.rows("stt"))], ["whisper-fixture"])
+            with host():
+                self.assertEqual(len(asyncio.run(service.rows("stt"))), 2)
+
+    def test_transcription_never_falls_back_to_an_environment_key_under_a_policy(self):
+        from openagent_core.voice import stt_base
+
+        environment = {"OPENAGENT_LOCALITY": "local_only", "OPENAI_API_KEY": "sk-test"}
+        with host(**environment), patch.object(stt_base, "runtime_environment", return_value=environment), \
+                patch.dict("sys.modules", {"faster_whisper": None}):
+            self.assertIsNone(asyncio.run(stt_base.resolve_stt(None)))
+
+    def test_embeddings_go_only_to_a_host_declared_endpoint(self):
+        from openagent_core.memory import semantic_index
+
+        cloud = {"OPENAGENT_EMBEDDING_MODEL": "openai:text-embedding-3-small", "OPENAGENT_EMBEDDING_BASE_URL": "https://api.vendor.example/v1",
+                 "OPENAGENT_LOCALITY": "local_only", "OPENAGENT_LOCALITY_ENDPOINTS": RELAY}
+        local = dict(cloud, OPENAGENT_EMBEDDING_BASE_URL=RELAY)
+        for environment, expected in ((cloud, None), (local, RELAY)):
+            with host(**environment), patch.object(semantic_index, "runtime_environment", return_value=environment):
+                embedder = semantic_index.resolve_embedder()
+                self.assertEqual(embedder and embedder.base_url, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

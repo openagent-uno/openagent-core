@@ -1631,10 +1631,16 @@ class NativeProvider(ProviderResources, BaseModel):
             # A fallback owns its tool loop. Its model can accept different
             # input from the primary which admitted the original user turn.
             from .media_capabilities import input_modalities_for
+            from .locality import stamp_model
+            catalog_entry = None
             for entry in iter_configured_models([self._provider_config()]):
                 if entry.runtime_id == self.model:
                     model.tool_input_modalities = input_modalities_for(entry)
+                    catalog_entry = entry
                     break
+            # Whether the row is declared local, and for which endpoint: the
+            # locality guard checks it again at every attempt.
+            stamp_model(model, catalog_entry)
             model._openagent_runtime_id = self.model
             model._openagent_requires_admission = distributed
             model._openagent_health_scope = str(self._db_path) if self._db_path else f'catalog:{id(self._providers_config)}'

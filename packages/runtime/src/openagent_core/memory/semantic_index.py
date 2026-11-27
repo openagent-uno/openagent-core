@@ -301,6 +301,15 @@ def resolve_embedder(providers_config: Any = None) -> Optional[Embedder]:
         )
         return None
 
+    from openagent_core.models.locality import allows_endpoint
+    if not allows_endpoint(base_url):
+        # Under a locality policy, text is embedded only by a host-declared
+        # local endpoint. A process that forwards OPENAGENT_EMBEDDING_* must
+        # forward OPENAGENT_LOCALITY* too.
+        from openagent_core.core.logging import elog
+        elog("semantic.embedder_locality_refused", level="warning", configured=spec)
+        return None
+
     # A keyless local server still needs *something* so the Bearer header is
     # well-formed; a real key configured above wins.
     if not api_key:
