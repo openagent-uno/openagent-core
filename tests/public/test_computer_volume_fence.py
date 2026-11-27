@@ -192,7 +192,10 @@ class VolumeFencedMoves(unittest.IsolatedAsyncioTestCase):
                 self.hypervisor.boot(self.desk_allocation(first), first.machine_id, generation)
         self.assertEqual(new.ask(op="write", text="written by b"), {"note": "written by b"})
         record = self.volume(first).state()
-        self.assertEqual(record["writer"], {"machine": moved.machine_id, "generation": moved.generation})
+        self.assertEqual(
+            {k: record["writer"][k] for k in ("machine", "generation", "contained", "stopped")},
+            {"machine": moved.machine_id, "generation": moved.generation, "contained": True, "stopped": False},
+        )
         self.assertEqual(set(record["retired"]), {first.machine_id})
 
     async def test_a_restored_authority_stays_closed_until_the_same_transfer_is_repeated(self):

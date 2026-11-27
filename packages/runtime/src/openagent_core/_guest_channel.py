@@ -9,6 +9,14 @@ from .capabilities import CapabilityUnavailable
 from .contracts import canonical_json
 
 
+class GuestRejected(CapabilityUnavailable):
+    """The guest refused the operation. `code` is the guest capability host's error code."""
+
+    def __init__(self, code, data=None):
+        super().__init__("The assigned guest rejected the operation")
+        self.code, self.data = code, data or {}
+
+
 class GuestChannel:
     """A single controller owns the capability-host socket for a running task VM."""
 
@@ -87,10 +95,21 @@ class GuestChannel:
                 await self.proc.stdin.drain()
                 frame = await future
             if not frame.get("ok"):
-                raise CapabilityUnavailable("The assigned guest rejected the operation")
+                error = frame.get("error") if isinstance(frame.get("error"), dict) else {}
+                code = error.get("code") if isinstance(error.get("code"), str) else "rejected"
+                raise GuestRejected(code[:64], error.get("data") if isinstance(error.get("data"), dict) else None)
             return frame["result"]
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise CapabilityUnavailable("The device connection is unavailable") from exc
+        except asyncio.CancelledError:
+            # The caller stopped waiting, for example after a revocation. The
+            # guest stops the same request rather than finishing it unseen.
+            if not self.proc.stdin.is_closing():
+                try:
+                    self.proc.stdin.write((canonical_json({"id": uuid4().hex, "type": "cancel", "target": rid}) + "\n").encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            raise
         finally:
             self.pending.pop(rid)
             future.cancel()

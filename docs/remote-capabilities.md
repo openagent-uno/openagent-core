@@ -430,6 +430,9 @@ host stops the provider's work: a shell command is terminated. Because a
 change may already have begun, the caller gets the authorization error or a
 `CapabilityUnavailable` whose message says the outcome is unknown, never a
 `computer_input_busy` receipt with `effects: none`.
+Taking or renewing direction is followed by another check of the caller's
+standing, so a revocation that commits in between hands the hold back at
+once instead of leaving it with the revoked caller until it lapses.
 `tests/public/test_computer_shared_devices.py` revokes a visitor while its
 shell command sleeps on a real capability host and checks that the command
 never reaches its final write.
@@ -619,6 +622,80 @@ the previous writer gone. `tests/public/test_computer_volume_fence.py`
 moves a computer between real machine processes that share one fenced
 directory, through `TaskComputerBroker.transfer` and `attach`.
 
+#### Writers whose processes can outlive them
+
+A machine whose commands can outlive its own process, such as shell commands
+started in their own sessions on a shared host, claims with
+`claim(machine_id, generation, contained=False)`. The kernel lock then only
+proves that the machine's process ended. Such a writer is excluded, and the
+same placement may claim again, only after it recorded a clean stop with
+`VolumeClaim.stop()` once every process it started has ended, or after the
+host restarted, which the record detects from the boot identity
+(`/proc/sys/kernel/random/boot_id` on Linux, `kern.bootsessionuuid` on
+macOS). A killed or crashed writer leaves the transfer in `fencing` with
+"Processes of the previous writer cannot be proven stopped". A machine
+contained by its own process, such as a virtual machine whose hypervisor
+process holds the claim, keeps the default `contained=True`.
+
+When the inner provider of `VolumeFencedProvider` has
+`halt(allocation, machine_id)`, a new transfer first halts its source and
+any recorded writer, as a planned move. A repeated transfer never halts the
+successor it already admitted.
+
+### Local process computers
+
+`openagent_core.process_computers.LocalProcessComputers(home, launcher)` is
+a reference provider and transport for one trusted host. Each placement is
+a process started from an operator-owned launcher, which receives the fence
+directory, disk directory, allocation, machine identity and generation. The
+launcher claims the volume, builds a capability host over the disk and
+serves it with `openagent_capability_host.stdio.serve_stdio(host)`. The
+controller talks to it over the same guest channel as the Lima provider.
+
+```python
+machines = LocalProcessComputers(private_home, ["/opt/operator/bin/computer-launcher"])
+provider = VolumeFencedProvider(machines, machines.volumes)
+broker = TaskComputerBroker(engine, authorizer, provider, machines)
+machines.bind(broker)
+await broker.initialize()
+```
+
+- A turn mounts and uses the computer exactly as on any other provider.
+- `attach` starts the machine process if it is not running, at the
+  generation above the volume's floor, and answers only after the launcher
+  holds the volume.
+- `transfer` closes the previous process's input; the launcher closes its
+  host, which ends the shell provider's commands, records the clean stop and
+  exits. A launcher that does not stop within `stop_seconds` is killed and
+  the transfer stays closed.
+- A cancelled or revoked call is cancelled inside the machine, not only in
+  the controller.
+
+A process is not a sandbox and gives no network or filesystem isolation
+beyond what the launcher's capability host enforces. Use it for development,
+local qualification and single-user hosts that already trust their tools.
+[A fixture launcher](../tests/public/fixtures/process_machine.py) uses the
+filesystem and shell providers; `tests/public/test_process_computers.py`
+runs agent turns through the runtime and the broker on it, moves the
+computer during a running command, refuses a crashed placement until a
+simulated host restart, refuses a returning old placement and cancels a
+revoked visitor's command inside the machine. These are application-level
+failures on one host. They do not qualify exclusion on network or shared
+block storage, egress closure, or a node that returns after a partition.
+
+### The guest protocol
+
+`openagent_capability_host.stdio.serve(host, reader, writer)` answers one
+JSON request per line: `catalog`, `call` (with `principal`, and the optional
+`ceiling` and `control_epoch` the broker admitted), `read_resource` and
+`cancel` with the `target` request ID. Each answer carries `ok` and either
+`result` or the host's `error` with its `code`. Requests run concurrently,
+and closing the input cancels all of them. The controller's guest channel
+sends `cancel` when a caller stops waiting, for example after revocation,
+and raises `GuestRejected` with the guest's error code. A Lima base can use
+the same server as its `oa-computer-stdio` launcher. A launcher that ignores
+`cancel` keeps running the request, as before.
+
 ### Compatibility of the ownership candidate
 
 No package version changes with this source candidate. Publication and
@@ -650,8 +727,12 @@ naming an owner, granting access or moving a computer.
   `admission` still gets only calls the broker admitted.
 - **Capability host.** `CapabilityHost.call` accepts optional `ceiling` and
   `control_epoch`. Without them it behaves as before. A device shim must
-  forward both for the device itself to refuse; the standalone product's
-  shim does not forward them yet.
+  forward both for the device itself to refuse.
+  `openagent_capability_host.stdio` forwards both; the standalone product's
+  host-tools shim does not forward them yet.
+- **Guest channel.** A rejected guest operation raises `GuestRejected`, a
+  `CapabilityUnavailable` with the same message as before and the guest's
+  `code`. A cancelled request sends a `cancel` frame.
 - **Mixed versions.** A worker running an earlier release never derives a
   delegated lease, rejects a delegated partition and refuses a computer in
   the `transferring` state. It does not arbitrate changes.

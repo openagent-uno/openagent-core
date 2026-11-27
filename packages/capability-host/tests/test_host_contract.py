@@ -144,3 +144,82 @@ async def test_a_gateway_ceiling_and_control_epoch_refuse_before_any_effect(tmp_
         await restarted.call("desk", "change", {}, principal="owner", control_epoch=8)
     finally:
         await restarted.close()
+
+
+class Slow:
+    manifest = ServerManifest("slow", "1", "Injected fixture", (
+        ToolManifest("wait", "Wait until cancelled", {"type": "object"}, ToolClassification.MUTATING),
+    ))
+
+    def __init__(self):
+        self.started, self.cancelled = asyncio.Event(), False
+
+    async def call(self, name, arguments):
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+    async def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_the_guest_protocol_forwards_admission_and_cancels_on_request(tmp_path):
+    import json
+
+    from openagent_capability_host.stdio import serve
+
+    desk, slow = Desk(), Slow()
+    host = CapabilityHost(paths=HostPaths(tmp_path / "guest"), servers=(desk, slow))
+    await host.start()
+    await host.set_consent(True)
+    reader, sent = asyncio.StreamReader(), []
+
+    class Writer:
+        def write(self, raw):
+            sent.append(json.loads(raw))
+
+        async def drain(self):
+            pass
+
+    def ask(**body):
+        reader.feed_data((json.dumps(body) + "\n").encode())
+
+    async def answer(rid):
+        for _ in range(200):
+            found = [frame for frame in sent if frame["id"] == rid]
+            if found:
+                return found[0]
+            await asyncio.sleep(0.01)
+        raise AssertionError(rid)
+
+    serving = asyncio.create_task(serve(host, reader, Writer()))
+    try:
+        ask(id="1", type="catalog")
+        assert sorted(m["name"] for m in (await answer("1"))["result"]["servers"]) == ["desk", "slow"]
+        ask(id="2", type="call", server="desk", tool="change", args={}, principal="owner", ceiling="read_only")
+        assert (await answer("2"))["error"]["code"] == "classification_exceeded"
+        ask(id="3", type="call", server="desk", tool="change", args={}, principal="owner", control_epoch=4)
+        assert (await answer("3"))["ok"] is True
+        ask(id="4", type="call", server="desk", tool="change", args={}, principal="owner", control_epoch=3)
+        assert (await answer("4"))["error"]["code"] == "stale_control"
+        reader.feed_data(b"not json\n")
+        ask(id="5", type="unknown")
+        assert (await answer("5"))["error"]["code"] == "invalid_request"
+        ask(id="6", type="call", server="slow", tool="wait", args={}, principal="owner")
+        await asyncio.wait_for(slow.started.wait(), 5)
+        ask(id="6", type="catalog")
+        assert (await answer("6"))["error"]["code"] == "duplicate_request"
+        sent.clear()
+        ask(id="7", type="cancel", target="6")
+        assert (await answer("6"))["ok"] is False
+        assert slow.cancelled and desk.calls == ["change"]
+        assert not [frame for frame in sent if frame["id"] == "7"]
+        reader.feed_eof()
+        await asyncio.wait_for(serving, 5)
+    finally:
+        serving.cancel()
+        await host.close()

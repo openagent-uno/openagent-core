@@ -101,6 +101,8 @@
   ([source qualification](qualification/deferred-child-link-2026-11-12.json)).
 - [Unreleased owned computers, delegated access and fenced moves between placements](remote-capabilities.md#owned-computers-and-delegated-access)
   (source candidate; [compatibility and open qualification](remote-capabilities.md#compatibility-of-the-ownership-candidate)).
+- [Unreleased local process computers and the guest protocol](remote-capabilities.md#local-process-computers)
+  (single trusted host reference; [what it does not qualify](remote-capabilities.md#local-process-computers)).
 
 - [Beta81: explicit stream stop terminal boundary](releases/v1.1.0-beta.81.md).
 

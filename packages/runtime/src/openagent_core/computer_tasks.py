@@ -675,7 +675,7 @@ class TaskComputerBroker:
         if await self._lease(bound, action) != lease:
             raise CapabilityUnavailable("The viewer assignment is no longer current")
         if not capture and self.control_hold is not None:
-            await self._direct(bound, lease.allocation)
+            await self._steer(bound, lease.allocation)
 
     async def _direct(self, context, key):
         """Take or keep direction of a computer for this caller. An idle hold lapses.
@@ -720,6 +720,22 @@ class TaskComputerBroker:
         if kind == "turn":
             self._turns.add((key, holder))
         return current["epoch"]
+
+    async def _steer(self, context, key):
+        """Take or renew direction, then confirm the caller still stands.
+
+        A revocation that committed while direction was being taken has
+        already ended the holds it knew about. Checking again afterwards
+        hands back a hold that the revoked caller would otherwise keep.
+        """
+        epoch = await self._direct(context, key)
+        try:
+            await self._enter(context, "computer.use")
+        except BaseException:
+            kind = "person" if current_run_id() is None else "turn"
+            await self._yield_control(key, (_controller(context, kind),))
+            raise
+        return epoch
 
     async def _yield_control(self, key, holders):
         """End these holders' direction now. The epoch stays, so it never repeats."""
@@ -1587,7 +1603,7 @@ class TaskComputerBroker:
                 # The device edge can refuse anything above what was admitted.
                 admission["ceiling"] = "read_only"
         if self.control_hold is not None and effect != "read_only":
-            admission["control"] = await self._direct(context, lease.allocation)
+            admission["control"] = await self._steer(context, lease.allocation)
         await self._lease(context, "computer.publish")
         target = {**scope, "admission": admission} if admission else scope
         running = invoke(context, target, name, *(() if arguments is None else (arguments,)))
@@ -1615,7 +1631,7 @@ class TaskComputerBroker:
                 await self._enter(context, "computer.use")
                 if control is not None:
                     try:
-                        current = await self._direct(context, key)
+                        current = await self._steer(context, key)
                     except ComputerInputBusy:
                         current = None
                     if current != control:

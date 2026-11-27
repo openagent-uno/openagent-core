@@ -24,6 +24,8 @@ import fcntl
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,6 +36,21 @@ from .contracts import canonical_json
 FORMAT = 1
 
 
+def boot_id():
+    """This host's boot identity, or None where it cannot be read."""
+    try:
+        if sys.platform.startswith("linux"):
+            return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+        if sys.platform == "darwin":
+            value = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], capture_output=True, text=True, timeout=5
+            ).stdout.strip()
+            return value or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 class VolumeBusy(CapabilityUnavailable):
     """A live writer still holds this volume."""
 
@@ -41,8 +58,22 @@ class VolumeBusy(CapabilityUnavailable):
 class VolumeClaim:
     """The writer's hold on a volume. Keep it open for as long as the machine may write."""
 
-    def __init__(self, handle, machine_id, generation):
+    def __init__(self, handle, machine_id, generation, volume=None):
         self._handle, self.machine_id, self.generation = handle, machine_id, generation
+        self._volume = volume
+
+    def stop(self):
+        """Record a clean stop, after every process this writer started has ended, then release."""
+        if self._handle is not None and self._volume is not None:
+            with self._volume._record() as (record, save):
+                writer = record["writer"]
+                if writer is not None and (writer["machine"], writer["generation"]) == (
+                    self.machine_id,
+                    self.generation,
+                ):
+                    writer["stopped"] = True
+                    save()
+        self.close()
 
     def close(self):
         if self._handle is not None:
@@ -124,13 +155,25 @@ class LocalVolume:
         with self._record() as (record, _):
             return json.loads(json.dumps(record))
 
-    def claim(self, machine_id, generation):
+    def _unproven(self, writer):
+        """Whether a writer that released the lock may still have processes that write."""
+        if writer is None or writer.get("contained", True) or writer.get("stopped"):
+            return False
+        current = boot_id()
+        return current is None or current == writer.get("boot")
+
+    def claim(self, machine_id, generation, *, contained=True):
         """Become the single writer for this machine and generation, or refuse.
 
         A machine process calls this before it writes and keeps the claim
         open. A sealed volume, a retired placement, a generation that is not
         above every one seen, a machine other than the admitted successor and
         a volume that a live writer still holds are all refused.
+
+        Pass `contained=False` when processes the machine starts can outlive
+        it, such as commands in their own sessions on a shared host. Such a
+        writer is then excluded only after `VolumeClaim.stop()` or after the
+        host restarted, never merely because its own process exited.
         """
         if not isinstance(machine_id, str) or not machine_id or type(generation) is not int:
             raise ValueError("A machine identity and integer generation are required")
@@ -149,14 +192,22 @@ class LocalVolume:
                     raise CapabilityUnavailable("This placement of the computer was retired")
                 if not (fresh or same or successor):
                     raise CapabilityUnavailable("This machine is not the computer's admitted placement")
-                record["writer"] = {"machine": machine_id, "generation": generation}
+                if self._unproven(writer):
+                    raise CapabilityUnavailable("Processes of the previous writer cannot be proven stopped")
+                record["writer"] = {
+                    "machine": machine_id,
+                    "generation": generation,
+                    "contained": bool(contained),
+                    "boot": boot_id(),
+                    "stopped": False,
+                }
                 record["floor"] = generation
                 record["admitted"] = None
                 save()
         except BaseException:
             handle.close()
             raise
-        return VolumeClaim(handle, machine_id, generation)
+        return VolumeClaim(handle, machine_id, generation, self)
 
     def attest(self, machine_id, generation, admission_epoch):
         """Confirm that this live machine and generation write the volume at this epoch.
@@ -169,7 +220,8 @@ class LocalVolume:
         with self._record() as (record, save):
             if record["sealed"]:
                 raise CapabilityUnavailable("This computer was revoked")
-            if record["writer"] != {"machine": machine_id, "generation": generation}:
+            writer = record["writer"] or {}
+            if (writer.get("machine"), writer.get("generation")) != (machine_id, generation):
                 raise CapabilityUnavailable("This placement does not hold the computer's volume")
             if type(admission_epoch) is not int or admission_epoch < record["epoch"]:
                 raise CapabilityUnavailable("The authority is behind an epoch this volume already admitted")
@@ -202,6 +254,8 @@ class LocalVolume:
                 raise CapabilityUnavailable("This computer was revoked")
             self._hold().close()
             writer = record["writer"]
+            if self._unproven(writer):
+                raise CapabilityUnavailable("Processes of the previous writer cannot be proven stopped")
             retired = {transfer.source_machine: transfer.source_generation or 0}
             if writer is not None:
                 retired[writer["machine"]] = max(retired.get(writer["machine"], 0), writer["generation"])
@@ -294,7 +348,18 @@ class VolumeFencedProvider:
         return conn
 
     async def exclude(self, allocation, transfer):
-        return await asyncio.to_thread(self.volume(allocation).exclude, transfer)
+        volume = self.volume(allocation)
+        halt = getattr(self.machines, "halt", None)
+        state = await asyncio.to_thread(volume.state)
+        if callable(halt) and transfer.transfer_id not in state["transfers"]:
+            # A planned move stops the previous placement first. The volume
+            # still decides whether that stop is proven.
+            names = {transfer.source_machine}
+            if state["writer"] is not None:
+                names.add(state["writer"]["machine"])
+            for name in sorted(names):
+                await halt(allocation, name)
+        return await asyncio.to_thread(volume.exclude, transfer)
 
     async def place(self, allocation, transfer):
         machine = await self.machines.place(allocation, transfer)

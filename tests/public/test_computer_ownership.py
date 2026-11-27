@@ -1019,7 +1019,7 @@ class OwnedComputers(unittest.IsolatedAsyncioTestCase):
             # Revoking a visitor stops the command it is running on the device.
             self.fleet.before_return = long_job
             job = asyncio.create_task(self.use(b, "write", text="from bob"))
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 5)
             await held.revoke_access(self.admin, self.desk, bob.initiator, session_id=bob.session_id)
             with self.assertRaises(PermissionError):
                 await asyncio.wait_for(job, 5)
@@ -1033,7 +1033,7 @@ class OwnedComputers(unittest.IsolatedAsyncioTestCase):
                 turn = asyncio.create_task(self.use(a, "computer", action="type", text="turn"))
             finally:
                 _current_run.reset(token)
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 5)
             self.fleet.before_return = None
             await held.authorize_viewer_action(a, first, capture=False)
             with self.assertRaises(CapabilityUnavailable) as stopped:
@@ -1046,7 +1046,7 @@ class OwnedComputers(unittest.IsolatedAsyncioTestCase):
             started.clear()
             self.fleet.before_return = long_job
             mine = asyncio.create_task(self.use(a, "write", text="long"))
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 5)
             self.fleet.before_return = None
             self.now += 6
             await asyncio.sleep(0.1)
@@ -1106,6 +1106,30 @@ class OwnedComputers(unittest.IsolatedAsyncioTestCase):
         await held.reopen_after_restore(floor)
         row = await held._row(again.allocation)
         self.assertEqual((row["state"], row["epoch"]), ("offline", again.epoch + 1))
+
+    async def test_a_revocation_racing_a_change_leaves_no_hold_behind(self):
+        alice, bob = self.context("alice"), self.context("bob")
+        await self.admit(alice, COMPUTER_OPERATE | COMPUTER_CONTROL)
+        await self.admit(bob, COMPUTER_OPERATE | COMPUTER_CONTROL)
+        first = await self.start(alice)
+        held = await self.worker(control_hold_seconds=5)
+        seen = await held.current_lease(bob, self.desk)
+        direct = held._direct
+
+        async def revoked_meanwhile(context, key):
+            # The revocation commits after bob's standing was checked and before he takes direction.
+            held._direct = direct
+            await held.revoke_access(self.admin, self.desk, bob.initiator, session_id=bob.session_id)
+            return await direct(context, key)
+
+        async with held.tools(self.catalog, alice, first) as a, held.tools(self.catalog, bob, seen) as b:
+            held._direct = revoked_meanwhile
+            with self.assertRaises(PermissionError):
+                await self.use(b, "write", text="from bob")
+            self.assertEqual(self.fleet.disks[first.allocation]["note"], "")
+            # Bob keeps no direction, so the owner changes the computer at once.
+            self.assertEqual(await self.use(a, "write", text="from alice"), "saved")
+            await held.authorize_viewer_action(a, first, capture=False)
 
 @unittest.skipUnless(os.getenv("OPENAGENT_TEST_POSTGRES_URL"), "Requires a dedicated PostgreSQL")
 class PostgresOwnedComputers(OwnedComputers):
