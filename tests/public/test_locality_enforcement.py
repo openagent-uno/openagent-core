@@ -141,6 +141,41 @@ class AudioAndEmbeddingTest(unittest.TestCase):
                 self.assertEqual(embedder and embedder.base_url, expected)
 
 
+class PinnedModelTest(unittest.TestCase):
+    """A session pinned to a model the policy removed is refused, never
+    answered by another model and never a generic failure."""
+
+    def tearDown(self):
+        locality._reset_for_tests()
+
+    def providers(self, with_local=True):
+        rows = [{"id": 2, "name": "vendor", "framework": "api-based", "enabled": True, "base_url": "https://api.vendor.example/v1",
+                 "models": [{"id": 20, "model": "large", "enabled": True, "kind": "llm"}]}]
+        if with_local:
+            rows.insert(0, {"id": 1, "name": "onsite", "framework": "api-based", "enabled": True, "base_url": RELAY,
+                            "models": [{"id": 10, "model": "small", "enabled": True, "kind": "llm", "metadata": {"locality": "local"}}]})
+        return rows
+
+    def test_a_pinned_remote_model_is_refused_with_or_without_a_local_model(self):
+        from openagent_core.models.dispatcher import TeamRouterProvider
+        from openagent_core.models.local_fallback import LocalFallbackPolicy
+
+        for with_local in (True, False):
+            with host(OPENAGENT_LOCALITY="local_only", OPENAGENT_LOCALITY_ENDPOINTS=RELAY):
+                router = TeamRouterProvider("vendor:large", self.providers(with_local), local_fallback=LocalFallbackPolicy())
+                with self.assertRaises(ModelProviderError) as caught:
+                    router._ensure_runtime("session-1", None)
+                self.assertEqual(caught.exception.code, locality.REFUSED)
+
+    def test_prefer_local_allows_a_pinned_reserve(self):
+        from openagent_core.models.dispatcher import TeamRouterProvider
+        from openagent_core.models.local_fallback import LocalFallbackPolicy
+
+        with host(OPENAGENT_LOCALITY="prefer_local", OPENAGENT_LOCALITY_RESERVES="vendor:large", OPENAGENT_LOCALITY_ENDPOINTS=RELAY):
+            self.assertFalse(locality.denies_entry("vendor:large", []))
+            self.assertTrue(locality.denies_entry("other:model", []))
+
+
 class ImageAndSubprocessTest(unittest.TestCase):
     """Visual generation and builtin subprocesses follow the same policy."""
 

@@ -264,6 +264,20 @@ def _refusal(model_id: str | None, mode: str) -> Exception:
     return error
 
 
+def refusal(runtime_id: str | None) -> Exception:
+    """The error for a model the policy in force does not allow."""
+    return _refusal(runtime_id, effective_policy().mode)
+
+
+def denies_entry(runtime_id: str | None, entries: Iterable[Any]) -> bool:
+    """Whether the policy in force refuses an explicitly chosen model (a
+    session pin or an override) that is configured in the catalog."""
+    policy = effective_policy()
+    if not policy.active or not runtime_id:
+        return False
+    return not policy.allows(runtime_id, policy.local_refs(entries))
+
+
 def enforce_model(model: Any) -> None:
     """Refuse, before any byte is sent, a model attempt the policy does not
     allow. Called for every attempt, synchronous or not."""

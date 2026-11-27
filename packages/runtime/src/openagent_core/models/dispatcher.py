@@ -1068,6 +1068,14 @@ class TeamRouterProvider(ProviderResources, BaseModel):
             self._session_runtime.pop(session_id, None)
 
         catalog = self._enabled_llm_models(required_modalities)
+        if self._entry_runtime_id and not any(e.runtime_id == self._entry_runtime_id for e in catalog):
+            # An explicitly chosen model (a session pin) that the locality
+            # policy removed: refuse it rather than answer with another
+            # model or fail as a generic error. Nothing is sent.
+            from openagent_core.models.locality import denies_entry, refusal
+            if denies_entry(self._entry_runtime_id, iter_configured_models(self._providers_config)):
+                elog("router.locality_refused", level="warning", model=self._entry_runtime_id, reason="pinned_model_not_allowed")
+                raise refusal(self._entry_runtime_id)
         entry_runtime = self._entry_runtime_id or (catalog[0].runtime_id if catalog else None)
         if not entry_runtime:
             raise RuntimeError(
