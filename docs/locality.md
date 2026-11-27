@@ -77,6 +77,10 @@ A request may go to:
    `locality: "local"`, for the endpoint it was built for;
 3. with `prefer_local`, a model whose runtime id is a named reserve.
 
+A session pinned to a model the policy does not allow (or an explicit
+override) is refused with the same error when its turn starts: it is never
+answered by another allowed model, and never fails as a generic error.
+
 Anything else fails before any byte is sent with `ModelProviderError`, status
 403, code `locality_refused`. It is not retried and it is logged as
 `router.locality_refused`. An endpoint declaration that cannot be parsed
@@ -98,6 +102,22 @@ attests `contract >= 1` and the mode it asked for. Earlier versions have no
 `attestation()` and ignore the variables: a host must not treat a policy as
 active on them.
 
+## Public error codes
+
+A failed run carries one of `core/public_errors.PUBLIC_MESSAGES`' codes,
+classified from the original exception and kept across the runner's error
+events (`additional_data.public_code`). Three are specific to this page:
+
+| Code | When | Retry offered |
+| --- | --- | --- |
+| `locality_refused` | the model's destination is not allowed | no |
+| `outcome_unknown` | the provider's code was `request_outcome_unknown` | no |
+| `provider_unavailable` | the model's server answered 503 (out of capacity, starting); nothing was processed | yes |
+
+With `prefer_local`, a local model without capacity (503, nothing admitted)
+falls back to the named reserves only; with `local_only` the turn fails with
+`provider_unavailable` and nothing is sent elsewhere.
+
 ## Unknown outcomes
 
 A provider error whose code is `request_outcome_unknown` means the upstream
@@ -108,4 +128,5 @@ send this code should also send `x-should-retry: false`, which the OpenAI SDK
 honours, so the client does not repeat the request either.
 
 Tests: `tests/public/test_locality_policy.py`,
-`tests/public/test_locality_enforcement.py`.
+`tests/public/test_locality_enforcement.py`,
+`tests/public/test_public_errors_locality.py`.
