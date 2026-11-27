@@ -162,7 +162,7 @@ class LocalVolume:
         current = boot_id()
         return current is None or current == writer.get("boot")
 
-    def claim(self, machine_id, generation, *, contained=True):
+    def claim(self, machine_id, generation, *, contained=True, resume=False):
         """Become the single writer for this machine and generation, or refuse.
 
         A machine process calls this before it writes and keeps the claim
@@ -174,6 +174,11 @@ class LocalVolume:
         it, such as commands in their own sessions on a shared host. Such a
         writer is then excluded only after `VolumeClaim.stop()` or after the
         host restarted, never merely because its own process exited.
+
+        Pass `resume=True` to continue the recorded writer itself: the same
+        machine at the same generation, after its previous process released
+        the volume and is proven stopped. Nothing newer can have written,
+        since the floor is still that generation.
         """
         if not isinstance(machine_id, str) or not machine_id or type(generation) is not int:
             raise ValueError("A machine identity and integer generation are required")
@@ -186,7 +191,8 @@ class LocalVolume:
                 same = writer is not None and writer["machine"] == machine_id
                 if record["sealed"]:
                     raise CapabilityUnavailable("This computer was revoked")
-                if generation <= record["floor"]:
+                continuing = bool(resume) and same and writer["generation"] == generation == record["floor"]
+                if generation <= record["floor"] and not continuing:
                     raise CapabilityUnavailable("This generation of the computer was already superseded")
                 if machine_id in record["retired"] and not successor:
                     raise CapabilityUnavailable("This placement of the computer was retired")

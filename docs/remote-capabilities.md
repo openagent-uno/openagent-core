@@ -750,7 +750,11 @@ volume in `SealedVolumes` next to the controller:
 - A placement that reconnects without a move resumes its own disk at the same
   generation (`resume`), delivered to the node that holds it; it is never
   restarted from an older archive, which would silently drop confirmed
-  writes. A node without that disk refuses the order.
+  writes. A node without that disk refuses the order. On the node, the
+  resumed process continues the recorded writer (`LocalVolume.claim(...,
+  resume=True)`): accepted only for the same machine at the same generation,
+  after the previous process released the volume and recorded a clean stop;
+  a writer that ended without `stop()` on the same boot is not resumed.
 - A placement lost without sealing (a crashed, powered-off or partitioned
   node) cannot be proven stopped: `exclude` raises, the transfer stays in
   `fencing` and the computer stays closed. Its node keeps its unsealed disk.
@@ -773,8 +777,10 @@ processes with their own homes on loopback TCP: agent turns through the
 runtime and the broker write a file and run a command on node A, a drain
 moves the computer to node B, which reads the same file and sees the
 command's effect once, a repeated drain changes nothing, node A replaying its
-old order is refused, a node killed without sealing keeps the computer
-closed, and `qualify_failover` reports a lost node as `withheld`. These are
+old order is refused, a controller that restarts resumes the placement on
+the node holding its disk and reads the same file, a node killed without
+sealing keeps the computer closed, and `qualify_failover` reports a lost
+node as `withheld`. These are
 processes on one host, not two physical hosts.
 
 ### The guest protocol

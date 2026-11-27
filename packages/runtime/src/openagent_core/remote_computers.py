@@ -573,7 +573,7 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
             await asyncio.to_thread(restore_archive, base64.b64decode(welcome["archive"]), welcome["restore"], disk)
         # This node's own fence: one writer process for this placement's disk.
         claim = await asyncio.to_thread(LocalVolume(fence, order.allocation).claim, order.machine_id, order.generation,
-                                        contained=False)
+                                        contained=False, resume=order.resume)
         host = await build_host(disk, state)
         inner = asyncio.StreamReader(limit=MAX_FRAME)
         serving = asyncio.create_task(serve(host, inner, writer))

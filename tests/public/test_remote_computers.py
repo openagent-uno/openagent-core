@@ -195,6 +195,31 @@ class RemoteNodes(unittest.IsolatedAsyncioTestCase):
         _, outputs = await self.turn(self.alice, [["read_text_file", {"path": "effects.txt"}]])
         self.assertEqual(self.text(outputs[0]), "once")
 
+    async def test_a_placement_resumes_its_own_disk_after_the_controller_restarted(self):
+        first, _ = await self.turn(self.alice, [["write_file", {"path": "notes.txt", "content": "kept on its node"}]])
+        # The controller stops: the placement's connection ends without a seal.
+        await self.machines.close()
+        for _ in range(100):
+            if any(row.get("outcome") == "disconnected" for row in self.nodes.outcomes("node-a")):
+                break
+            await asyncio.sleep(0.05)
+        # A new controller over the same directory and broker state.
+        self.machines = RemoteComputers(self.root / "controller", self.nodes, connect_seconds=20)
+        await self.machines.start()
+        self.addAsyncCleanup(self.machines.close)
+        self.broker = TaskComputerBroker(self.engine, self.policy, self.machines, self.machines,
+                                         control_hold_seconds=60, reviewed_servers=("filesystem", "shell"),
+                                         running_recheck_seconds=0.2)
+        self.machines.bind(self.broker)
+        await self.broker.initialize()
+        again, outputs = await self.turn(self.alice, [["read_text_file", {"path": "notes.txt"}]])
+        self.assertEqual(self.text(outputs[0]), "kept on its node")
+        self.assertEqual((again.machine_id, again.generation), (first.machine_id, first.generation))
+        resumed = self.nodes.log[-1]
+        self.assertEqual((resumed["node"], resumed["order"]["resume"]), ("node-a", True))
+        # Nothing was sealed: the canonical volume holds no archive of it.
+        self.assertIsNone(self.machines.volumes.state(first.allocation)["latest"])
+
     async def test_a_node_lost_without_sealing_keeps_the_computer_closed(self):
         first, _ = await self.turn(self.alice, [["write_file", {"path": "notes.txt", "content": "kept"}]])
         self.nodes.kill("node-a")

@@ -276,6 +276,37 @@ class VolumeFencedMoves(unittest.IsolatedAsyncioTestCase):
         return Allocation
 
 
+class ResumingWriter(unittest.TestCase):
+    """`resume=True` continues the recorded writer itself, and nothing else."""
+
+    def test_only_the_same_stopped_writer_continues_at_its_generation(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        volume = LocalVolume(root, "computer")
+        claim = volume.claim("m-1", 3, contained=False)
+        # While it holds the volume, not even itself resumes.
+        with self.assertRaises(VolumeBusy):
+            volume.claim("m-1", 3, contained=False, resume=True)
+        claim.stop()
+        # Without resume, its own generation is superseded.
+        with self.assertRaises(CapabilityUnavailable):
+            volume.claim("m-1", 3, contained=False)
+        for machine, generation in (("m-2", 3), ("m-1", 2)):
+            with self.assertRaises(CapabilityUnavailable):
+                volume.claim(machine, generation, contained=False, resume=True)
+        again = volume.claim("m-1", 3, contained=False, resume=True)
+        self.assertEqual(volume.state()["writer"]["generation"], 3)
+        again.close()
+
+    def test_a_writer_not_proven_stopped_does_not_resume(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        volume = LocalVolume(root, "computer")
+        claim = volume.claim("m-1", 1, contained=False)
+        claim.close()
+        # Released without stop(): its processes may still write on this boot.
+        with self.assertRaises(CapabilityUnavailable):
+            volume.claim("m-1", 1, contained=False, resume=True)
+
+
 @unittest.skipUnless(os.getenv("OPENAGENT_TEST_POSTGRES_URL"), "Requires a dedicated PostgreSQL")
 class PostgresVolumeFencedMoves(VolumeFencedMoves):
     database = os.getenv("OPENAGENT_TEST_POSTGRES_URL")
