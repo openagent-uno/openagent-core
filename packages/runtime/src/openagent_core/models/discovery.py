@@ -248,6 +248,12 @@ async def _fetch_openrouter_catalog() -> list[dict[str, Any]]:
     large (~300 models) and every per-provider lookup shares it.
     """
     global _OPENROUTER_CACHE
+    # The host may forbid every request to an endpoint it did not configure.
+    # This is the single place the third-party catalog is contacted, so every
+    # caller (discovery fallback, pricing prime, pricing warm) inherits it.
+    from openagent_core.configuration import external_model_catalog_allowed
+    if not external_model_catalog_allowed():
+        return []
     if _OPENROUTER_CACHE and time.time() - _OPENROUTER_CACHE[0] < _CACHE_TTL_SECONDS:
         return list(_OPENROUTER_CACHE[1])
     import aiohttp
@@ -354,6 +360,10 @@ async def list_provider_models(
             elog("discovery.live_error", provider=provider, error=str(e))
 
     # OpenRouter cross-vendor catalog — free, unauthenticated, live.
+    from openagent_core.configuration import external_model_catalog_allowed
+    if not external_model_catalog_allowed():
+        elog("discovery.external_catalog_disabled", provider=provider)
+        return []
     try:
         entries = await _fetch_openrouter_catalog()
         or_models = _openrouter_filter_for(provider, entries)

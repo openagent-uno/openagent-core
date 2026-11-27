@@ -660,6 +660,9 @@ def _maybe_prime_openrouter_cache() -> None:
         from openagent_core.models import discovery
     except ImportError:
         return
+    from openagent_core.configuration import external_model_catalog_allowed
+    if not external_model_catalog_allowed():
+        return  # No background task, no request: the host forbade this endpoint.
     cache = getattr(discovery, "_OPENROUTER_CACHE", None)
     import time as _time
     if cache and _time.time() - cache[0] < discovery._CACHE_TTL_SECONDS:

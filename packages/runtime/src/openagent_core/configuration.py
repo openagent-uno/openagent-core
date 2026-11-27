@@ -25,6 +25,23 @@ def getenv(name: str, default=None):
     return runtime_environment().get(name, default)
 
 
+_EXTERNAL_MODEL_CATALOG_OFF = frozenset({"0", "false", "no", "off", "disabled"})
+
+
+def external_model_catalog_allowed() -> bool:
+    """Whether this instance may fetch the public cross-vendor model catalog.
+
+    Model discovery and pricing may consult a third-party catalog that no
+    configured provider row names. A host that must contact only the endpoints
+    it configured, such as an offline installation or one whose models run on
+    its own machines, sets ``OPENAGENT_EXTERNAL_MODEL_CATALOG=off`` in the
+    instance environment. Discovery through a configured provider's own
+    endpoint is unaffected. The default keeps the existing behaviour.
+    """
+    value = str(runtime_environment().get("OPENAGENT_EXTERNAL_MODEL_CATALOG") or "").strip().lower()
+    return value not in _EXTERNAL_MODEL_CATALOG_OFF
+
+
 def sqlite_busy_timeout_ms() -> int:
     """Shared SQLite writer budget for every core and module connection."""
     raw = runtime_environment().get("OPENAGENT_SQLITE_BUSY_TIMEOUT_MS")
