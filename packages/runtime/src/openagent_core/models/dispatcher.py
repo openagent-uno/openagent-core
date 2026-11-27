@@ -608,7 +608,7 @@ async def _arun_runtime_stream(
                     content = getattr(event, "content", None)
                     error_type = getattr(event, "error_type", None)
                     from openagent_core.core.public_errors import run_error_from_runtime
-                    terminal_error = run_error_from_runtime(content, error_type)
+                    terminal_error = run_error_from_runtime(content, error_type, getattr(event, "additional_data", None))
             elif isinstance(event, run_cancelled_event_types):
                 ev_sid = getattr(event, "session_id", None)
                 if ev_sid is None or ev_sid == session_id:

@@ -1,6 +1,7 @@
 """Run lifecycle and sync/async execution trait for Team."""
 
 from __future__ import annotations
+from openagent_core.core.public_errors import public_error_data as _public_error_data
 
 from openagent_core.instance_state import InstanceSet
 import asyncio
@@ -462,7 +463,7 @@ def _run_tasks(
 
     except Exception as e:
         run_response.status = RunStatus.error
-        run_error = create_team_run_error_event(run_response, error=str(e))
+        run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
         run_response.events = add_team_error_event(error=run_error, events=run_response.events)
         if run_response.content is None:
             run_response.content = str(e)
@@ -940,7 +941,7 @@ def _run_tasks_stream(
 
     except Exception as e:
         run_response.status = RunStatus.error
-        run_error = create_team_run_error_event(run_response, error=str(e))
+        run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
         run_response.events = add_team_error_event(error=run_error, events=run_response.events)
         if run_response.content is None:
             run_response.content = str(e)
@@ -1285,7 +1286,7 @@ def _run(
                     continue
 
                 run_response.status = RunStatus.error
-                run_error = create_team_run_error_event(run_response, error=str(e))
+                run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
 
                 # If the content is None, set it to the error message
@@ -1735,7 +1736,7 @@ def _run_stream(
                     continue
 
                 run_response.status = RunStatus.error
-                run_error = create_team_run_error_event(run_response, error=str(e))
+                run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
                     run_response.content = str(e)
@@ -2268,7 +2269,7 @@ async def _arun_tasks(
 
     except Exception as e:
         run_response.status = RunStatus.error
-        run_error = create_team_run_error_event(run_response, error=str(e))
+        run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
         run_response.events = add_team_error_event(error=run_error, events=run_response.events)
         if run_response.content is None:
             run_response.content = str(e)
@@ -2771,7 +2772,7 @@ async def _arun_tasks_stream(
 
     except Exception as e:
         run_response.status = RunStatus.error
-        run_error = create_team_run_error_event(run_response, error=str(e))
+        run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
         run_response.events = add_team_error_event(error=run_error, events=run_response.events)
         if run_response.content is None:
             run_response.content = str(e)
@@ -3153,7 +3154,7 @@ async def _arun(
                     continue
 
                 run_response.status = RunStatus.error
-                run_error = create_team_run_error_event(run_response, error=str(e))
+                run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
 
                 if run_response.content is None:
@@ -3863,7 +3864,7 @@ async def _arun_stream(
                     continue
 
                 run_response.status = RunStatus.error
-                run_error = create_team_run_error_event(run_response, error=str(e))
+                run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
                     run_response.content = str(e)
@@ -6062,7 +6063,7 @@ def _continue_run(
                     continue
 
                 run_response.status = RunStatus.error
-                run_error = create_team_run_error_event(run_response, error=str(e))
+                run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
                     run_response.content = str(e)
@@ -6326,7 +6327,7 @@ def _continue_run_stream(
                     continue
 
                 run_response.status = RunStatus.error
-                run_error = create_team_run_error_event(run_response, error=str(e))
+                run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
                     run_response.content = str(e)
@@ -6768,7 +6769,7 @@ async def _acontinue_run(
                     continue
 
                 run_response.status = RunStatus.error
-                run_error = create_team_run_error_event(run_response, error=str(e))
+                run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
                     run_response.content = str(e)
@@ -7321,7 +7322,7 @@ async def _acontinue_run_stream(
                     continue
 
                 run_response.status = RunStatus.error
-                run_error = create_team_run_error_event(run_response, error=str(e))
+                run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
                     run_response.content = str(e)

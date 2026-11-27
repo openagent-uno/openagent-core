@@ -281,7 +281,13 @@ def _model_diagnostic_code(text: str) -> str | None:
     return None
 
 
-def run_error_from_runtime(content: object, error_type: object = None) -> RunTurnError:
+def public_error_data(error: BaseException) -> dict:
+    """What a runtime error event may carry across the runner: the public
+    code classified from the original exception, never its diagnostic."""
+    return {"public_code": classify_run_error(error).code}
+
+
+def run_error_from_runtime(content: object, error_type: object = None, additional_data: object = None) -> RunTurnError:
     """Reconstruct a terminal runtime failure without losing its classification.
 
     Runtime events have already caught the exception. Keep the diagnostic local
@@ -289,5 +295,10 @@ def run_error_from_runtime(content: object, error_type: object = None) -> RunTur
     Only allowlisted codes and constant public messages reach untrusted clients.
     """
     diagnostic = str(content or "Runtime run failed.")
+    # The code the runner classified from the original exception (status and
+    # provider code included) is more exact than the reconstructed text.
+    carried = additional_data.get("public_code") if isinstance(additional_data, dict) else None
+    if carried in PUBLIC_MESSAGES and carried != GENERIC:
+        return RunTurnError(diagnostic, code=carried)
     signal = RuntimeError(f"{error_type or ''}: {diagnostic}")
     return RunTurnError(diagnostic, code=classify_run_error(signal).code)

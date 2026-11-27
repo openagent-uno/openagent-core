@@ -2387,7 +2387,7 @@ class NativeProvider(ProviderResources, BaseModel):
                                 terminal_error = asyncio.CancelledError(getattr(event, "reason", None) or "Runtime run was cancelled.")
                             else:
                                 from openagent_core.core.public_errors import run_error_from_runtime
-                                terminal_error = run_error_from_runtime(getattr(event, "content", None), getattr(event, "error_type", None))
+                                terminal_error = run_error_from_runtime(getattr(event, "content", None), getattr(event, "error_type", None), getattr(event, "additional_data", None))
                             # Cancellation may be yielded before the native runner
                             # persists its final run/session. Drain its cleanup in
                             # this task, requesting cooperative cancellation after

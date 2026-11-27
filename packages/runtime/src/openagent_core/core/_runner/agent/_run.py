@@ -1,6 +1,7 @@
 """Core run loop and execution helpers for Agent."""
 
 from __future__ import annotations
+from openagent_core.core.public_errors import public_error_data as _public_error_data
 
 from openagent_core.instance_state import InstanceSet
 import asyncio
@@ -1184,7 +1185,7 @@ def _run_stream(
 
                 run_response.status = RunStatus.error
                 # Add error event to list of events
-                run_error = create_run_error_event(run_response, error=str(e))
+                run_error = create_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_error_event(error=run_error, events=run_response.events)
 
                 # If the content is None, set it to the error message
@@ -2544,7 +2545,7 @@ async def _arun_stream(
                 # Handle exceptions during async streaming
                 run_response.status = RunStatus.error
                 # Add error event to list of events
-                run_error = create_run_error_event(run_response, error=str(e))
+                run_error = create_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_error_event(error=run_error, events=run_response.events)
 
                 # If the content is None, set it to the error message
@@ -3540,7 +3541,7 @@ def _continue_run_stream(
                     continue
                 run_response.status = RunStatus.error
                 # Add error event to list of events
-                run_error = create_run_error_event(run_response, error=str(e))
+                run_error = create_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_error_event(error=run_error, events=run_response.events)
 
                 # If the content is None, set it to the error message
@@ -4222,7 +4223,7 @@ async def _acontinue_run(
 
                 run_response.status = RunStatus.error
                 # Add error event to list of events
-                run_error = create_run_error_event(run_response, error=str(e))  # type: ignore
+                run_error = create_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))  # type: ignore
                 run_response.events = add_error_event(error=run_error, events=run_response.events)  # type: ignore
 
                 # If the content is None, set it to the error message
@@ -4708,7 +4709,7 @@ async def _acontinue_run_stream(
                 # Handle exceptions during async streaming
                 run_response.status = RunStatus.error
                 # Add error event to list of events
-                run_error = create_run_error_event(run_response, error=str(e))
+                run_error = create_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_error_event(error=run_error, events=run_response.events)
 
                 # If the content is None, set it to the error message

@@ -36,5 +36,31 @@ class PublicErrorsTest(unittest.TestCase):
         self.assertEqual(classify_run_error(provider_error(401)).code, "auth")
 
 
+class CarriedCodeTest(unittest.TestCase):
+    """A runtime error event carries the code classified from the original
+    exception; the text it also carries may no longer show the status."""
+
+    def test_the_carried_code_wins_over_the_reconstructed_text(self):
+        from openagent_core.core.public_errors import public_error_data, run_error_from_runtime
+
+        original = provider_error(503, "pool_unavailable", "Compute pool is unavailable: busy.")
+        data = public_error_data(original)
+        self.assertEqual(data, {"public_code": "provider_unavailable"})
+        self.assertEqual(run_error_from_runtime("Compute pool is unavailable: busy.", "ModelProviderError", data).code, "provider_unavailable")
+        # Without it, the same text is only generic.
+        self.assertEqual(run_error_from_runtime("Compute pool is unavailable: busy.", "ModelProviderError").code, "generic")
+        # A carried value outside the allowlist is ignored.
+        self.assertEqual(run_error_from_runtime("rate limit", None, {"public_code": "made_up"}).code, "rate_limit")
+
+    def test_the_runner_attaches_the_code_to_its_error_events(self):
+        import inspect
+        from openagent_core.core._runner.agent import _run as agent_run
+        from openagent_core.core._runner.team import _run as team_run
+        for module in (agent_run, team_run):
+            source = inspect.getsource(module)
+            self.assertNotIn("error_event(run_response, error=str(e))", source)
+            self.assertIn("additional_data=_public_error_data(e)", source)
+
+
 if __name__ == "__main__":
     unittest.main()
