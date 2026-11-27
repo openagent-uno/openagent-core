@@ -11,6 +11,17 @@ output.
    once on the same model after one second. Rate limits, context-window
    overflows and other 4xx errors are not retried here. A retry that emits
    output and then fails propagates like any mid-stream failure.
+   The retry is for a failure the server said nothing about. When the
+   server's answer carries retry guidance, it is followed and not added to:
+   `x-should-retry: false` (the request may already have run, its outcome is
+   unknown) is never repeated; a `Retry-After` is not retried again when the
+   model's own HTTP client already retries (`max_retries` present and not
+   0, as an SDK client with its default), since that client already waited
+   and repeated; otherwise the retry waits `Retry-After`, and one longer
+   than 30 seconds is not retried inside the turn. A request-count probe
+   with the OpenAI SDK against a refusing server: a 503 with `Retry-After`
+   went from 6 requests to 3 (the SDK's own retries), a 504 with
+   `x-should-retry: false` from 2 to 1, a bare 503 stays at 6.
 2. **In-place recovery** of known, deterministically repairable requests.
 3. **Credential-pool rotation** for rate-limited pooled credentials.
 4. **Configured fallback models** (`FallbackConfig`).

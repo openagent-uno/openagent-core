@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Iterator, List, Optional, Union
 
 from openagent_core.core.runtime_errors import ContextWindowExceededError, ModelAuthenticationError, ModelProviderError, ModelRateLimitError
-from openagent_core.models.credential_pool import retry_after_seconds, rotates_account
+from openagent_core.models.credential_pool import retry_after_seconds, rotates_account, server_says_retry
 from openagent_core.models.providers.base import Model
 from openagent_core.models.providers.response import ModelResponse, ModelResponseEvent
 from openagent_core.core._run_state.agent import RunOutputEvent
@@ -652,6 +652,34 @@ def call_model_stream_with_fallback(
 # default model has ``retries = 0`` and many agents configure no fallback.
 TRANSIENT_STREAM_RETRIES = 1
 TRANSIENT_STREAM_RETRY_DELAY_S = 1.0
+# A server's Retry-After longer than this is not waited for inside a turn.
+TRANSIENT_STREAM_RETRY_MAX_WAIT_S = 30.0
+_UNSET = object()
+
+
+def _transient_retry_delay(model: Model, error: ModelProviderError) -> Optional[float]:
+    """How long to wait before the one transient retry, or None for no retry.
+
+    The retry is for a blip the server said nothing about. When the server
+    answered with retry guidance it is followed, not added to:
+    - ``x-should-retry: false``: never repeated (the request may have run);
+    - ``Retry-After`` and a transport that already retries by itself (an SDK
+      client whose ``max_retries`` is not 0): the transport applied it, and
+      another round would repeat the same refused request again;
+    - ``Retry-After`` otherwise: waited for, up to
+      ``TRANSIENT_STREAM_RETRY_MAX_WAIT_S``; a longer one is not retried.
+    """
+    if server_says_retry(error) is False:
+        return None
+    hint = retry_after_seconds(error)
+    if hint is None:
+        return TRANSIENT_STREAM_RETRY_DELAY_S
+    transport_retries = getattr(model, "max_retries", _UNSET)
+    if transport_retries is not _UNSET and transport_retries != 0:
+        return None
+    if hint > TRANSIENT_STREAM_RETRY_MAX_WAIT_S:
+        return None
+    return max(TRANSIENT_STREAM_RETRY_DELAY_S, hint)
 
 
 def _is_transient_stream_error(error: ModelProviderError) -> bool:
@@ -691,12 +719,15 @@ async def acall_model_stream_with_fallback(
     # emits output and then fails propagates like any mid-stream failure.
     retries_left = TRANSIENT_STREAM_RETRIES
     while not any_event_emitted and retries_left > 0 and _is_transient_stream_error(primary_error):
+        delay = _transient_retry_delay(model, primary_error)
+        if delay is None:
+            break
         retries_left -= 1
         log_warning(
             f"Transient stream failure on model '{model.id}' before any output; "
-            f"retrying once: {primary_error}"
+            f"retrying once in {delay:g}s: {primary_error}"
         )
-        await asyncio.sleep(TRANSIENT_STREAM_RETRY_DELAY_S)
+        await asyncio.sleep(delay)
         try:
             async with aclosing(_initial_stream(model, fallback_config, kwargs)) as stream:
                 async for event in stream:

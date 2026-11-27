@@ -268,6 +268,30 @@ def retry_after_seconds(error: BaseException | None, *, now: float | None = None
     return None
 
 
+def server_says_retry(error: BaseException | None) -> bool | None:
+    """The server's ``x-should-retry`` for this failure: True, False or None.
+
+    ``x-should-retry: false`` is how an OpenAI-compatible server says a
+    request must not be repeated, for example because it may already have
+    run and its outcome is unknown. Walks the same exception chain as
+    :func:`retry_after_seconds`.
+    """
+    seen: set[int] = set()
+    for _ in range(_MAX_CHAIN):
+        if error is None or id(error) in seen:
+            return None
+        seen.add(id(error))
+        headers = getattr(getattr(error, "response", None), "headers", None)
+        if headers is not None:
+            raw = _header(headers, "x-should-retry")
+            if raw is not None:
+                value = raw.strip().lower()
+                if value in ("true", "false"):
+                    return value == "true"
+        error = getattr(error, "__cause__", None) or getattr(error, "__context__", None)
+    return None
+
+
 def rotates_account(error: BaseException) -> bool:
     """Whether another account of the same provider may succeed.
 
