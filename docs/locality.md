@@ -13,8 +13,11 @@ proxy to a remote vendor.
 
 ## Policy
 
-The host configures the dispatcher with `set_locality_policy(raw)`, where `raw`
-is the agent's `routing.locality` value:
+The host chooses the policy for a runtime with the environment variables
+`OPENAGENT_LOCALITY` (`any`, `local_only`, `prefer_local`) and
+`OPENAGENT_LOCALITY_RESERVES` (comma-separated runtime ids), read when the
+dispatcher is built, or at any time with `set_locality_policy(raw)`, where
+`raw` is `{"mode": …, "reserves": […]}`:
 
 | Mode | Roster and fallback chains |
 | --- | --- |

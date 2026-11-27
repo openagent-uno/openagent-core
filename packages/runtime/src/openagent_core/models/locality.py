@@ -29,6 +29,7 @@ from __future__ import annotations
 from copy import copy
 from typing import Any, Iterable
 
+from openagent_core.configuration import runtime_environment
 from openagent_core.core.logging import elog
 
 MODES = ("any", "local_only", "prefer_local")
@@ -52,6 +53,18 @@ def is_local_entry(entry: Any) -> bool:
 
 def outcome_unknown(error: BaseException) -> bool:
     return getattr(error, "code", None) == OUTCOME_UNKNOWN
+
+
+def policy_from_environment() -> "LocalityPolicy":
+    """The host's choice for this runtime: ``OPENAGENT_LOCALITY`` (any,
+    local_only, prefer_local) and ``OPENAGENT_LOCALITY_RESERVES`` (comma
+    separated runtime ids). Unset means ``any``."""
+    environment = runtime_environment()
+    mode = str(environment.get("OPENAGENT_LOCALITY") or "").strip()
+    if not mode:
+        return LocalityPolicy()
+    reserves = [item for item in str(environment.get("OPENAGENT_LOCALITY_RESERVES") or "").split(",") if item.strip()]
+    return LocalityPolicy({"mode": mode, "reserves": reserves})
 
 
 class LocalityPolicy:

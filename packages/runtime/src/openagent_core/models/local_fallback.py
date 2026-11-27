@@ -73,8 +73,8 @@ class LocalFallbackPolicy:
         self._previous_callback: Any = None
         # Where the agent's models may run (routing.locality); independent of
         # the standby lane above and applied after it.
-        from openagent_core.models.locality import LocalityPolicy
-        self.locality = LocalityPolicy()
+        from openagent_core.models.locality import policy_from_environment
+        self.locality = policy_from_environment()
 
     @property
     def configured(self) -> bool:

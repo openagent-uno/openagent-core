@@ -94,5 +94,19 @@ class SharedPolicyTest(unittest.TestCase):
         self.assertEqual([m.id for m in filtered.on_error], ["small-q4@" + "a" * 64])
 
 
+class EnvironmentTest(unittest.TestCase):
+    def test_the_host_chooses_the_policy_through_the_runtime_environment(self):
+        from unittest.mock import patch
+        from openagent_core.models import locality
+        with patch.object(locality, "runtime_environment", return_value={}):
+            self.assertEqual(locality.policy_from_environment().mode, "any")
+        with patch.object(locality, "runtime_environment", return_value={"OPENAGENT_LOCALITY": "local_only"}):
+            self.assertEqual(LocalFallbackPolicy().locality.mode, "local_only")
+        with patch.object(locality, "runtime_environment",
+                          return_value={"OPENAGENT_LOCALITY": "prefer_local", "OPENAGENT_LOCALITY_RESERVES": "other:medium, vendor:large"}):
+            policy = locality.policy_from_environment()
+            self.assertEqual((policy.mode, policy.reserves), ("prefer_local", ("other:medium", "vendor:large")))
+
+
 if __name__ == "__main__":
     unittest.main()
