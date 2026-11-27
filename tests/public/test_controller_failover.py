@@ -165,7 +165,18 @@ class ControllerFailover(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(moved["texts"][:2], ["quarterly figures", "once"])
         # Same computer, same placement continuing its own disk on its node.
         self.assertEqual((moved["allocation"], moved["machine"], moved["generation"]), (allocation, machine, generation))
-        receipt["host_lost"] = {"takeover_seconds": takeover, "token": second_token, "same_placement": True}
+        # The endpoint: the lease names the survivor, and the order that resumed
+        # the placement sent the node to the survivor, not to the lost host.
+        engine = sa.create_engine(self.url, poolclass=sa.pool.NullPool)
+        with engine.connect() as con:
+            endpoint = con.execute(sa.text("SELECT endpoint FROM oa_controller_lease")).scalar_one()
+        engine.dispose()
+        orders = [json.loads(line) for line in (self.root / "orders.jsonl").read_text().splitlines()]
+        self.assertEqual(endpoint, states[second]["endpoint"])
+        self.assertEqual(orders[-1]["controller"], states[second]["endpoint"])
+        self.assertNotEqual(orders[0]["controller"], orders[-1]["controller"])
+        receipt["host_lost"] = {"takeover_seconds": takeover, "token": second_token, "same_placement": True,
+                                "endpoint": "survivor", "order_controller": "survivor"}
 
         # 4. A third coordinator waits; the active one pauses (SIGSTOP) with its placement connected.
         self.launch("c")
