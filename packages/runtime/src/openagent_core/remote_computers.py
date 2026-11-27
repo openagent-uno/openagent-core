@@ -902,16 +902,16 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
         return {"outcome": "refused", "code": "no_disk"}
     for directory in (disk, fence, state):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # The takeover boundary on this node: the controller's token is recorded
-    # (or refused as stale) before anything is sent to that controller.
+    # A token below the recorded one is refused before connecting; a higher
+    # one is recorded (the takeover boundary) only once its controller was
+    # reached over the verified channel and welcomed this placement: an
+    # unreachable controller or a wrong certificate never moves the boundary.
     recipient, token = RecipientFence(fence), order.controller_token
-    try:
-        if token is not None:
-            await asyncio.to_thread(recipient.admit, token)
-        elif await asyncio.to_thread(recipient.current) > 0:
-            # Fenced once, never again without a token: no downgrade.
-            return {"outcome": "refused", "code": "controller_token_required"}
-    except StaleController:
+    recorded = await asyncio.to_thread(recipient.current)
+    if token is None and recorded > 0:
+        # Fenced once, never again without a token: no downgrade.
+        return {"outcome": "refused", "code": "controller_token_required"}
+    if token is not None and token < recorded:
         return {"outcome": "refused", "code": "stale_controller"}
     host_name, port = order.controller.rsplit(":", 1)
     if ssl is None:
@@ -929,7 +929,7 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
         writer.write((json.dumps({"type": "hello", "allocation": order.allocation, "machine": order.machine_id,
                                   "generation": order.generation, "attestation": attestation,
                                   "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation),
-                                  # This node's confirmation of the token it recorded.
+                                  # The token this node records once welcomed.
                                   "recipient_fencing": RECIPIENT_FENCING_CONTRACT, "fence": token})
                       + "\n").encode())
         try:
@@ -941,6 +941,11 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
             return {"outcome": "refused", "code": "tls_refused"}
         if welcome.get("type") != "welcome":
             return {"outcome": "refused", "code": welcome.get("code", "closed")}
+        if token is not None:
+            try:
+                await asyncio.to_thread(recipient.admit, token)
+            except StaleController:
+                return {"outcome": "refused", "code": "stale_controller"}
         if welcome.get("archive"):
             await asyncio.to_thread(restore_archive, base64.b64decode(welcome["archive"]), welcome["restore"], disk)
         # This node's own fence: one writer process for this placement's disk.

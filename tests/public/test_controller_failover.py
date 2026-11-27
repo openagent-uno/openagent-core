@@ -355,3 +355,45 @@ class ControllerFailover(unittest.IsolatedAsyncioTestCase):
         if out:
             Path(out).write_text(json.dumps(receipt, indent=1))
         self.assertEqual(resumed.get("status"), "success", resumed)
+
+    async def test_a_completed_effect_whose_answer_was_lost_is_found_by_its_key(self):
+        receipt = {}
+        self.launch("a"), self.launch("b")
+        await self.ready("a", "b")
+        winners, states = await self.active_among(["a", "b"])
+        old, new = winners[0], ("b" if winners[0] == "a" else "a")
+        self.assertEqual(await self.ask(old, {"op": "setup"}), {"ok": True})
+        first = await self.ask(old, {"op": "turn", "steps": [["write_file", {"path": "kept.txt", "content": "kept"}]]})
+        self.assertEqual(first.get("status"), "success", first)
+        # The node completes the effect; the controller dies before its answer.
+        await self.ask(old, {"op": "turn_async", "steps": [["shell_exec", {"command": "printf done >> done.txt # KILL_AFTER_SEND"}]]})
+        self.coordinators[old].wait(30)
+        key = next(call["key"] for call in self.calls(old) if "KILL_AFTER_SEND" in json.dumps(call["args"]))
+        winners, states = await self.active_among([new], seconds=TTL * 4)
+        self.assertEqual(self.disk("done.txt"), ["done"])
+        known = await self.ask(new, {"op": "outcome", "key": key})
+        self.assertEqual(known.get("state"), "done", known)
+        replayed = await self.ask(new, {"op": "replay_call", "key": key, "command": "printf done >> done.txt # KILL_AFTER_SEND"})
+        self.assertEqual(self.disk("done.txt"), ["done"], replayed)
+        # The node restarts normally; the record and its ledger stay.
+        await self.nodes.send("node-a", {"op": "stop", "machine": first["machine"]})
+        for _ in range(100):
+            if self.nodes.outcomes("node-a") and self.nodes.outcomes("node-a")[-1].get("outcome") == "stopped":
+                break
+            await asyncio.sleep(0.05)
+        self.nodes.processes["node-a"].terminate()
+        self.nodes.processes["node-a"].wait(10)
+        self.nodes.boot("node-a")
+        self.nodes_file()
+        after = await self.ask(new, {"op": "outcome", "key": key}, timeout=90)
+        self.assertEqual((after.get("state"), after.get("ledger")), ("done", known["ledger"]), after)
+        await self.ask(new, {"op": "replay_call", "key": key, "command": "printf done >> done.txt # KILL_AFTER_SEND"})
+        self.assertEqual(self.disk("done.txt"), ["done"])
+        never = await self.ask(new, {"op": "outcome", "key": "oa1-" + "0" * 64})
+        self.assertEqual((never.get("state"), never.get("ledger")), ("absent", known["ledger"]))
+        receipt["lost_answer"] = {"effect": "done once", "outcome_after_takeover": known["state"], "replay": "not executed again",
+                                  "outcome_after_node_restart": after["state"], "same_ledger": True,
+                                  "absent_is_qualified": {"ledger": True, "retained_since": never.get("retained_since") is not None}}
+        out = os.environ.get("OPENAGENT_TEST_LOST_ANSWER_RECEIPT")
+        if out:
+            Path(out).write_text(json.dumps(receipt, indent=1))

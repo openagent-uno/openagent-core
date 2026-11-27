@@ -94,6 +94,12 @@ def inject_faults(home: Path):
             if "PAUSE_BEFORE_SEND" in json.dumps(body.get("args")):
                 (home / "paused").write_text("1")
                 os.kill(os.getpid(), signal.SIGSTOP)
+            if "KILL_AFTER_SEND" in json.dumps(body.get("args")) and not body.get("replay"):
+                # Delivered; the node runs it; this controller dies before its answer.
+                sending = asyncio.ensure_future(original(self, body))
+                await asyncio.sleep(1.0)
+                os.kill(os.getpid(), signal.SIGKILL)
+                return await sending
         return await original(self, body)
 
     _guest_channel.GuestChannel.request = request
@@ -185,7 +191,7 @@ async def main(home: Path, config: dict):
                 answer = await bound_rpc({"type": "outcome", "idempotency_key": request["key"]})
             elif op == "replay_call":
                 body = {"type": "call", "server": "shell", "tool": "shell_exec", "args": {"command": request["command"]},
-                        "idempotency_key": request["key"]}
+                        "idempotency_key": request["key"], "replay": True}
                 answer = {"result": await bound_rpc(body)}
             elif op == "broker_write":
                 await broker.provision(alice, desk)

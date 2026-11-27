@@ -70,6 +70,11 @@ class IdempotencyLedger:
                 )
                 """
             )
+            # The ledger's own identity: a lookup answer names the ledger and
+            # the time from which it still holds every record, so `absent`
+            # can be read for what it is.
+            conn.execute("CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK (id = 1), ledger_id TEXT NOT NULL, created_at REAL NOT NULL)")
+            conn.execute("INSERT OR IGNORE INTO ledger (id, ledger_id, created_at) VALUES (1, ?, ?)", (uuid.uuid4().hex, time.time()))
 
     @staticmethod
     def fingerprint(server: str, tool: str, args: dict[str, Any]) -> str:
@@ -206,10 +211,17 @@ class IdempotencyLedger:
     async def lookup(self, principal: str, key: str) -> dict[str, Any]:
         """What this ledger knows of one key, without claiming or changing it.
 
-        ``absent``: never claimed here (or expired); ``executing``: claimed and
-        its owner still renews it; ``done`` with its recorded result;
-        ``indeterminate``: it may have run and its result is unknown (marked
-        so, or its owner stopped renewing). Nothing is executed again."""
+        ``absent``: no record here; ``executing``: claimed and its owner
+        still renews it; ``done`` with its recorded result; ``indeterminate``:
+        it may have run and its result is unknown (marked so, or its owner
+        stopped renewing). Nothing is executed again.
+
+        Every answer carries ``ledger`` (this ledger's identity) and
+        ``retained_since``: from then on every completed record is still
+        held. ``absent`` means the key was never claimed by this ledger only
+        for a call sent to the same ledger identity after ``retained_since``;
+        a call sent earlier, to another ledger (a replaced disk), or a call
+        the host did not record (not mutating, no key) stays unknown."""
         return await asyncio.to_thread(self._lookup_sync, principal, key)
 
     def _lookup_sync(self, principal: str, key: str) -> dict[str, Any]:
@@ -219,13 +231,15 @@ class IdempotencyLedger:
                 "SELECT state, result_json, lease_until, expires_at FROM idempotency WHERE principal=? AND idem_key=?",
                 (principal, key),
             ).fetchone()
+            ledger = conn.execute("SELECT ledger_id, created_at FROM ledger WHERE id = 1").fetchone()
+        known = {"ledger": ledger["ledger_id"], "retained_since": round(max(float(ledger["created_at"]), now - self.result_ttl_seconds), 3)}
         if row is None or (row["state"] == "done" and float(row["expires_at"]) <= now):
-            return {"state": "absent"}
+            return {"state": "absent", **known}
         if row["state"] == "done":
-            return {"state": "done", "result": json.loads(row["result_json"]) if row["result_json"] else None}
+            return {"state": "done", "result": json.loads(row["result_json"]) if row["result_json"] else None, **known}
         if row["state"] == "executing" and float(row["lease_until"] or 0) > now:
-            return {"state": "executing"}
-        return {"state": "indeterminate"}
+            return {"state": "executing", **known}
+        return {"state": "indeterminate", **known}
 
     async def renew(self, principal: str, key: str) -> bool:
         return await asyncio.to_thread(self._renew_sync, principal, key)

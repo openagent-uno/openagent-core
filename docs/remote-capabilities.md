@@ -905,9 +905,14 @@ deliver it. The node therefore enforces the controller's lease token itself
   the field when there is no token, so orders of a controller without an
   authority stay readable by earlier nodes; `from_wire()` ignores fields of
   later releases.
-- **Persisted on the node, then confirmed.** `serve_placement` records the
-  token in the placement's `RecipientFence` (an exclusive file lock; written,
-  synced and renamed) before it connects. Its hello confirms it
+- **Persisted on the node once its controller is proven.** `serve_placement`
+  refuses a token below the recorded one before connecting. It records a
+  higher one in the placement's `RecipientFence` (an exclusive file lock;
+  written, synced and renamed) only after the verified channel to that
+  controller opened and the controller welcomed the placement, and before
+  the node serves anything. An unreachable controller or a certificate the
+  node does not trust leaves the recorded token, and so the earlier
+  controller, as it was. Its hello carries the token it is about to record
   (`recipient_fencing`, `fence`). A controller with an authority refuses a
   node that does not confirm its token (`recipient_fencing_unsupported`,
   `fence_unconfirmed`), and the placement is not used.
@@ -930,6 +935,12 @@ deliver it. The node therefore enforces the controller's lease token itself
     node knows: `absent`, `executing`, `done` with its result, or
     `indeterminate` (it may have run). Nothing is executed again
     automatically.
+  - Every answer names the ledger (`ledger`) and `retained_since`, the time
+    from which it holds every completed record (24 hours by default).
+    `absent` proves a call was never admitted only if it was sent to the
+    same ledger after `retained_since`. A call sent earlier, to a replaced
+    ledger, or one the host does not record (no key, not mutating) stays
+    unknown.
 - **Restart of a node.** The record survives it. A replayed order of an
   earlier controller is refused, and the current controller resumes the
   same placement. A node process that died without stopping its placement

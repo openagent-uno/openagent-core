@@ -143,9 +143,10 @@ class NodeRefusesSupersededControllers(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(controller.connected.wait(), 10)
         hello = controller.hellos[0]
         self.assertEqual((hello["recipient_fencing"], hello["fence"]), (RECIPIENT_FENCING_CONTRACT, 5))
-        self.assertEqual(RecipientFence(self.placement() / "fence").current(), 5)  # recorded before the hello
         await controller.queue.put({"id": "c1", "type": "catalog", "fence": 5})
         self.assertTrue((await controller.answer("c1"))["ok"])
+        # Recorded once the controller welcomed it, before the node served anything.
+        self.assertEqual(RecipientFence(self.placement() / "fence").current(), 5)
         await controller.queue.put({"id": "w1", "type": "call", "server": "shell", "tool": "shell_exec", "principal": "p",
                                     "args": {"command": "printf ok >> effect.txt"}, "fence": 5, "idempotency_key": "k-1"})
         self.assertTrue((await controller.answer("w1"))["ok"])
@@ -199,7 +200,7 @@ class NodeRefusesSupersededControllers(unittest.IsolatedAsyncioTestCase):
         known = await controller.answer("o")
         self.assertEqual(known["result"]["state"], "done")
         await controller.queue.put({"id": "u", "type": "outcome", "principal": "p", "idempotency_key": "oa1-never", "fence": 1})
-        self.assertEqual((await controller.answer("u"))["result"], {"state": "absent"})
+        self.assertEqual((await controller.answer("u"))["result"]["state"], "absent")
         await controller.queue.put(None)
         await asyncio.wait_for(serving, 15)
         controller.server.close()
@@ -259,3 +260,64 @@ class MixedVersions(unittest.IsolatedAsyncioTestCase):
         finally:
             await machines.close()
             engine.dispose()
+
+
+@unittest.skipUnless(PROVIDERS, "Requires the capability host with the filesystem and shell providers")
+class AnUnservableControllerNeverMovesTheBoundary(unittest.IsolatedAsyncioTestCase):
+    """An order of a higher token whose controller cannot be reached, or does not
+    prove itself, is not a takeover: the recorded token stays."""
+
+    async def asyncSetUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.fence = self.home / "placements" / hashlib.sha256(b"alloc").hexdigest()[:32] / "machine-1-1" / "fence"
+        RecipientFence(self.fence).admit(5)
+
+    def order(self, controller, token):
+        return PlacementOrder("alloc", "machine-1", 1, controller, "s" * 64, resume=True, controller_token=token).to_wire()
+
+    async def test_an_unreachable_controller(self):
+        import socket
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]  # closed again: nothing listens there
+        (self.fence.parent / "disk").mkdir(mode=0o700, exist_ok=True)
+        outcome = await serve_placement(self.order(f"127.0.0.1:{port}", 9), self.home, build_host, plaintext=True)
+        self.assertEqual(outcome["outcome"], "refused")
+        self.assertEqual(RecipientFence(self.fence).current(), 5)
+
+    async def test_a_controller_with_a_certificate_the_node_does_not_trust(self):
+        import ssl
+
+        from test_remote_computers import controller_context, issue
+
+        pki = self.home / "pki"
+        pki.mkdir(mode=0o700)
+        trusted, foreign = issue(pki, "trusted", None), issue(pki, "foreign", None)
+        controller_identity = issue(pki, "controller", foreign, server=True, hosts=("127.0.0.1",))
+        node_identity = issue(pki, "node", trusted)
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0,
+                                            ssl=controller_context(foreign["crt_path"], controller_identity))
+        port = server.sockets[0].getsockname()[1]
+        context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=trusted["crt_path"])
+        context.load_cert_chain(node_identity["crt_path"], node_identity["key_path"])
+        (self.fence.parent / "disk").mkdir(mode=0o700, exist_ok=True)
+        outcome = await serve_placement(self.order(f"127.0.0.1:{port}", 9), self.home, build_host, ssl=context)
+        self.assertEqual(outcome, {"outcome": "refused", "code": "tls_refused"})
+        self.assertEqual(RecipientFence(self.fence).current(), 5)
+        server.close()
+
+
+class LedgerAnswersNameTheirLedger(unittest.IsolatedAsyncioTestCase):
+    async def test_absent_is_qualified_and_records_survive_a_restart(self):
+        from openagent_capability_host.idempotency import IdempotencyLedger
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        ledger = IdempotencyLedger(root / "ledger.db")
+        absent = await ledger.lookup("p", "never")
+        self.assertEqual(absent["state"], "absent")
+        self.assertTrue(absent["ledger"] and absent["retained_since"] > 0)
+        again = IdempotencyLedger(root / "ledger.db")  # the host restarted
+        self.assertEqual((await again.lookup("p", "never"))["ledger"], absent["ledger"])
+        replaced = IdempotencyLedger(root / "other.db")  # a replaced disk: another ledger
+        self.assertNotEqual((await replaced.lookup("p", "never"))["ledger"], absent["ledger"])
