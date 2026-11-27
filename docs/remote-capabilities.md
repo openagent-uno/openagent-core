@@ -779,10 +779,67 @@ volume in `SealedVolumes` next to the controller:
   after the previous process released the volume and recorded a clean stop;
   a writer that ended without `stop()` on the same boot is not resumed.
 - A placement lost without sealing (a crashed, powered-off or partitioned
-  node) cannot be proven stopped: `exclude` raises, the transfer stays in
-  `fencing` and the computer stays closed. Its node keeps its unsealed disk.
-  Recovering it needs isolation of that node or an explicit operator
-  decision outside this contract.
+  node, or one that does not answer the seal within `seal_seconds`) cannot be
+  proven stopped. Without a fencing provider and a reliable policy, `exclude`
+  raises, the transfer stays in `fencing` and the computer stays closed. Its
+  node keeps its unsealed disk.
+- With `RemoteComputers(..., fencing=provider, fencing_policy=policy)` the
+  move follows the exclusion contract of `openagent_core.computer_fencing`
+  (see "Excluding a lost placement" below). The proof is verified before the
+  volume record retires the lost writer: it raises the generation floor and
+  records the transfer as `fenced` with the proof's digest. The computer
+  resumes from its last seal; the lost writer's later writes are abandoned,
+  which is why `last-seal` requires an operator's acceptance in the proof.
+  Remote placements keep only their own disks, so their policy must be
+  `last-seal`. Releasing the lost node (`dispatcher.stop`) is best effort and
+  bounded in time.
+
+#### Excluding a lost placement
+
+`openagent_core.computer_fencing` is the public contract a host uses to prove
+that a lost writer is excluded before its computer moves. OpenAgent never
+infers exclusion.
+
+- **`FencingPolicy(requires, continuity, window_seconds)`.** The host declares
+  one policy per topology:
+  - `requires` lists the dimensions to prove (`storage`, `network`,
+    `credentials`, `power`); `requires=None` means the topology has no
+    reliable fencing and is never promoted;
+  - `continuity` is `shared-volume` (the same volume is reattached) or
+    `last-seal`.
+- **`FenceChallenge`.** OpenAgent issues it, bound to the allocation, the
+  transfer, the lost machine and generation, the storage epoch and a fresh
+  nonce. `SealedVolumes` keeps it with the transfer, so retries present the
+  same challenge.
+- **`FencingProvider.fence(challenge)`.** The host acts through its own
+  authorities and returns an `ExclusionProof`. Each `FenceEvidence` names its
+  dimension, its mechanism, when it was observed and the digest of what it
+  retained.
+- **`verify_exclusion`.** It refuses, with a stable code:
+  - a proof that does not answer that exact challenge (`unbound`);
+  - an expired challenge (`expired`) or evidence observed outside the window
+    (`stale`);
+  - a missing dimension (`incomplete`);
+  - any observation that is true of a healthy partitioned writer too: a
+    bound volume or claim, a timeout, a missed heartbeat, an expired lease, a
+    lost connection (`not_exclusion`);
+  - a `last-seal` proof without an operator named in `accepted_loss_by`
+    (`loss_unaccepted`).
+
+A refused proof leaves the transfer in `fencing` and the computer closed;
+the host may answer again within the same challenge.
+
+`tests/public/test_computer_fencing.py` covers every refusal and runs two
+node processes behind a controlled local fencing backend: a TCP proxy per
+node that the backend closes (network) and a revocation list the host's
+`authenticate` honours (credentials). A node is partitioned with SIGSTOP
+while it holds unsealed writes. The move is proven; the computer resumes on
+the other node from its last seal; the partitioned node, running again,
+reaches the computer through no managed path (proxy closed, credentials
+revoked, order retired); its old lease grants no tool. Stale, unbound and
+timeout-only proofs keep the computer closed, and so does a topology
+without fencing. The backend is simulated: this is not storage fencing on
+real hardware.
 
 A dispatcher may also implement `authenticate(order, attestation)`: the
 node presents in its hello whatever its host gave it with the order (for

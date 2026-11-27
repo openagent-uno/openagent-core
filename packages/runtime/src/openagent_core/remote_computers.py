@@ -71,6 +71,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from ._guest_channel import GuestChannel
 from ._guest_transport import GuestTransport
 from .capabilities import CapabilityUnavailable
+from .computer_fencing import FenceChallenge, FenceRefused, FencingPolicy, FencingProvider, verify_exclusion
 from .computer_tasks import ComputerConnection, ComputerExclusion
 
 # One frame carries a whole archive in this reference transport.
@@ -273,7 +274,7 @@ class SealedVolumes:
         with self._record(allocation) as (record, save):
             known = record["transfers"].get(transfer.transfer_id)
             if known is not None:
-                return ComputerExclusion("stopped", known["sha256"], epoch=known["epoch"])
+                return ComputerExclusion(known.get("kind", "stopped"), known["sha256"], epoch=known["epoch"])
             source = transfer.source_machine
             sealed = [sha for sha, row in record["archives"].items()
                       if row["machine"] == source and (transfer.source_generation is None or row["generation"] == transfer.source_generation)]
@@ -282,6 +283,47 @@ class SealedVolumes:
             record["transfers"][transfer.transfer_id] = {"sha256": record["latest"], "epoch": record["epoch"]}
             save()
             return ComputerExclusion("stopped", record["latest"], epoch=record["epoch"])
+
+    def challenge(self, allocation, transfer, policy: FencingPolicy) -> FenceChallenge:
+        """The fencing challenge of this transfer's lost writer, kept with the record."""
+        with self._record(allocation) as (record, save):
+            if record["revoked"]:
+                raise VolumeRefused("revoked", "The computer was revoked")
+            fences = record.setdefault("fences", {})
+            known = fences.get(transfer.transfer_id)
+            if known is not None:
+                challenge = FenceChallenge.from_wire(known)
+                if challenge.machine == transfer.source_machine and time.time() <= challenge.expires_at:
+                    return challenge
+            writer = record["writer"]
+            generation = transfer.source_generation if transfer.source_generation is not None else (writer or {}).get("generation")
+            if writer is None or writer["machine"] != transfer.source_machine or writer["generation"] != generation:
+                raise VolumeRefused("not_writer", "Only the volume's writer of record can be fenced")
+            challenge = FenceChallenge.issue(policy, allocation=allocation, transfer_id=transfer.transfer_id,
+                                             machine=transfer.source_machine, generation=generation, epoch=record["epoch"])
+            fences[transfer.transfer_id] = challenge.to_wire()
+            save()
+            return challenge
+
+    def fence(self, allocation, transfer, challenge: FenceChallenge, digest: str) -> ComputerExclusion:
+        """Retire the excluded writer after a verified proof; the same transfer returns the same exclusion."""
+        with self._record(allocation) as (record, save):
+            known = record["transfers"].get(transfer.transfer_id)
+            if known is not None:
+                return ComputerExclusion(known.get("kind", "stopped"), known["sha256"], epoch=known["epoch"])
+            stored = record.get("fences", {}).get(transfer.transfer_id)
+            if stored is None or stored["nonce"] != challenge.nonce:
+                raise VolumeRefused("unknown_challenge", "The proof answers a challenge this record did not issue")
+            if record["writer"] != {"machine": challenge.machine, "generation": challenge.generation}:
+                raise VolumeRefused("not_writer", "The writer of record changed since the challenge")
+            record["retired"] = sorted({*record["retired"], challenge.machine})
+            record["writer"] = None
+            record["admitted"] = None
+            record["floor"] = max(record["floor"], challenge.generation)
+            record["transfers"][transfer.transfer_id] = {"sha256": digest, "epoch": record["epoch"], "kind": "fenced",
+                                                         "continuity": challenge.continuity, "resumesFrom": record["latest"]}
+            save()
+            return ComputerExclusion("fenced", digest, epoch=record["epoch"])
 
     def admit(self, allocation, transfer, machine) -> None:
         with self._record(allocation) as (record, save):
@@ -359,7 +401,8 @@ class RemoteComputers(GuestTransport):
     """
 
     def __init__(self, home, dispatcher: PlacementDispatcher, *, listen=("127.0.0.1", 0), advertise=None,
-                 lease_seconds=60, connect_seconds=60, seal_seconds=60, ssl=None, plaintext=False):
+                 lease_seconds=60, connect_seconds=60, seal_seconds=60, ssl=None, plaintext=False,
+                 fencing: FencingProvider | None = None, fencing_policy: FencingPolicy | None = None):
         self.home = Path(home).resolve(strict=True)
         if self.home.stat().st_uid != os.getuid() or self.home.stat().st_mode & 0o077:
             raise PermissionError("Remote computers require a private operator-owned directory")
@@ -371,6 +414,9 @@ class RemoteComputers(GuestTransport):
         elif not isinstance(ssl, _ssl.SSLContext) or ssl.verify_mode != _ssl.CERT_REQUIRED:
             raise ValueError("The controller's TLS context must require the node's certificate")
         self.ssl = ssl
+        if fencing_policy is not None and fencing_policy.reliable and fencing_policy.continuity != "last-seal":
+            raise ValueError("Remote placements keep only their own disks: they resume from the last seal")
+        self.fencing, self.fencing_policy = fencing, fencing_policy
         self.dispatcher, self.listen, self.advertise = dispatcher, listen, advertise
         self.lease_seconds, self.connect_seconds, self.seal_seconds = lease_seconds, connect_seconds, seal_seconds
         self.volumes = SealedVolumes(self.home / "volumes")
@@ -461,10 +507,14 @@ class RemoteComputers(GuestTransport):
             return proof
         machine = self._machines.get(transfer.source_machine)
         if machine is None or not machine.alive:
-            raise CapabilityUnavailable(
-                "The previous placement cannot be proven stopped: it did not seal its volume")
-        async with asyncio.timeout(self.seal_seconds):
-            sealed = await machine.channel.request({"type": "seal"})
+            return await self._fence(allocation, transfer)
+        try:
+            async with asyncio.timeout(self.seal_seconds):
+                sealed = await machine.channel.request({"type": "seal"})
+        except (TimeoutError, CapabilityUnavailable, ConnectionError):
+            # Connected but not answering (partitioned or hung): not proven stopped.
+            machine.channel.proc.kill()
+            return await self._fence(allocation, transfer)
         data = base64.b64decode(sealed["archive"], validate=True)
         await asyncio.to_thread(self.volumes.seal, allocation.key, transfer.source_machine, machine.generation,
                                 data, sealed["sha256"])
@@ -476,6 +526,28 @@ class RemoteComputers(GuestTransport):
         if proof is None:
             raise CapabilityUnavailable("The previous placement's seal was not recorded")
         return proof
+
+    async def _fence(self, allocation, transfer):
+        """A lost writer: only a verified exclusion proof lets the computer move."""
+        if self.fencing is None or self.fencing_policy is None or not self.fencing_policy.reliable:
+            raise CapabilityUnavailable(
+                "The previous placement cannot be proven stopped: it did not seal its volume and this topology has no reliable fencing")
+        challenge = await asyncio.to_thread(self.volumes.challenge, allocation.key, transfer, self.fencing_policy)
+        proof = await self.fencing.fence(challenge)
+        try:
+            digest = verify_exclusion(challenge, proof)
+        except FenceRefused as exc:
+            self.refusals.append({"code": "fence_" + exc.code, "machine": challenge.machine, "generation": challenge.generation})
+            raise
+        lost = self._machines.pop(transfer.source_machine, None)
+        if lost is not None:
+            lost.channel.proc.kill()
+        exclusion = await asyncio.to_thread(self.volumes.fence, allocation.key, transfer, challenge, digest)
+        # Releasing the lost node's resources is best effort: it may never answer.
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(self.seal_seconds):
+                await self.dispatcher.stop(allocation.key, transfer.source_machine)
+        return exclusion
 
     async def fence(self, allocation):
         await asyncio.to_thread(self.volumes.revoke, allocation.key)
