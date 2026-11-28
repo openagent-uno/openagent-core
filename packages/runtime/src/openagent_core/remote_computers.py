@@ -171,6 +171,14 @@ RECOVERABILITY_CONTRACT = 1
 # it to know whether idle computers release their nodes.
 IDLE_SEAL_CONTRACT = 1
 
+# Version of the streamed archive contract: 1 means a node seals on
+# `{"type": "seal", "stream": true}` into an archive file of any size and
+# serves it in bounded pieces (`chunk`), and restores from pieces sent after
+# its welcome; the controller writes pieces to its store resumably. A disk
+# larger than MAX_ARCHIVE then leaves its node: a move or a drain carries it.
+ARCHIVE_STREAM_CONTRACT = 1
+STREAM_CHUNK = 1024 * 1024
+
 
 class StaleController(CapabilityUnavailable):
     code = "stale_controller"
@@ -286,7 +294,12 @@ def archive_directory(directory: Path) -> bytes:
     if disk_bytes(directory, stop_above=MAX_ARCHIVE) > MAX_ARCHIVE:
         raise ArchiveTooLarge("The computer's disk exceeds this transport's archive limit")
     buffer = _BoundedBuffer(MAX_ARCHIVE)
-    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+    _write_archive(directory, buffer)
+    return buffer.getvalue()
+
+
+def _write_archive(directory: Path, fileobj) -> None:
+    with tarfile.open(fileobj=fileobj, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for path in sorted(Path(directory).rglob("*")):
             if path.is_symlink() or not (path.is_file() or path.is_dir()):
                 continue
@@ -300,7 +313,38 @@ def archive_directory(directory: Path) -> bytes:
                     archive.addfile(info, stream)
             else:
                 archive.addfile(info)
-    return buffer.getvalue()
+
+
+def archive_directory_to(directory: Path, target: Path) -> tuple[str, int]:
+    """The same deterministic archive, written to a file of any size: (sha256, bytes).
+
+    The same disk gives the same bytes, so an interrupted transfer resumes
+    where it stopped."""
+    target = Path(target)
+    with target.open("wb") as stream:
+        _write_archive(directory, stream)
+    digest, size = hashlib.sha256(), 0
+    with target.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def restore_archive_file(path: Path, sha256: str, directory: Path) -> None:
+    """Restore a disk from an archive file, read as a stream."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != sha256:
+        raise ValueError("The archive does not match its digest")
+    directory = Path(directory)
+    with Path(path).open("rb") as stream, tarfile.open(fileobj=stream, mode="r") as archive:
+        for member in archive.getmembers():
+            if not (member.isfile() or member.isdir()) or member.name.startswith("/") or ".." in Path(member.name).parts:
+                raise ValueError("The archive holds an entry outside the disk")
+        archive.extractall(directory, filter="data")
 
 
 def restore_archive(data: bytes, sha256: str, directory: Path) -> None:
@@ -369,6 +413,8 @@ class SealedVolumes:
                 # restarted from an older archive, never at another generation.
                 if writer["generation"] != generation:
                     raise VolumeRefused("stale_generation", "This placement continues at its own generation")
+                if record.pop("parked", None) is not None:
+                    save()
                 return None
             if record["latest"] is not None and not self.archives.has_archive(allocation, record["latest"]):
                 # The decisions say which archive the computer continues from;
@@ -377,7 +423,7 @@ class SealedVolumes:
             if record["latest"] is not None:
                 # Intact before anyone is admitted: a damaged archive leaves
                 # no writer behind, so the computer starts once it is repaired.
-                self.read(allocation, record["latest"])
+                self.check(allocation, record["latest"])
             record["writer"] = {"machine": machine, "generation": generation}
             record["admitted"] = machine
             record["floor"] = max(record["floor"], generation - 1)
@@ -431,6 +477,56 @@ class SealedVolumes:
             save()
             return sha256
 
+    @property
+    def streams(self) -> bool:
+        """Whether the archive store takes archives in bounded, resumable pieces."""
+        return callable(getattr(self.archives, "append_archive", None))
+
+    def park(self, allocation, machine, generation) -> None:
+        """Record that the live writer stopped on its own disk (too large to carry)."""
+        with self._record(allocation) as (record, save):
+            if record["writer"] != {"machine": machine, "generation": generation}:
+                raise VolumeRefused("not_writer", "Only the live writer may be parked")
+            record["parked"] = {"machine": machine, "generation": generation, "at": round(time.time(), 3)}
+            save()
+
+    def seal_streamed(self, allocation, machine, generation, sha256: str, *, retire: bool = True) -> str:
+        """Make an archive already received in pieces (and committed) canonical, as seal does."""
+        if not self.archives.has_archive(allocation, sha256):
+            raise VolumeRefused("volume_unavailable", "The streamed archive was not committed")
+        with self._record(allocation) as (record, save):
+            if record["writer"] != {"machine": machine, "generation": generation}:
+                raise VolumeRefused("not_writer", "Only the live writer may seal the computer")
+            record["archives"][sha256] = {"machine": machine, "generation": generation, "at": round(time.time(), 3), "streamed": True,
+                                          **({} if retire else {"suspended": True})}
+            record["latest"] = sha256
+            if retire:
+                record["retired"] = sorted({*record["retired"], machine})
+            record["writer"] = None
+            record["admitted"] = None
+            record.pop("parked", None)
+            record["floor"] = max(record["floor"], generation)
+            save()
+            return sha256
+
+    def check(self, allocation, sha256) -> int:
+        """The archive's size once its bytes are read and match their digest (bounded memory)."""
+        from .controller_store import VolumeUnavailable
+
+        if not self.streams:
+            return len(self.read(allocation, sha256))
+        digest, size = hashlib.sha256(), 0
+        try:
+            with self.archives.open_archive(allocation, sha256) as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+        except VolumeUnavailable as exc:
+            raise VolumeRefused("volume_unavailable", str(exc)) from None
+        if digest.hexdigest() != sha256:
+            raise VolumeRefused("corrupt", "A sealed archive no longer matches its digest")
+        return size
+
     def read(self, allocation, sha256) -> bytes:
         from .controller_store import VolumeUnavailable
 
@@ -472,7 +568,7 @@ class SealedVolumes:
         entry = record["archives"].get(latest, {})
         report.update(sealedAt=entry.get("at"), generation=entry.get("generation"), suspended=bool(entry.get("suspended")))
         try:
-            data = self.read(allocation, latest)
+            size = self.check(allocation, latest)
         except VolumeRefused as exc:
             report.update(state="corrupt" if exc.code == "corrupt" else "missing", recoverable=False, reason=exc.code,
                           writesSinceSealOnNode=writer is not None)
@@ -481,12 +577,15 @@ class SealedVolumes:
             report.update(state="missing", recoverable=False, reason="store_unreachable", writesSinceSealOnNode=writer is not None)
             return report
         try:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
-                members = archive.getmembers()
+            # Listed as a stream: a large archive is never held in memory.
+            with (self.archives.open_archive(allocation, latest) if self.streams
+                  else contextlib.nullcontext(io.BytesIO(self.read(allocation, latest)))) as stream:
+                with tarfile.open(fileobj=stream, mode="r|*") as archive:
+                    entries = sum(1 for _ in archive)
         except (tarfile.TarError, OSError, EOFError):
-            report.update(state="unreadable", recoverable=False, bytes=len(data), writesSinceSealOnNode=writer is not None)
+            report.update(state="unreadable", recoverable=False, bytes=size, writesSinceSealOnNode=writer is not None)
             return report
-        report.update(state="verified", bytes=len(data), entries=len(members), recoverable=writer is None and not report["revoked"],
+        report.update(state="verified", bytes=size, entries=entries, recoverable=writer is None and not report["revoked"],
                       writesSinceSealOnNode=writer is not None)
         return report
 
@@ -617,6 +716,8 @@ class _Machine:
         self.confirmed = time.monotonic()
         # Whether its node seals only when idle (`IDLE_SEAL_CONTRACT`).
         self.idle_seal = False
+        # Whether its node seals and restores archives in pieces.
+        self.archive_stream = False
 
     @property
     def alive(self):
@@ -654,6 +755,8 @@ class RemoteComputers(GuestTransport):
         self._idler = None
         # What the idle release did, for the host's view and its tests.
         self.releases = collections.deque(maxlen=256)
+        # Streamed archive transfers (where each began), for the host's view.
+        self.transfers = collections.deque(maxlen=256)
         self._watch = None
         if ssl is None:
             if not plaintext or not _loopback(listen[0]):
@@ -829,6 +932,7 @@ class RemoteComputers(GuestTransport):
             # Too large to carry: the node ended the placement and kept its
             # disk. The writer stays recorded, so the computer resumes on
             # that node, exclusively, at the same generation.
+            await asyncio.to_thread(self.volumes.park, key, machine_id, machine.generation)
             machine.channel.proc.kill()
             await asyncio.gather(machine.channel.reader, return_exceptions=True)
             with contextlib.suppress(Exception):
@@ -939,18 +1043,41 @@ class RemoteComputers(GuestTransport):
         if proof is not None:
             return proof
         machine = self._machines.get(transfer.source_machine)
+        resumed_parked = False
+        if (machine is None or not machine.alive) and self.volumes.streams:
+            # Suspended on its own node (parked) or disconnected: its writes
+            # are only there. Its node is asked to resume it, to be evacuated.
+            state = await asyncio.to_thread(self.volumes.state, allocation.key)
+            parked = state.get("parked") or {}
+            if (state["writer"] or {}).get("machine") == transfer.source_machine and parked.get("machine") == transfer.source_machine:
+                with contextlib.suppress(CapabilityUnavailable):
+                    async with self._opening:
+                        machine = await self._open(allocation, transfer.source_machine, None)
+                    resumed_parked = True
         if machine is None or not machine.alive:
             return await self._fence(allocation, transfer)
         try:
-            async with asyncio.timeout(self.seal_seconds):
-                sealed = await machine.channel.request(_fenced({"type": "seal"}, machine.fence))
-        except (TimeoutError, CapabilityUnavailable, ConnectionError):
-            # Connected but not answering (partitioned or hung): not proven stopped.
+            if machine.archive_stream and self.volumes.streams:
+                await self._pull_streamed_seal(allocation.key, transfer.source_machine, machine)
+            else:
+                async with asyncio.timeout(self.seal_seconds):
+                    sealed = await machine.channel.request(_fenced({"type": "seal"}, machine.fence))
+                data = base64.b64decode(sealed["archive"], validate=True)
+                await asyncio.to_thread(self.volumes.seal, allocation.key, transfer.source_machine, machine.generation,
+                                        data, sealed["sha256"])
+        except (TimeoutError, CapabilityUnavailable, ConnectionError, ValueError):
+            # Connected but not answering (partitioned or hung), or the
+            # transfer was cut: not proven stopped; a retry resumes it.
             machine.channel.proc.kill()
+            if resumed_parked:
+                # Its disk stays on its node, as before the attempt.
+                await asyncio.gather(machine.channel.reader, return_exceptions=True)
+                with contextlib.suppress(VolumeRefused):
+                    await asyncio.to_thread(self.volumes.park, allocation.key, transfer.source_machine, machine.generation)
+                with contextlib.suppress(Exception):
+                    await self.dispatcher.stop(allocation.key, transfer.source_machine)
+                raise CapabilityUnavailable("The computer's transfer was interrupted; it stays on its node and the next attempt resumes it")
             return await self._fence(allocation, transfer)
-        data = base64.b64decode(sealed["archive"], validate=True)
-        await asyncio.to_thread(self.volumes.seal, allocation.key, transfer.source_machine, machine.generation,
-                                data, sealed["sha256"])
         machine.channel.proc.kill()
         await asyncio.gather(machine.channel.reader, return_exceptions=True)
         with contextlib.suppress(Exception):
@@ -959,6 +1086,32 @@ class RemoteComputers(GuestTransport):
         if proof is None:
             raise CapabilityUnavailable("The previous placement's seal was not recorded")
         return proof
+
+    async def _pull_streamed_seal(self, key, machine_id, machine):
+        """Seal the placement and receive its archive in pieces, resuming a cut transfer.
+
+        Memory holds one piece at a time. The store keeps what arrived; the
+        same disk gives the same archive, so the next attempt continues from
+        there. Only a complete archive whose digest is the announced one is
+        committed and becomes canonical."""
+        async with asyncio.timeout(self.seal_seconds):
+            sealed = await machine.channel.request(_fenced({"type": "seal", "stream": True}, machine.fence))
+        digest, size = sealed["sha256"], int(sealed["bytes"])
+        store = self.volumes.archives
+        offset = await asyncio.to_thread(store.archive_partial, key, digest)
+        self.transfers.append({"allocation": key, "machine": machine_id, "sha256": digest, "bytes": size, "resumedAt": offset})
+        while offset < size:
+            async with asyncio.timeout(self.seal_seconds):
+                piece = await machine.channel.request(_fenced({"type": "chunk", "offset": offset, "length": min(STREAM_CHUNK, size - offset)},
+                                                              machine.fence))
+            data = base64.b64decode(piece["data"], validate=True)
+            if not data:
+                raise ValueError("The node sent an empty piece")
+            offset = await asyncio.to_thread(store.append_archive, key, digest, offset, data)
+        await asyncio.to_thread(store.commit_archive, key, digest)
+        await asyncio.to_thread(self.volumes.seal_streamed, key, machine_id, machine.generation, digest, retire=True)
+        with contextlib.suppress(Exception):
+            await machine.channel.request(_fenced({"type": "sealed_done"}, machine.fence))
 
     async def _fence(self, allocation, transfer):
         """A lost writer: only a verified exclusion proof lets the computer move."""
@@ -1044,14 +1197,32 @@ class RemoteComputers(GuestTransport):
 
         try:
             restore = await asyncio.to_thread(self.volumes.begin, allocation, machine_id, generation)
-            archive = None if restore is None else base64.b64encode(
+            streams = (restore is not None and self.volumes.streams and isinstance(hello.get("archive_stream"), int)
+                       and hello["archive_stream"] >= ARCHIVE_STREAM_CONTRACT)
+            size = await asyncio.to_thread(self.volumes.archives.archive_size, allocation, restore) if streams else 0
+            streams = streams and size > STREAM_CHUNK
+            archive = None if restore is None or streams else base64.b64encode(
                 await asyncio.to_thread(self.volumes.read, allocation, restore)).decode()
         except (VolumeRefused, StaleAuthority) as exc:
             if not ready.done():
                 ready.set_exception(exc)
             return await refuse(exc.code, detail)
-        writer.write((json.dumps({"type": "welcome", "restore": restore, "archive": archive}) + "\n").encode())
+        welcome = {"type": "welcome", "restore": restore, "archive": archive}
+        if streams:
+            welcome["stream_bytes"] = size
+        writer.write((json.dumps(welcome) + "\n").encode())
         await writer.drain()
+        if streams:
+            # The archive in bounded pieces, read from the store as it goes.
+            stream = await asyncio.to_thread(self.volumes.archives.open_archive, allocation, restore)
+            try:
+                while piece := await asyncio.to_thread(stream.read, STREAM_CHUNK):
+                    writer.write((json.dumps({"type": "restore_chunk", "data": base64.b64encode(piece).decode()}) + "\n").encode())
+                    await writer.drain()
+            finally:
+                stream.close()
+            writer.write(b'{"type": "restore_end"}\n')
+            await writer.drain()
 
         def remove(closed):
             known = self._machines.get(machine_id)
@@ -1061,6 +1232,7 @@ class RemoteComputers(GuestTransport):
         channel = GuestChannel(_SocketProcess(reader, writer), _NoLock(), (machine_id, generation), 10**7, remove, MAX_FRAME)
         machine = _Machine(channel, generation, allocation, order)
         machine.idle_seal = isinstance(hello.get("idle_seal"), int) and hello["idle_seal"] >= IDLE_SEAL_CONTRACT
+        machine.archive_stream = isinstance(hello.get("archive_stream"), int) and hello["archive_stream"] >= ARCHIVE_STREAM_CONTRACT
         self._machines[machine_id] = machine
         try:
             # The node answers only after it restored its disk and holds it.
@@ -1072,6 +1244,47 @@ class RemoteComputers(GuestTransport):
             return
         if not ready.done():
             ready.set_result(machine)
+
+
+async def _serve_streamed_seal(root, disk, request_id, reader, writer, token):
+    """Seal into an archive file and serve it in pieces until the controller has it all.
+
+    The host has stopped and the disk is unchanged. If the connection ends
+    before `sealed_done` the placement is not sealed: its disk stays and the
+    same disk gives the same archive, so a later attempt resumes."""
+    archive = root / "seal.tar"
+    digest, size = await asyncio.to_thread(archive_directory_to, disk, archive)
+
+    async def answer(rid, result):
+        writer.write((json.dumps({"type": "response", "id": rid, "ok": True, "result": result}, separators=(",", ":")) + "\n").encode())
+        await writer.drain()
+
+    await answer(request_id, {"sha256": digest, "bytes": size, "streamed": True})
+    with archive.open("rb") as stream:
+        while True:
+            try:
+                line = await reader.readline()
+            except (ConnectionError, _ssl.SSLError):
+                return {"outcome": "disconnected"}
+            if not line:
+                return {"outcome": "disconnected"}
+            try:
+                request = json.loads(line)
+            except ValueError:
+                continue
+            if token is not None and request.get("fence") != token:
+                return {"outcome": "superseded"}
+            if request.get("type") == "chunk":
+                offset, length = int(request.get("offset", -1)), int(request.get("length", 0))
+                if not 0 <= offset <= size or not 0 < length <= STREAM_CHUNK:
+                    return {"outcome": "disconnected"}
+                stream.seek(offset)
+                await answer(request.get("id"), {"data": base64.b64encode(stream.read(length)).decode()})
+            elif request.get("type") == "sealed_done":
+                await answer(request.get("id"), {"done": True})
+                break
+    archive.unlink()
+    return {"outcome": "sealed", "sha256": digest}
 
 
 def _fenced(body, token):
@@ -1178,7 +1391,9 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                                   # The token this node records once welcomed.
                                   "recipient_fencing": RECIPIENT_FENCING_CONTRACT, "fence": token,
                                   # It seals on request only when its host is idle.
-                                  "idle_seal": IDLE_SEAL_CONTRACT})
+                                  "idle_seal": IDLE_SEAL_CONTRACT,
+                                  # It seals and restores archives of any size in pieces.
+                                  "archive_stream": ARCHIVE_STREAM_CONTRACT})
                       + "\n").encode())
         try:
             await writer.drain()
@@ -1196,6 +1411,24 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                 return {"outcome": "refused", "code": "stale_controller"}
         if welcome.get("archive"):
             await asyncio.to_thread(restore_archive, base64.b64decode(welcome["archive"]), welcome["restore"], disk)
+        elif welcome.get("stream_bytes"):
+            # The archive follows in pieces: written to a file, checked, then restored.
+            incoming = root / "restore.tar"
+            received = 0
+            with incoming.open("wb") as stream:
+                while True:
+                    piece = json.loads(await reader.readline() or b"{}")
+                    if piece.get("type") == "restore_end":
+                        break
+                    if piece.get("type") != "restore_chunk":
+                        return {"outcome": "refused", "code": "restore_interrupted"}
+                    data = base64.b64decode(piece["data"], validate=True)
+                    stream.write(data)
+                    received += len(data)
+            if received != int(welcome["stream_bytes"]):
+                return {"outcome": "refused", "code": "restore_incomplete"}
+            await asyncio.to_thread(restore_archive_file, incoming, welcome["restore"], disk)
+            incoming.unlink()
         # This node's own fence: one writer process for this placement's disk.
         # A later controller's placement waits for the earlier connection's
         # host to stop (it does once it sees the recorded token).
@@ -1223,7 +1456,7 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
         # decided in this loop, so nothing handed over is still running.
         inflight: set = set()
         serving = asyncio.create_task(serve(host, inner, _Answers(writer, inflight)))
-        sealed, superseded, parked = None, False, False
+        sealed, superseded, parked, streamed = None, False, False, False
 
         async def watch():
             # A later controller's token was recorded: end this connection, so
@@ -1295,6 +1528,7 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                                 await writer.drain()
                             continue
                     sealed = request.get("id")
+                    streamed = bool(request.get("stream"))
                     break
                 if token is None:
                     if request.get("type") != "cancel":
@@ -1314,6 +1548,8 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
             return {"outcome": "parked"}
         if sealed is None:
             return {"outcome": "disconnected"}
+        if streamed:
+            return await _serve_streamed_seal(root, disk, sealed, reader, writer, token)
         data = await asyncio.to_thread(archive_directory, disk)
         digest = hashlib.sha256(data).hexdigest()
         writer.write((json.dumps({"type": "response", "id": sealed, "ok": True,

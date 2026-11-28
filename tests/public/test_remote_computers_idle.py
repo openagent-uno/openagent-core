@@ -226,6 +226,67 @@ class IdleRelease(unittest.IsolatedAsyncioTestCase):
         # Resumed exclusively on its own disk, at the same generation.
         self.assertEqual((again.machine_id, again.generation), (first.machine_id, first.generation))
 
+    async def test_a_parked_disk_over_the_archive_limit_is_evacuated_to_another_node_and_resumes_a_cut_transfer(self):
+        import tracemalloc
+
+        from openagent_core.remote_computers import STREAM_CHUNK
+
+        operator = self.context("operator")
+        await self.broker.grant_access(self.admin, self.desk, operator.initiator, {"computer.transfer"}, session_id=operator.session_id)
+        first, outputs = await self.turn([
+            ["shell_exec", {"command": "head -c 25300000 /dev/urandom > big.bin && shasum -a 256 big.bin | cut -c1-64 > before.sha"}],
+            ["write_file", {"path": "report.txt", "content": "evacuated"}]])
+        self.assertFalse(any(output.get("isError") for output in outputs), outputs)
+
+        async def parked():
+            return any(row["outcome"] == "parked" for row in self.machines.releases)
+
+        self.assertTrue(await self.until(parked, 40), list(self.machines.releases))
+        store = self.machines.volumes.archives
+        original, pieces = store.append_archive, {"n": 0}
+
+        def cut(*args):
+            pieces["n"] += 1
+            if pieces["n"] == 3:
+                raise ValueError("the controller stopped receiving")
+            return original(*args)
+
+        store.append_archive = cut
+        with self.assertRaises(Exception):
+            await self.broker.transfer(operator, self.desk, "evacuate-a", target="node-b")
+        cut_at = self.machines.transfers[-1]
+        received = store.archive_partial(first.allocation, cut_at["sha256"])
+        self.assertEqual(received, 2 * STREAM_CHUNK)
+        self.assertFalse(store.has_archive(first.allocation, cut_at["sha256"]))
+        # Nothing moved: the computer is still its node's, its disk unchanged.
+        self.assertEqual(self.machines.volumes.state(first.allocation)["writer"]["machine"], first.machine_id)
+        store.append_archive = original
+        tracemalloc.start()
+        try:
+            done = await self.broker.transfer(operator, self.desk, "evacuate-a", target="node-b")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(done.state, "completed")
+        resumed = self.machines.transfers[-1]
+        self.assertEqual((resumed["sha256"], resumed["resumedAt"]), (cut_at["sha256"], received))
+        self.assertGreater(resumed["bytes"], 25300000)
+        self.assertLess(peak, 16 * STREAM_CHUNK, "the archive was held in memory")
+        self.assertLess(peak, resumed["bytes"] // 2)
+        record = self.machines.volumes.state(first.allocation)
+        self.assertEqual(record["latest"], cut_at["sha256"])
+        self.assertIn(first.machine_id, record["retired"])
+        moved, outputs = await self.turn([
+            ["read_text_file", {"path": "report.txt"}],
+            ["shell_exec", {"command": "test \"$(shasum -a 256 big.bin | cut -c1-64)\" = \"$(cat before.sha)\" && printf same"}],
+            ["write_file", {"path": "after.txt", "content": "written on B"}]])
+        self.assertEqual(self.text(outputs[0]), "evacuated")
+        self.assertIn("same", self.text(outputs[1]))
+        self.assertFalse(outputs[2].get("isError"))
+        self.assertEqual(self.nodes.log[-1]["node"], "node-b")
+        self.assertNotEqual(moved.machine_id, first.machine_id)
+        self.assertEqual(self.machines.volumes.verify(first.allocation)["state"], "verified")
+
     async def _released(self, outcome):
         return any(row["outcome"] == outcome for row in self.machines.releases)
 

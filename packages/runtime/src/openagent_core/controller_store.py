@@ -48,6 +48,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import socket
 import time
@@ -322,6 +323,9 @@ class ControllerAuthority:
             await asyncio.sleep(interval)
 
 
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
 class FileVolumeStore:
     """Volume records and archives on the controller's disk: the layout of earlier releases.
 
@@ -371,6 +375,55 @@ class FileVolumeStore:
 
     def has_archive(self, allocation, sha256: str) -> bool:
         return (self._dir(allocation, create=False) / "archives" / sha256).is_file()
+
+    # Streamed archives: written in bounded pieces that survive an
+    # interruption, committed only once their digest is the announced one.
+
+    def _partial(self, allocation, sha256):
+        if not _DIGEST.fullmatch(sha256):
+            raise ValueError("An archive is named by its SHA-256")
+        return self._dir(allocation) / "archives" / (sha256 + ".partial")
+
+    def archive_partial(self, allocation, sha256: str) -> int:
+        """Bytes of the announced archive already received (0 if none)."""
+        partial = self._partial(allocation, sha256)
+        return partial.stat().st_size if partial.is_file() else 0
+
+    def append_archive(self, allocation, sha256: str, offset: int, data: bytes) -> int:
+        """Append the next piece at exactly `offset`; returns the new size."""
+        partial = self._partial(allocation, sha256)
+        with partial.open("ab") as stream:
+            if stream.tell() != offset:
+                raise ValueError("A piece of the archive arrived out of order")
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            return stream.tell()
+
+    def commit_archive(self, allocation, sha256: str) -> None:
+        """Make the received archive canonical if its digest is the announced one."""
+        partial = self._partial(allocation, sha256)
+        digest = hashlib.sha256()
+        with partial.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != sha256:
+            partial.unlink()
+            raise ValueError("The received archive does not match its digest")
+        os.replace(partial, partial.with_suffix(""))
+
+    def open_archive(self, allocation, sha256: str):
+        """The stored archive as a binary stream (read in bounded pieces)."""
+        try:
+            return (self._dir(allocation, create=False) / "archives" / sha256).open("rb")
+        except FileNotFoundError:
+            raise VolumeUnavailable("The sealed archive of this computer is not available here") from None
+
+    def archive_size(self, allocation, sha256: str) -> int:
+        try:
+            return (self._dir(allocation, create=False) / "archives" / sha256).stat().st_size
+        except FileNotFoundError:
+            raise VolumeUnavailable("The sealed archive of this computer is not available here") from None
 
     def records(self) -> Iterator[tuple[str, dict[str, Any] | None, Path]]:
         """Each stored record, one at a time: (allocation, record, file).

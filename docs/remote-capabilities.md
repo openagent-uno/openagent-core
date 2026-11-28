@@ -1053,6 +1053,37 @@ ended, the node seals and its placement ends; the next turn reads the same
 files, including the one the background shell wrote, at a higher generation.
 A turn held longer than its lease and the threshold keeps its computer.
 
+#### Carrying a disk larger than the archive limit
+
+A parked computer (its disk over `MAX_ARCHIVE`) can leave its node
+(`remote_computers.ARCHIVE_STREAM_CONTRACT`, 1 since this contract). When a
+transfer moves it (a drain, a departure), `exclude` asks its node to resume
+it on its own disk, then seals with `{"type": "seal", "stream": true}`:
+
+- the node writes the deterministic archive to a file (any size), announces
+  its digest and size, and serves it in pieces of `STREAM_CHUNK` (1 MiB);
+- the controller appends each piece to its store at its exact offset
+  (`FileVolumeStore.append_archive`, synced), commits it only once the digest
+  is the announced one (`commit_archive`), then records it canonical
+  (`SealedVolumes.seal_streamed`) and retires the placement;
+- an interruption before the commit leaves the computer on its node, parked
+  as before, with what arrived kept: the same disk gives the same archive,
+  so the next attempt continues from that offset;
+- the next placement receives the archive in pieces after its welcome and
+  restores it from a file.
+
+Memory holds one piece at a time (a 25.3 MB disk moved with a traced peak
+under 16 MiB). Only a node that announces the contract is asked to stream, a
+store without `append_archive` (the database archive store) keeps the earlier
+behaviour and its computers stay parked, and a lost node that never parked
+its computer is not asked to resume it: it goes to the exclusion path. Each
+request of the transfer is bounded by `seal_seconds`.
+
+`test_remote_computers_idle.py`: a 25.3 MB random file parked on node A, a
+transfer cut at the third piece (nothing moves, two pieces kept), then
+resumed at that offset and completed; on node B the file's full SHA-256 is
+the same and a new write lands there.
+
 #### Verifying that a computer can be recovered
 
 `SealedVolumes.verify(allocation)` answers, from the controller's store
