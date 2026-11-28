@@ -276,6 +276,14 @@ class RunRequest:
 
 TERMINAL_STATUSES = frozenset({"success", "failed", "cancelled", "rejected", "interrupted", "skipped", "timed_out"})
 
+# A run that never started when its runtime closed or was lost ends
+# `cancelled` with this output: nothing ran, and submitting the same request
+# under the same key admits it again, once (a store with `readmit_withdrawn`).
+# A run that had started ends `interrupted`: its effects are unknown and it is
+# never replayed. RUN_WITHDRAWAL_CONTRACT names this behaviour.
+WITHDRAWN_BEFORE_START = {"reason": "withdrawn_before_start", "effects": "none", "retry_allowed": True}
+RUN_WITHDRAWAL_CONTRACT = 1
+
 
 @dataclass(frozen=True, slots=True)
 class AcceptedRunRequest:

@@ -32,6 +32,10 @@ from openagent_core.contracts import (AcceptedRunRequest, PrincipalRef, Executio
     RunRecord, RunRequest, SessionRef, TERMINAL_STATUSES, canonical_json)
 
 
+# The output of a run withdrawn before it started: nothing ran.
+WITHDRAWN_BEFORE_START = {'reason': 'withdrawn_before_start', 'effects': 'none', 'retry_allowed': True}
+
+
 def _serialized(method):
     @functools.wraps(method)
     async def invoke(self, *args, **kwargs):
@@ -636,9 +640,32 @@ class SqliteRuntimeStore:
               AND json_extract(r.metadata_json,'$.runtime_contract')=1""").fetchall()
         for row in pending:
             self._finish_tool(row[0],row[1],error={'reason':'runtime_restarted','effects':'unknown','retry_allowed':False})
-        rows=self.connection.execute("SELECT id FROM session_runs WHERE json_extract(metadata_json,'$.runtime_contract')=1 AND finished_at_ms IS NULL").fetchall()
+        rows=self.connection.execute("SELECT id,status FROM session_runs WHERE json_extract(metadata_json,'$.runtime_contract')=1 AND finished_at_ms IS NULL").fetchall()
         for row in rows:
-            self._transition(row[0],'interrupted',output={'reason':'runtime_restarted','effects':'unknown','retry_allowed':False})
+            if row[1]=='queued':
+                # Never started: nothing ran, so the same key may admit it again.
+                self._transition(row[0],'cancelled',output=dict(WITHDRAWN_BEFORE_START))
+            else:
+                self._transition(row[0],'interrupted',output={'reason':'runtime_restarted','effects':'unknown','retry_allowed':False})
+
+    def _readmit_withdrawn(self, run_id: str, request_digest: str) -> RunRecord | None:
+        """Admit again, under the same key, a run withdrawn before it started.
+
+        Only a run that ended `cancelled` with the withdrawal output and the
+        same request digest returns to `queued`; anything else is left as it
+        is and None is returned."""
+        with self._transaction() as db:
+            self._require_run_not_quarantined(run_id)
+            row=db.execute('SELECT * FROM session_runs WHERE id=?',(run_id,)).fetchone()
+            if row is None:
+                return None
+            current=self._record(row)
+            if (current.status!='cancelled' or not isinstance(current.output,dict)
+                    or current.output.get('reason')!=WITHDRAWN_BEFORE_START['reason'] or current.request_digest!=request_digest):
+                return None
+            db.execute("UPDATE session_runs SET status='queued',status_raw='queued',output_json=NULL,finished_at_ms=NULL WHERE id=?",(run_id,))
+            self._event(db,run_id,'run.readmitted',{'status':'queued','request_digest':request_digest})
+            return self._record(db.execute('SELECT * FROM session_runs WHERE id=?',(run_id,)).fetchone())
 
     def _children(self,run_id: str) -> tuple[RunRecord,...]:
         self._require_run_not_quarantined(run_id)
@@ -946,6 +973,7 @@ class SqliteRuntimeStore:
     durable_operation_events = _serialized(_durable_operation_events)
     durable_operation_event_window = _serialized(_durable_operation_events)
     recover = _serialized(_recover)
+    readmit_withdrawn = _serialized(_readmit_withdrawn)
     children = _serialized(_children)
     accepted_request = _serialized(_accepted_request)
     list_sessions = _serialized(_list_sessions)

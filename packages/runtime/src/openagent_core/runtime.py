@@ -17,7 +17,7 @@ from .dream_evidence import authorize_dream_history, dream_run_id, is_document_d
 from .modules import (CapabilityContribution, ModuleCatalog,
     ModuleContext, ModuleContribution, ModuleReconfigurationError, ModuleReferenceConflict,
     ModuleStatus, ReconfigureReceipt, RuntimeProfile, ServiceRegistry)
-from .contracts import (AdmissionCapacityExceeded, WorkerLeaseExpired, RunAdmissionPending, RunAdmissionReadiness, IdempotencyConflict, AgentExecutor, Authorizer, DelegationService, ExecutionContext,
+from .contracts import (WITHDRAWN_BEFORE_START, AdmissionCapacityExceeded, WorkerLeaseExpired, RunAdmissionPending, RunAdmissionReadiness, IdempotencyConflict, AgentExecutor, Authorizer, DelegationService, ExecutionContext,
     ResourceRef, RunEvent, RunEventPage, RunFinalAnswer, RunRecord, RunRequest, RuntimeStore, SessionStore,
     ModelCatalog, PrincipalRef, require_authorized)
 
@@ -590,7 +590,7 @@ class Runtime:
                 await asyncio.gather(*tasks, return_exceptions=True)
             # A task cancelled before its first instruction cannot run finally.
             for run_id in tuple(self._tasks):
-                await self._finish_owned_run(run_id, 'interrupted', output={'reason':'runtime_closed'})
+                await self._finish_closed_run(run_id)
             self._tasks.clear()
             errors = []
             graphs = ([self._active_graph] if self._active_graph is not None else []) + list(self._retired_graphs.values())
@@ -918,6 +918,14 @@ class Runtime:
             raise RunAdmissionPending(1) from None
         if created and record.terminal:
             return record
+        readmit = getattr(self.services.store, "readmit_withdrawn", None)
+        if (not created and callable(readmit) and record.status == 'cancelled' and isinstance(record.output, dict)
+                and record.output.get('reason') == WITHDRAWN_BEFORE_START['reason']):
+            # Withdrawn before it started, by a closing or lost runtime: the
+            # same request under the same key runs now, once.
+            again = await readmit(record.run_id, request.fingerprint(context))
+            if again is not None:
+                record, created = again, True
         if not created:
             # Returning prior content requires current read authority, even if
             # this worker currently has free execution slots.
@@ -964,6 +972,18 @@ class Runtime:
             raise PermissionError('Steering target belongs to a different session')
         await self._authorize(context,'run.cancel',target.session_id,target.tenant_id)
         return target
+
+    async def _finish_closed_run(self, run_id):
+        """A run this runtime stops by closing: withdrawn if it never started
+        (nothing ran; the same key admits it again), interrupted otherwise."""
+        try:
+            record = await self.services.store.get(run_id)
+        except Exception:
+            record = None
+        if record is not None and record.status == 'queued':
+            await self._finish_owned_run(run_id, 'cancelled', output=dict(WITHDRAWN_BEFORE_START))
+        else:
+            await self._finish_owned_run(run_id, 'interrupted', output={'reason':'runtime_closed'})
 
     async def _finish_owned_run(self, run_id, status, *, output=None):
         try:
@@ -1067,7 +1087,10 @@ class Runtime:
         except TimeoutError:
             await self._finish_owned_run(request.run_id,'timed_out')
         except asyncio.CancelledError:
-            await self._finish_owned_run(request.run_id,'interrupted' if self._closing else 'cancelled')
+            if self._closing:
+                await self._finish_closed_run(request.run_id)
+            else:
+                await self._finish_owned_run(request.run_id,'cancelled')
         except WorkerLeaseExpired:
             return
         except Exception as exc:
