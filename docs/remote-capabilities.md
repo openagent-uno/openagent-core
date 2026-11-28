@@ -1090,6 +1090,21 @@ transfer cut at the third piece (nothing moves, two pieces kept), then
 resumed at that offset and completed; on node B the file's full SHA-256 is
 the same and a new write lands there.
 
+**Without waiting for a turn.** A host whose machine leaves does not have to
+wait for the agent's next turn. `TaskComputerBroker.suspended()` (trusted)
+lists the suspended computers with the machine and generation they last ran
+at; `TaskComputerBroker.evacuate(key, transfer_id, target=None)` (trusted,
+like `release_idle`) carries one of them away through the same durable
+transition as `transfer`: the admission fenced, the provider's proof that the
+previous placement is excluded (for a parked disk: resumed on its node and
+sealed into the store in pieces, as above), then the next machine recorded.
+The computer is `offline` afterwards and its next turn starts it on the new
+machine from the store. Only a `suspended` computer is evacuated, never while
+a turn uses it or an idle release runs; a turn arriving meanwhile waits for
+it, and `transfer` waits too. Repeat the same ID after an interruption; a
+turn whose relocation names the same ID resumes the same transfer. Test:
+`test_the_host_evacuates_a_parked_disk_without_a_turn`.
+
 #### Verifying that a computer can be recovered
 
 `SealedVolumes.verify(allocation)` answers, from the controller's store

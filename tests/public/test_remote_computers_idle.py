@@ -287,6 +287,35 @@ class IdleRelease(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(moved.machine_id, first.machine_id)
         self.assertEqual(self.machines.volumes.verify(first.allocation)["state"], "verified")
 
+    async def test_the_host_evacuates_a_parked_disk_without_a_turn(self):
+        first, outputs = await self.turn([
+            ["shell_exec", {"command": "head -c 25300000 /dev/urandom > big.bin && shasum -a 256 big.bin | cut -c1-64 > before.sha"}],
+            ["write_file", {"path": "report.txt", "content": "carried"}]])
+        self.assertFalse(any(output.get("isError") for output in outputs), outputs)
+        self.assertTrue(await self.until(lambda: self._released("parked"), 40), list(self.machines.releases))
+        # The host lists what is suspended and where; nothing in use is evacuated.
+        listed = await self.broker.suspended()
+        self.assertIn({"key": first.allocation, "machine": first.machine_id, "generation": first.generation}, listed)
+        self.assertIsNone(await self.broker.evacuate("0" * 64, "evacuate-none"))
+        done = await self.broker.evacuate(first.allocation, "evacuate-host", target="node-b")
+        self.assertEqual(done.state, "completed")
+        self.assertNotIn(first.allocation, [item["key"] for item in await self.broker.suspended()])
+        self.assertEqual((await self.state(first.allocation))["state"], "offline")
+        record = self.machines.volumes.state(first.allocation)
+        self.assertIsNotNone(record["latest"])
+        self.assertIn(first.machine_id, record["retired"])
+        self.assertEqual(self.machines.volumes.verify(first.allocation)["state"], "verified")
+        # The same ID again answers with the same completed transfer.
+        self.assertEqual((await self.broker.evacuate(first.allocation, "evacuate-host", target="node-b")).machine_id, done.machine_id)
+        # The next turn starts it on the other node with the same bytes.
+        moved, outputs = await self.turn([
+            ["read_text_file", {"path": "report.txt"}],
+            ["shell_exec", {"command": "test \"$(shasum -a 256 big.bin | cut -c1-64)\" = \"$(cat before.sha)\" && printf same"}]])
+        self.assertEqual(self.text(outputs[0]), "carried")
+        self.assertIn("same", self.text(outputs[1]))
+        self.assertEqual(self.nodes.log[-1]["node"], "node-b")
+        self.assertNotEqual(moved.machine_id, first.machine_id)
+
     async def _released(self, outcome):
         return any(row["outcome"] == outcome for row in self.machines.releases)
 

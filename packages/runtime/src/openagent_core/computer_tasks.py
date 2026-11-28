@@ -1239,19 +1239,29 @@ class TaskComputerBroker:
         """
         if not _bounded(transfer_id) or (target is not None and not _bounded(target)):
             raise ValueError("A stable transfer ID and bounded placement are required")
+        allocation = ComputerAllocation.for_context(context, task)
+        base = (task.project, task.base_version)
+        await self._permit(context, allocation, "computer.transfer", base=base)
+
+        async def permit(con=None):
+            await self._permit(context, allocation, "computer.transfer", base=base, con=con)
+
+        return await self._carry(allocation, transfer_id, target, permit, base_version=task.base_version)
+
+    async def _carry(self, allocation, transfer_id, target, permit, *, base_version=None, states=("online", "offline", "suspended"), holding=False):
         exclude, place = getattr(self.provider, "exclude", None), getattr(self.provider, "place", None)
         if not callable(exclude) or not callable(place):
             raise CapabilityUnavailable("The provider cannot move a computer between placements")
-        allocation = ComputerAllocation.for_context(context, task)
         key = allocation.key
-        base = (task.project, task.base_version)
-        await self._permit(context, allocation, "computer.transfer", base=base)
+        if not holding and (releasing := self._releasing.get(key)) is not None:
+            # An idle release or an evacuation is under way: one at a time.
+            await asyncio.shield(releasing)
         record = await self._transfer(key, transfer_id)
         if record is None:
             row = await self._row(key)
-            if not row or row["base_version"] != task.base_version:
+            if not row or (base_version is not None and row["base_version"] != base_version):
                 raise CapabilityUnavailable("The task has no eligible computer assignment")
-            if row["state"] in {"online", "offline", "suspended"}:
+            if row["state"] in states:
                 try:
                     async with self.engine.begin() as con:
                         fenced = await con.execute(
@@ -1277,9 +1287,7 @@ class TaskComputerBroker:
                                     source_generation=row["generation"],
                                 )
                             )
-                            await self._permit(
-                                context, allocation, "computer.transfer", base=base, con=con
-                            )
+                            await permit(con)
                 except sa.exc.IntegrityError:
                     # The same ID was opened and settled in the meantime. The
                     # rolled-back fence leaves its recorded outcome to decide.
@@ -1313,7 +1321,7 @@ class TaskComputerBroker:
                         exclusion_epoch=proof.epoch,
                     )
                 )
-                await self._permit(context, allocation, "computer.transfer", base=base, con=con)
+                await permit(con)
             record = await self._transfer(key, transfer_id)
         if record["state"] == "excluded":
             machine = await place(allocation, _move(record))
@@ -1350,7 +1358,7 @@ class TaskComputerBroker:
                             )
                             .values(state="completed", machine_id=machine)
                         )
-                        await self._permit(context, allocation, "computer.transfer", base=base, con=con)
+                        await permit(con)
             except sa.exc.IntegrityError as exc:
                 raise CapabilityUnavailable("The target machine already serves another computer") from exc
             record = await self._transfer(key, transfer_id)
@@ -1634,6 +1642,58 @@ class TaskComputerBroker:
                 )
             # "parked": suspended on its node's own disk (too large to carry).
             return "parked" if kept == "parked" else "suspended"
+        finally:
+            self._releasing.pop(key, None)
+            done.set_result(None)
+
+    async def suspended(self):
+        """Trusted host operation: the suspended computers and where they last ran.
+
+        Each item has `key`, `machine` and `generation`; a host uses it to find
+        the computers to carry away from a machine that leaves.
+        """
+        async with self.engine.connect() as con:
+            rows = (
+                await con.execute(
+                    sa.select(tasks.c.allocation, tasks.c.machine_id, tasks.c.generation).where(tasks.c.state == "suspended")
+                )
+            ).all()
+        return [{"key": row.allocation, "machine": row.machine_id, "generation": row.generation} for row in rows]
+
+    async def evacuate(self, key, transfer_id, *, target=None):
+        """Trusted host operation: carry a suspended computer away from its machine, without a turn.
+
+        The same durable transition as `transfer` (the admission fenced, the
+        provider's proof that the previous placement is excluded, then the
+        next machine recorded), for a computer nobody uses: a machine that
+        leaves does not wait for the agent's next turn. With a provider that
+        parks large disks on their node, `exclude` resumes the parked disk
+        there and seals it into the controller's store. The computer is
+        `offline` afterwards; its next turn starts it on the new machine.
+
+        Only a `suspended` computer is evacuated, and never while a turn uses
+        it or an idle release runs; a turn arriving meanwhile waits for it.
+        Repeat the same ID after an interruption: a turn's own relocation that
+        names the same ID resumes the same transfer. Returns the completed
+        `ComputerTransfer`, or None when the computer was not suspended or is
+        in use.
+        """
+        if not _bounded(transfer_id) or (target is not None and not _bounded(target)):
+            raise ValueError("A stable transfer ID and bounded placement are required")
+        if self._using.get(key) or key in self._releasing:
+            return None
+        row = await self._row(key)
+        record = await self._transfer(key, transfer_id)
+        if record is None and (not row or row["state"] != "suspended"):
+            return None
+        done = asyncio.get_running_loop().create_future()
+        self._releasing[key] = done
+
+        async def trusted(con=None):
+            return None
+
+        try:
+            return await self._carry(_StoredAllocation(key), transfer_id, target, trusted, states=("suspended",), holding=True)
         finally:
             self._releasing.pop(key, None)
             done.set_result(None)
