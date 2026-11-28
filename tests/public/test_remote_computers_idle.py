@@ -1,0 +1,253 @@
+"""An idle computer releases its node and wakes on its next use, without a restart.
+
+Two node processes, as in `test_remote_computers`. The controller runs with
+`idle_seconds`: once no turn holds a computer and its channel had no request
+for that long, the broker fences its admission and the node seals the disk
+only if its capability host reports nothing running. The placement process
+ends (the node holds nothing for it), the computer is `suspended`, and the
+next turn starts it again from that seal at a higher generation with the same
+files. A background shell the agent started keeps the computer running until
+it ends by itself; a turn that holds the computer longer than one lease keeps
+it, with its lease renewed.
+"""
+
+import asyncio
+import json
+import os
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from openagent_core import ExecutionContext, PrincipalRef, RunRequest, Runtime, RuntimeServices, RuntimeSettings
+from openagent_core.capabilities import CapabilityUnavailable
+from openagent_core.computer_tasks import COMPUTER_OPERATE, ComputerTask, ComputerUnavailable, TaskComputerBroker
+from openagent_core.core.public_errors import classify_run_error
+from openagent_core.remote_computers import IDLE_SEAL_CONTRACT, RemoteComputers, SealedVolumes
+from openagent_storage_sqlite import SqliteRuntimeStore
+from test_computer_ownership import Policy
+from test_computer_shared_devices import Steps
+from test_remote_computers import PROVIDERS, Nodes, controller_context, issue
+
+IDLE = 2
+
+
+@unittest.skipUnless(PROVIDERS, "Requires the capability host with the filesystem and shell providers")
+class IdleRelease(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        controller = self.root / "controller"
+        controller.mkdir(mode=0o700)
+        environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                       "PYTHONPATH": os.pathsep.join(p for p in __import__("sys").path if p and Path(p).is_dir())}
+        self.nodes = Nodes(self.root, environment)
+        self.addCleanup(self.nodes.close)
+        pki = self.root / "pki"
+        pki.mkdir(mode=0o700)
+        ca = issue(pki, "authority", None)
+        identity = issue(pki, "controller", ca, server=True, hosts=("127.0.0.1",))
+        for name in ("node-a", "node-b"):
+            node = issue(pki, name, ca)
+            self.nodes.tls[name] = {"ca": ca["crt_path"], "cert": node["crt_path"], "key": node["key_path"]}
+            self.nodes.boot(name)
+        # A short lease, so a turn longer than one lease is exercised.
+        self.machines = RemoteComputers(controller, self.nodes, connect_seconds=20, lease_seconds=3, authorize_seconds=1,
+                                        ssl=controller_context(ca["crt_path"], identity), idle_seconds=IDLE)
+        await self.machines.start()
+        self.addAsyncCleanup(self.machines.close)
+        self.policy, self.steps = Policy(), Steps()
+        self.engine = create_async_engine("sqlite+aiosqlite:///" + str(self.root / "control.db"))
+        self.addAsyncCleanup(self.engine.dispose)
+        self.broker = TaskComputerBroker(self.engine, self.policy, self.machines, self.machines,
+                                         reviewed_servers=("filesystem", "shell"), running_recheck_seconds=0.2)
+        self.machines.bind(self.broker)
+        await self.broker.initialize()
+        self.runtime = Runtime(RuntimeSettings("agent"),
+                               RuntimeServices(SqliteRuntimeStore(self.root / "runs.db"), self.steps, self.policy))
+        await self.runtime.start()
+        self.addAsyncCleanup(self.runtime.close)
+        self.tenant = uuid4().hex
+        self.desk = ComputerTask("project", "desk", "sealed-base", owner=PrincipalRef("host", self.tenant, "agent", "agent"))
+        self.admin, self.alice = self.context("admin"), self.context("alice")
+        await self.broker.grant_access(self.admin, self.desk, self.alice.initiator, COMPUTER_OPERATE, session_id=self.alice.session_id)
+
+    def context(self, user):
+        p = PrincipalRef("host", self.tenant, user)
+        return ExecutionContext(p, p, p, "room-" + user, "agent", (p,))
+
+    async def turn(self, steps, *, during=None):
+        """One run through the runtime, as a person's message starts it."""
+        await self.broker.provision(self.alice, self.desk)
+        lease = await self.broker.attach(self.alice, self.desk)
+        async with self.broker.tools(self.runtime.capabilities, self.alice, lease) as bound:
+            record = await self.runtime.submit(RunRequest(uuid4().hex, bound.session_id, uuid4().hex, json.dumps(steps)), bound)
+            if during is not None:
+                await during()
+            done = await asyncio.wait_for(self.runtime.wait(record.run_id, bound), 90)
+            self.assertEqual(done.status, "success", done)
+            return lease, done.output
+
+    async def state(self, key):
+        async with self.engine.connect() as con:
+            from openagent_core.computer_tasks import tasks
+
+            return dict((await con.execute(tasks.select().where(tasks.c.allocation == key))).mappings().one())
+
+    async def until(self, predicate, seconds=30):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if await predicate():
+                return True
+            await asyncio.sleep(0.2)
+        return False
+
+    @staticmethod
+    def text(result):
+        return result["content"][0]["text"]
+
+    def sealed(self, machine):
+        return [row for row in self.nodes.outcomes("node-a") + self.nodes.outcomes("node-b")
+                if row["machine"] == machine and row.get("outcome") == "sealed"]
+
+    async def test_idle_computer_releases_its_node_and_wakes_with_the_same_files(self):
+        first, outputs = await self.turn([
+            ["write_file", {"path": "report.txt", "content": "quarterly figures"}],
+            # Work the agent keeps running on purpose: it ends by itself.
+            ["shell_exec", {"command": "sleep 5; printf finished > background.txt", "run_in_background": True}],
+        ])
+        self.assertFalse(any(output.get("isError") for output in outputs), outputs)
+        key = first.allocation
+        self.assertTrue(self.machines._machines[first.machine_id].idle_seal)
+
+        # Idle long enough, but the background shell runs: the computer is busy and keeps serving.
+        self.assertTrue(await self.until(lambda: self._released("busy"), 15), self.machines.releases)
+        self.assertEqual((await self.state(key))["state"], "online")
+        self.assertEqual(self.sealed(first.machine_id), [])
+
+        # The shell ends by itself; then the computer is sealed, its placement ends, nothing is reserved.
+        async def suspended():
+            return (await self.state(key))["state"] == "suspended"
+
+        self.assertTrue(await self.until(suspended, 30), self.machines.releases)
+        self.assertEqual(len(self.sealed(first.machine_id)), 1)
+        record = self.machines.volumes.state(key)
+        self.assertIsNone(record["writer"])
+        self.assertNotIn(first.machine_id, record["retired"])
+        self.assertTrue(record["archives"][record["latest"]].get("suspended"))
+        self.assertNotIn(first.machine_id, self.machines._machines)
+
+        # The next message wakes it: same computer and files, a higher generation, the work it kept finished.
+        woken, outputs = await self.turn([
+            ["read_text_file", {"path": "report.txt"}],
+            ["read_text_file", {"path": "background.txt"}],
+        ])
+        self.assertEqual([self.text(output) for output in outputs], ["quarterly figures", "finished"])
+        self.assertEqual((woken.allocation, woken.machine_id), (key, first.machine_id))
+        self.assertGreater(woken.generation, first.generation)
+        self.assertGreater(woken.epoch, first.epoch)
+        self.assertEqual((await self.state(key))["state"], "online")
+        restarted = [row for row in self.nodes.log if row["order"]["machine_id"] == first.machine_id]
+        self.assertEqual(len(restarted), 2)
+        self.assertFalse(restarted[1]["order"].get("resume"))
+        self.assertEqual(restarted[1]["order"]["restore_sha256"], record["latest"])
+
+    async def test_a_turn_longer_than_its_lease_keeps_the_computer(self):
+        async def hold():
+            await asyncio.wait_for(self.steps.paused.wait(), 30)
+            # Longer than the lease and the idle threshold together.
+            await asyncio.sleep(3 + IDLE + 2)
+            self.steps.paused.clear()
+            self.steps.resume.set()
+
+        lease, outputs = await self.turn([
+            ["write_file", {"path": "draft.txt", "content": "one"}],
+            ["wait", {}],
+            ["read_text_file", {"path": "draft.txt"}],
+        ], during=hold)
+        self.assertEqual(self.text(outputs[-1]), "one")
+        self.assertEqual([row for row in self.machines.releases if row["machine"] == lease.machine_id and row["outcome"] == "suspended"], [])
+        self.assertEqual(self.sealed(lease.machine_id), [])
+        # A message after the lease expired, before the idle release: the live placement is renewed, not restarted.
+        self.machines.idle_seconds = 3600
+        await asyncio.sleep(3.5)
+        again, outputs = await self.turn([["read_text_file", {"path": "draft.txt"}]])
+        self.assertEqual(self.text(outputs[0]), "one")
+        self.assertEqual((again.machine_id, again.generation), (lease.machine_id, lease.generation))
+        self.assertGreater(again.epoch, lease.epoch)
+
+    async def _released(self, outcome):
+        return any(row["outcome"] == outcome for row in self.machines.releases)
+
+
+@unittest.skipUnless(PROVIDERS, "Requires the capability host with the filesystem and shell providers")
+class HostActivity(unittest.IsolatedAsyncioTestCase):
+    async def test_activity_counts_calls_and_kept_work_and_unknown_as_busy(self):
+        from openagent_capability_host import CapabilityHost, HostPaths
+        from openagent_shell.server import ShellServer
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        shell = ShellServer(root, environment={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(root)})
+        host = CapabilityHost(cwd=root, paths=HostPaths(root / "state"), servers=(shell,))
+        await host.set_consent(True)
+        self.addAsyncCleanup(host.close)
+        self.assertEqual(await host.activity(), {"busy": False, "active_calls": 0, "kept": []})
+        result = await host.call("shell", "shell_exec", {"command": "sleep 2", "run_in_background": True},
+                                 principal="alice", call_id="c1")
+        self.assertFalse(result.is_error, result)
+        activity = await host.activity()
+        self.assertEqual((activity["busy"], activity["kept"]), (True, [{"server": "shell", "kind": "background_shell", "count": 1}]))
+        deadline = time.monotonic() + 10
+        while (await host.activity())["busy"] and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        self.assertFalse((await host.activity())["busy"])
+
+        async def broken():
+            raise RuntimeError("no report")
+
+        shell.activity = broken
+        self.assertEqual((await host.activity())["kept"], [{"server": "shell", "kind": "unknown", "count": 1}])
+
+
+class PublicCode(unittest.TestCase):
+    def test_an_unreachable_computer_is_not_a_model_provider_failure(self):
+        try:
+            try:
+                raise TimeoutError("connect")
+            except TimeoutError as cause:
+                raise CapabilityUnavailable("The placement's node did not connect in time") from cause
+        except CapabilityUnavailable as plain:
+            # Unwrapped, the timeout underneath still reads as the provider's.
+            self.assertEqual(classify_run_error(plain).code, "timeout")
+            wrapped = ComputerUnavailable(str(plain))
+            wrapped.__cause__ = plain
+        classified = classify_run_error(wrapped)
+        self.assertEqual(classified.code, "computer_unavailable")
+        self.assertTrue(classified.retryable)
+        self.assertNotIn("provider", classified.public_message)
+
+    def test_volume_suspension_keeps_the_placement_and_a_move_retires_it(self):
+        import hashlib
+
+        from openagent_core.computer_tasks import ComputerTransfer
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        volumes = SealedVolumes(root)
+        self.assertIsNone(volumes.begin("k", "m", 1))
+        data = b"archive"
+        sha = hashlib.sha256(data).hexdigest()
+        volumes.suspend("k", "m", 1, data, sha)
+        record = volumes.state("k")
+        self.assertEqual((record["writer"], record["retired"], record["floor"], record["latest"]), (None, [], 1, sha))
+        # The same placement starts again above the floor, from that archive; never at the old generation.
+        with self.assertRaises(CapabilityUnavailable):
+            volumes.begin("k", "m", 1)
+        self.assertEqual(volumes.begin("k", "m", 2), sha)
+        volumes.suspend("k", "m", 2, data, sha)
+        transfer = ComputerTransfer("k", "t1", "fencing", 3, "m", None, 2)
+        proof = volumes.proof("k", transfer)
+        self.assertEqual((proof.kind, proof.evidence_sha256), ("stopped", sha))
+        self.assertIn("m", volumes.state("k")["retired"])
+        self.assertEqual(IDLE_SEAL_CONTRACT, 1)

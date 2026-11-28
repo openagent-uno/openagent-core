@@ -545,6 +545,8 @@ class NodeSide(unittest.IsolatedAsyncioTestCase):
             writer.write(b'{"type": "welcome", "restore": null, "archive": null}\n')
             await writer.drain()
             await reader.read()
+            # Since Python 3.12 `Server.wait_closed` waits for this connection.
+            writer.close()
 
         server = await asyncio.start_server(welcome, "127.0.0.1", 0)
         self.addAsyncCleanup(server.wait_closed)

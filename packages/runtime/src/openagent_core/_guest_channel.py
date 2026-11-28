@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import json
+import time
 from uuid import uuid4
 
 from .capabilities import CapabilityUnavailable
@@ -29,6 +30,8 @@ class GuestChannel:
         self.limit = limit
         self.pending = {}
         self.idle = None
+        # When a request last started or ended: an idle release reads it.
+        self.used = time.monotonic()
         self.reader = asyncio.create_task(self._read())
 
     @classmethod
@@ -87,6 +90,7 @@ class GuestChannel:
         if len(raw) > self.limit:
             raise ValueError("Computer request exceeds its size limit")
         self._stop_timer()
+        self.used = time.monotonic()
         future = asyncio.get_running_loop().create_future()
         self.pending[rid] = future
         try:
@@ -112,6 +116,7 @@ class GuestChannel:
             raise
         finally:
             self.pending.pop(rid)
+            self.used = time.monotonic()
             future.cancel()
             if not self.pending and not self.reader.done() and not self.proc.stdin.is_closing():
                 self.idle = asyncio.get_running_loop().call_later(self.ttl, self.proc.stdin.close)

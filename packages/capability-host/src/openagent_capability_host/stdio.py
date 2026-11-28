@@ -77,6 +77,8 @@ async def _run(host, request: dict[str, Any]) -> Any:
         return await host.read_resource(
             request.get("server"), request.get("uri"), principal=request.get("principal"), call_id=request["id"]
         )
+    if kind == "activity":
+        return await host.activity()
     raise HostError("invalid_request", "Unknown request type")
 
 

@@ -283,6 +283,23 @@ class ComputerAllocation:
         )
 
 
+class ComputerUnavailable(CapabilityUnavailable):
+    """The run's computer could not be reached or started.
+
+    Carries the public code ``computer_unavailable``: the person sees that
+    the computer (not the model provider) is unavailable, and a host does not
+    retry the run elsewhere on that account."""
+
+    public_code = "computer_unavailable"
+
+
+@dataclass(frozen=True)
+class _StoredAllocation:
+    """The identity of an assignment known only by its key (trusted host operations)."""
+
+    key: str
+
+
 @dataclass(frozen=True)
 class ComputerConnection:
     machine_id: str
@@ -488,6 +505,13 @@ class TaskComputerBroker:
             raise CapabilityUnavailable("The provider cannot enforce the required computer capacity")
         self.required_capacity = required_capacity
         self._mounts = {}
+        # Turns holding each computer now, when one was last attached or
+        # released, and the idle releases in progress. In memory: after a
+        # restart every computer counts as used at that moment.
+        self._using: dict[str, int] = {}
+        self._used: dict[str, float] = {}
+        self._started = time.monotonic()
+        self._releasing: dict[str, asyncio.Future] = {}
 
     async def initialize(self):
         async with self.engine.begin() as con:
@@ -786,6 +810,11 @@ class TaskComputerBroker:
         key = allocation.key
         owner = allocation.owner.key
         base = (task.project, task.base_version)
+        self._used[key] = time.monotonic()
+        if (releasing := self._releasing.get(key)) is not None:
+            # An idle release was under way: the computer is attached after
+            # it, from its seal, never while it is being sealed.
+            await asyncio.shield(releasing)
         await self._permit(context, allocation, "computer.attach", base=base)
         row = await self._row(key)
         if not row or row["base_version"] != task.base_version or row["state"] not in {"online", "offline", "suspended"}:
@@ -836,13 +865,17 @@ class TaskComputerBroker:
         ):
             raise CapabilityUnavailable("No valid connection to the assigned computer")
         same = (conn.host_id, conn.generation) == (row["host_id"], row["generation"])
-        if same and (row["state"] != "online" or row["expires_at"] <= now):
+        # A provider that attests a live placement (`renew`) renews an
+        # expired lease of the same generation; the lease epoch still moves.
+        renewed = (same and row["state"] == "online" and row["expires_at"] <= now
+                   and callable(getattr(self.provider, "renew", None)))
+        if same and not renewed and (row["state"] != "online" or row["expires_at"] <= now):
             raise CapabilityUnavailable("An expired or disconnected registration needs a new generation")
         if row["host_id"] is not None and conn.host_id != row["host_id"]:
             raise CapabilityUnavailable("Enrollment identity changed for the assigned machine")
         if row["generation"] is not None and not same and conn.generation <= row["generation"]:
             raise CapabilityUnavailable("The provider returned a stale computer generation")
-        epoch = row["epoch"] if same else row["epoch"] + 1
+        epoch = row["epoch"] if same and not renewed else row["epoch"] + 1
         async with self.engine.begin() as con:
             await self._authorize(context, key, "computer.attach", base=base)
             if conn.expires_at <= self.clock():
@@ -852,7 +885,7 @@ class TaskComputerBroker:
                 tasks.c.epoch == row["epoch"],
                 tasks.c.state == row["state"],
             ]
-            if same:
+            if same and not renewed:
                 criteria.append(tasks.c.expires_at > self.clock())
             result = await con.execute(
                 tasks.update()
@@ -865,7 +898,7 @@ class TaskComputerBroker:
                     expires_at=sa.case(
                         (tasks.c.expires_at > conn.expires_at, tasks.c.expires_at), else_=conn.expires_at
                     )
-                    if same
+                    if same and not renewed
                     else conn.expires_at,
                 )
             )
@@ -1479,12 +1512,21 @@ class TaskComputerBroker:
             )
             mount = self._mounts[key] = _Mount(registry, asyncio.create_task(registry.synchronize(bound)))
         mount.users += 1
+        self._using[lease.allocation] = self._using.get(lease.allocation, 0) + 1
+        keeper = asyncio.create_task(self._keep(lease)) if callable(getattr(self.provider, "renew", None)) else None
         try:
             topology = await asyncio.shield(mount.ready)
             if not topology.available or not topology.complete or not topology.rows:
                 raise CapabilityUnavailable("The assigned computer has no complete, live catalog")
             yield bound
         finally:
+            if keeper is not None:
+                keeper.cancel()
+                await asyncio.gather(keeper, return_exceptions=True)
+            self._using[lease.allocation] -= 1
+            if not self._using[lease.allocation]:
+                self._using.pop(lease.allocation)
+            self._used[lease.allocation] = time.monotonic()
             mount.users -= 1
             if mount.users == 0:
                 self._mounts.pop(key)
@@ -1500,6 +1542,97 @@ class TaskComputerBroker:
                         await self._yield_control(turn[0], (turn[1],))
                     except (sa.exc.SQLAlchemyError, OSError):
                         pass
+
+    async def _keep(self, lease):
+        """Renew the lease a turn holds while its placement stays live at that generation.
+
+        A turn may last longer than one lease (a long model answer between two
+        tool calls). The provider's `renew(allocation, machine_id, generation)`
+        attests the same live placement; the lease keeps its epoch. A lost
+        placement is not renewed and the next call finds the lease expired."""
+        row = await self._row(lease.allocation)
+        expires = row["expires_at"] if row and row["expires_at"] else self.clock()
+        while True:
+            await asyncio.sleep(max(1.0, (expires - self.clock()) / 3))
+            try:
+                conn = await self.provider.renew(_StoredAllocation(lease.allocation), lease.machine_id, lease.generation)
+            except CapabilityUnavailable:
+                return
+            now = self.clock()
+            if (not isinstance(conn, ComputerConnection) or (conn.host_id, conn.generation) != (lease.host_id, lease.generation)
+                    or not now < conn.expires_at <= now + self.max_lease):
+                return
+            async with self.engine.begin() as con:
+                await con.execute(
+                    tasks.update()
+                    .where(tasks.c.allocation == lease.allocation, tasks.c.epoch == lease.epoch,
+                           tasks.c.state == "online", tasks.c.machine_id == lease.machine_id,
+                           tasks.c.generation == lease.generation, tasks.c.expires_at > now,
+                           tasks.c.expires_at < conn.expires_at)
+                    .values(expires_at=conn.expires_at)
+                )
+            latest = await self._row(lease.allocation)
+            if not latest or latest["epoch"] != lease.epoch or latest["state"] != "online" or not latest["expires_at"]:
+                return
+            expires = latest["expires_at"]
+
+    async def release_idle(self, key, *, idle_seconds):
+        """Trusted host operation: suspend a computer nobody uses, through its provider.
+
+        Called by a provider's idle policy. Nothing happens while a turn holds
+        the computer, while it was attached or released less than
+        `idle_seconds` ago, or unless it is online. The admission is fenced
+        first (`suspending`, a new epoch), then the provider's `suspend_at`
+        seals and releases the placement only if nothing runs there. A busy
+        computer (`code == "computer_busy"`) goes back online for the same
+        generation, and so does one the provider could not seal. Returns
+        "suspended", "busy" or None when nothing was done.
+        """
+        suspend_at = getattr(self.provider, "suspend_at", None)
+        if not callable(suspend_at):
+            raise CapabilityUnavailable("The provider cannot suspend a computer")
+        if self._using.get(key) or key in self._releasing:
+            return None
+        if time.monotonic() - self._used.get(key, self._started) < idle_seconds:
+            return None
+        done = asyncio.get_running_loop().create_future()
+        self._releasing[key] = done
+        try:
+            row = await self._row(key)
+            if not row or row["state"] != "online" or self._using.get(key):
+                return None
+            identity = {name: row[name] for name in ("allocation", "machine_id", "host_id", "generation", "base_version")}
+            epoch = row["epoch"] + 1
+            async with self.engine.begin() as con:
+                result = await con.execute(
+                    tasks.update()
+                    .filter_by(**identity, state="online", epoch=row["epoch"])
+                    .values(state="suspending", epoch=epoch, expires_at=None)
+                )
+            if result.rowcount != 1:
+                return None
+            try:
+                await suspend_at(_StoredAllocation(key), epoch)
+            except BaseException as exc:
+                # Not sealed: the same placement keeps serving at this generation.
+                async with self.engine.begin() as con:
+                    await con.execute(
+                        tasks.update()
+                        .filter_by(**identity, state="suspending", epoch=epoch)
+                        .values(state="online", expires_at=row["expires_at"])
+                    )
+                if getattr(exc, "code", None) == "computer_busy":
+                    self._used[key] = time.monotonic()
+                    return "busy"
+                raise
+            async with self.engine.begin() as con:
+                await con.execute(
+                    tasks.update().filter_by(**identity, state="suspending", epoch=epoch).values(state="suspended")
+                )
+            return "suspended"
+        finally:
+            self._releasing.pop(key, None)
+            done.set_result(None)
 
     def run_binding(self, capability_catalog, select, relocate=None):
         """A `RunContextBinding` that gives a run the computer the host assigns it.
@@ -1720,8 +1853,13 @@ class _RunComputer:
             return
         if not isinstance(task, ComputerTask):
             raise TypeError("A run's computer must be a ComputerTask")
-        await self.broker.provision(context, task)
-        lease = await self.broker.attach(context, task)
+        try:
+            await self.broker.provision(context, task)
+            lease = await self.broker.attach(context, task)
+        except CapabilityUnavailable as exc:
+            if isinstance(exc, ComputerUnavailable):
+                raise
+            raise ComputerUnavailable(str(exc)) from exc
         transfer_id = await self.relocate(request, context, task, lease) if self.relocate is not None else None
         if transfer_id is not None:
             moved = await self.broker.transfer(context, task, transfer_id)

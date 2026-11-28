@@ -155,9 +155,24 @@ CHANNEL_AUTHORIZATION_CONTRACT = 1
 # take the placement over once the previous connection's host stopped.
 RECIPIENT_FENCING_CONTRACT = 1
 
+# Version of the idle release contract: 1 means a node seals on
+# `{"type": "seal", "if_idle": true}` only when its capability host reports
+# nothing running (`CapabilityHost.activity()`), and otherwise answers
+# `{"busy": true}` and keeps serving. A controller with `idle_seconds` then
+# seals placements nobody uses and stops their nodes; the computer is
+# `suspended` and starts again from that seal on its next use. A host reads
+# it to know whether idle computers release their nodes.
+IDLE_SEAL_CONTRACT = 1
+
 
 class StaleController(CapabilityUnavailable):
     code = "stale_controller"
+
+
+class ComputerBusy(CapabilityUnavailable):
+    """The computer is running work, so it is not stopped as idle."""
+
+    code = "computer_busy"
 
 
 class RecipientFence:
@@ -342,6 +357,18 @@ class SealedVolumes:
 
     def seal(self, allocation, machine, generation, data: bytes, sha256: str) -> str:
         """Accept the stopped writer's archive once, retire it, and make it canonical."""
+        return self._seal(allocation, machine, generation, data, sha256, retire=True)
+
+    def suspend(self, allocation, machine, generation, data: bytes, sha256: str) -> str:
+        """Accept an idle writer's archive and make it canonical, keeping its placement.
+
+        The generation is closed (the floor rises to it) but the placement is
+        not retired: the same computer starts again from this archive at a
+        higher generation when it is next used, on whichever node the host
+        chooses. A move away from it later retires it then."""
+        return self._seal(allocation, machine, generation, data, sha256, retire=False)
+
+    def _seal(self, allocation, machine, generation, data, sha256, *, retire):
         if hashlib.sha256(data).hexdigest() != sha256:
             raise VolumeRefused("digest_mismatch", "The archive does not match its digest")
         # Content-addressed, written first and outside the record's
@@ -353,9 +380,11 @@ class SealedVolumes:
         with self._record(allocation) as (record, save):
             if record["writer"] != {"machine": machine, "generation": generation}:
                 raise VolumeRefused("not_writer", "Only the live writer may seal the computer")
-            record["archives"][sha256] = {"machine": machine, "generation": generation, "at": round(time.time(), 3)}
+            record["archives"][sha256] = {"machine": machine, "generation": generation, "at": round(time.time(), 3),
+                                          **({} if retire else {"suspended": True})}
             record["latest"] = sha256
-            record["retired"] = sorted({*record["retired"], machine})
+            if retire:
+                record["retired"] = sorted({*record["retired"], machine})
             record["writer"] = None
             record["admitted"] = None
             record["floor"] = max(record["floor"], generation)
@@ -382,8 +411,14 @@ class SealedVolumes:
             source = transfer.source_machine
             sealed = [sha for sha, row in record["archives"].items()
                       if row["machine"] == source and (transfer.source_generation is None or row["generation"] == transfer.source_generation)]
-            if source not in record["retired"] or record["latest"] not in sealed:
+            if record["latest"] not in sealed:
                 return None
+            if source not in record["retired"]:
+                if record["writer"] is not None:
+                    return None
+                # Suspended while idle: its last seal is canonical and nothing
+                # writes it. Moving it away retires that placement now.
+                record["retired"] = sorted({*record["retired"], source})
             record["transfers"][transfer.transfer_id] = {"sha256": record["latest"], "epoch": record["epoch"]}
             save()
             return ComputerExclusion("stopped", record["latest"], epoch=record["epoch"])
@@ -492,6 +527,8 @@ class _Machine:
         self.fence = None if order is None else order.controller_token
         # When the host last confirmed this placement may keep serving.
         self.confirmed = time.monotonic()
+        # Whether its node seals only when idle (`IDLE_SEAL_CONTRACT`).
+        self.idle_seal = False
 
     @property
     def alive(self):
@@ -512,7 +549,7 @@ class RemoteComputers(GuestTransport):
                  lease_seconds=60, connect_seconds=60, seal_seconds=60, ssl=None, plaintext=False,
                  fencing: FencingProvider | None = None, fencing_policy: FencingPolicy | None = None,
                  authorize_seconds=5, volumes: "SealedVolumes | None" = None, authority=None,
-                 authority_interval: float | None = None):
+                 authority_interval: float | None = None, idle_seconds: float | None = None):
         self.home = Path(home).resolve(strict=True)
         if self.home.stat().st_uid != os.getuid() or self.home.stat().st_mode & 0o077:
             raise PermissionError("Remote computers require a private operator-owned directory")
@@ -521,6 +558,14 @@ class RemoteComputers(GuestTransport):
         if not 0 < authorize_seconds <= lease_seconds:
             raise ValueError("The authorization check runs at least once per lease")
         self.authorize_seconds = authorize_seconds
+        if idle_seconds is not None and (type(idle_seconds) not in (int, float) or not 1 <= idle_seconds <= 86400):
+            raise ValueError("An idle release waits between one second and one day")
+        # How long a placement stays without requests or turns before it is
+        # sealed and its node released; None keeps placements until moved.
+        self.idle_seconds = idle_seconds
+        self._idler = None
+        # What the idle release did, for the host's view and its tests.
+        self.releases: list[dict[str, Any]] = []
         self._watch = None
         if ssl is None:
             if not plaintext or not _loopback(listen[0]):
@@ -564,6 +609,8 @@ class RemoteComputers(GuestTransport):
         host, port = self._server.sockets[0].getsockname()[:2]
         self.address = self.advertise or f"{host}:{port}"
         self._watch = asyncio.create_task(self._watch_authorization())
+        if self.idle_seconds is not None:
+            self._idler = asyncio.create_task(self._watch_idle())
         if self.authority is not None:
             # The endpoint nodes reach while this controller is the active one.
             self.authority.endpoint = self.address
@@ -634,6 +681,70 @@ class RemoteComputers(GuestTransport):
                 elif time.monotonic() - machine.confirmed >= self.lease_seconds:
                     self._deauthorize(machine_id, machine, "authorization_lapsed")
 
+    async def _watch_idle(self):
+        """Release placements nobody uses: sealed, node stopped, computer suspended.
+
+        A placement is a candidate once it has had no request for
+        `idle_seconds`, its node supports the idle seal and nothing is
+        pending on its channel. The broker decides (no turn holds the
+        computer) and the node seals only if its host reports nothing
+        running: no admitted call, no work kept on purpose such as a
+        background shell. Anything else leaves it serving."""
+        interval = min(self.idle_seconds / 4, 5.0)
+        while True:
+            await asyncio.sleep(interval)
+            if not self.active or self.broker is None:
+                continue
+            now = time.monotonic()
+            for machine_id, machine in list(self._machines.items()):
+                if (not machine.alive or not machine.idle_seal or machine.channel.pending
+                        or now - machine.channel.used < self.idle_seconds):
+                    continue
+                try:
+                    outcome = await self.broker.release_idle(machine.allocation, idle_seconds=self.idle_seconds)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    outcome = "failed:" + (getattr(exc, "code", None) or type(exc).__name__)
+                if outcome is not None:
+                    self.releases.append({"allocation": machine.allocation, "machine": machine_id,
+                                          "generation": machine.generation, "outcome": outcome,
+                                          "at": round(time.time(), 3)})
+
+    async def suspend_at(self, allocation, epoch):
+        """Seal an idle placement and release its node; the computer keeps its identity.
+
+        Refused with `ComputerBusy` while its host is running anything, and
+        with `CapabilityUnavailable` when its placement is not connected (its
+        unsealed writes exist only on its node). Repeated after a seal, it
+        changes nothing."""
+        self._require_active()
+        key = allocation.key
+        live = [(machine_id, machine) for machine_id, machine in self._machines.items()
+                if machine.allocation == key and machine.alive]
+        if not live:
+            state = await asyncio.to_thread(self.volumes.state, key)
+            if state["writer"] is None:
+                return
+            raise CapabilityUnavailable("The computer's placement is not connected, so it cannot be sealed now")
+        machine_id, machine = live[0]
+        if not machine.idle_seal:
+            raise ComputerBusy("The computer's node cannot confirm that nothing is running")
+        try:
+            async with asyncio.timeout(self.seal_seconds):
+                result = await machine.channel.request(_fenced({"type": "seal", "if_idle": True}, machine.fence))
+        except TimeoutError as exc:
+            raise ComputerBusy("The computer's node did not answer the idle seal in time") from exc
+        if result.get("busy"):
+            raise ComputerBusy("The computer is still running work")
+        data = base64.b64decode(result["archive"], validate=True)
+        await asyncio.to_thread(self.volumes.suspend, key, machine_id, machine.generation, data, result["sha256"])
+        machine.channel.proc.kill()
+        await asyncio.gather(machine.channel.reader, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(self.seal_seconds):
+                await self.dispatcher.stop(key, machine_id)
+
     def _deauthorize(self, machine_id, machine, code):
         self.refusals.append({"code": code, "machine": machine_id, "generation": machine.generation})
         if self._machines.get(machine_id) is machine:
@@ -641,7 +752,7 @@ class RemoteComputers(GuestTransport):
         machine.channel.proc.kill()
 
     async def close(self):
-        for task in (self._watch, self._hold):
+        for task in (self._watch, self._hold, self._idler):
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -685,6 +796,14 @@ class RemoteComputers(GuestTransport):
                 machine = await self._open(allocation, machine_id, stale_generation)
         await asyncio.to_thread(self.volumes.attest, allocation.key, machine_id, machine.generation, admission_epoch)
         return ComputerConnection(machine_id, machine_id, machine.generation, time.time() + self.lease_seconds)
+
+    async def renew(self, allocation, machine_id, generation):
+        """A fresh lease for the same placement while it is connected at `generation`."""
+        self._require_active()
+        machine = self._machines.get(machine_id)
+        if machine is None or not machine.alive or machine.generation != generation or machine.allocation != allocation.key:
+            raise CapabilityUnavailable("The placement is not connected at this generation")
+        return ComputerConnection(machine_id, machine_id, generation, time.time() + self.lease_seconds)
 
     async def _open(self, allocation, machine_id, stale_generation):
         self._require_active()
@@ -836,6 +955,7 @@ class RemoteComputers(GuestTransport):
 
         channel = GuestChannel(_SocketProcess(reader, writer), _NoLock(), (machine_id, generation), 10**7, remove, MAX_FRAME)
         machine = _Machine(channel, generation, allocation, order)
+        machine.idle_seal = isinstance(hello.get("idle_seal"), int) and hello["idle_seal"] >= IDLE_SEAL_CONTRACT
         self._machines[machine_id] = machine
         try:
             # The node answers only after it restored its disk and holds it.
@@ -930,7 +1050,9 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                                   "generation": order.generation, "attestation": attestation,
                                   "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation),
                                   # The token this node records once welcomed.
-                                  "recipient_fencing": RECIPIENT_FENCING_CONTRACT, "fence": token})
+                                  "recipient_fencing": RECIPIENT_FENCING_CONTRACT, "fence": token,
+                                  # It seals on request only when its host is idle.
+                                  "idle_seal": IDLE_SEAL_CONTRACT})
                       + "\n").encode())
         try:
             await writer.drain()
@@ -1016,6 +1138,20 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                             await writer.drain()
                         break
                 if request.get("type") == "seal":
+                    if request.get("if_idle"):
+                        report = getattr(host, "activity", None)
+                        try:
+                            activity = await report() if callable(report) else {"busy": True, "reason": "unsupported"}
+                        except Exception:
+                            activity = {"busy": True, "reason": "unknown"}
+                        if activity.get("busy", True):
+                            # Something runs or is kept running: keep serving.
+                            with contextlib.suppress(Exception):
+                                writer.write((json.dumps({"type": "response", "id": request.get("id"), "ok": True,
+                                                          "result": {"busy": True, "activity": activity}})
+                                              + "\n").encode())
+                                await writer.drain()
+                            continue
                     sealed = request.get("id")
                     break
                 if token is None:

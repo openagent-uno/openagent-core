@@ -99,6 +99,12 @@ PUBLIC_MESSAGES: dict[str, str] = {
         "the outcome is unknown. Check whether the work was done before "
         "sending the message again."
     ),
+    "computer_unavailable": (
+        "The agent's computer cannot be reached right now: the machine that "
+        "holds it is not answering or could not start it. Its files are not "
+        "opened anywhere else in the meantime. Retry when the machine is "
+        "back, or ask the operator."
+    ),
 }
 
 # Codes whose cause a plain retry of the same message cannot clear: the
@@ -196,6 +202,12 @@ def classify_run_error(error: BaseException | None) -> RunErrorClass:
 
         if isinstance(error, RunTurnError) and error.code != GENERIC:
             return RunErrorClass(error.code)
+        # A failure that names its own public code (for example the run's
+        # computer being unavailable) is not a model provider failure,
+        # whatever its cause says.
+        carried = getattr(error, "public_code", None)
+        if isinstance(carried, str) and carried in PUBLIC_MESSAGES and carried != GENERIC:
+            return RunErrorClass(carried)
 
         status = _status_code(error)
         if status in _UNAMBIGUOUS_STATUS:

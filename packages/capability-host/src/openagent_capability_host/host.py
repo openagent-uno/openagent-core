@@ -268,6 +268,32 @@ class CapabilityHost:
             "manifest_lock": build_manifest_lock(self._inventory.values()),
         }
 
+    async def activity(self) -> dict[str, Any]:
+        """The work this host is doing or was asked to keep running.
+
+        A machine may be stopped while it is idle only if nothing here is
+        running: no admitted call (an effect may be under way) and no work a
+        provider keeps on purpose, such as a background shell. A provider
+        reports that through an optional ``activity()`` returning
+        ``{"kept": n, "kind": "..."}``. A provider whose report fails counts
+        as busy: an unknown state never stops the machine.
+        """
+        kept = []
+        for name, server in sorted(self._servers.items()):
+            report = getattr(server, "activity", None)
+            if not callable(report) or name in self._external_names:
+                continue
+            try:
+                value = await report()
+                count = int(value.get("kept", 0))
+                kind = str(value.get("kind", "work"))[:64]
+            except Exception:
+                count, kind = 1, "unknown"
+            if count:
+                kept.append({"server": name, "kind": kind, "count": count})
+        active = len(self._active)
+        return {"busy": bool(active or kept), "active_calls": active, "kept": kept}
+
     async def call(
         self,
         server: str,

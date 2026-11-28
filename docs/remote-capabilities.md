@@ -986,6 +986,54 @@ Regressions:
   same placement continues, and stale writes are refused. Everything runs on
   one machine, so this is not a proof of high availability.
 
+#### Releasing idle computers
+
+`RemoteComputers(..., idle_seconds=N)` releases a node that serves a computer
+nobody uses, without restarting anything
+(`remote_computers.IDLE_SEAL_CONTRACT`, 1 since this contract). A placement
+is a candidate once its channel had no request for `N` seconds (1 to 86400)
+and nothing is pending on it. The broker's trusted
+`TaskComputerBroker.release_idle(key, idle_seconds=N)` then decides:
+
+- nothing happens while a turn holds the computer (`tools` and the run
+  binding count turns), or when it was attached or released less than `N`
+  seconds ago;
+- otherwise the admission is fenced first (`suspending`, a new epoch, so no
+  call is admitted meanwhile), and the provider's `suspend_at` asks the node
+  for `{"type": "seal", "if_idle": true}`;
+- the node seals only if its capability host reports nothing running
+  (`CapabilityHost.activity()`): no admitted call, so no effect under way,
+  and no work a provider keeps on purpose. The shell provider reports its
+  running background shells. A provider whose report fails counts as busy;
+- a busy node answers `{"busy": true}` and keeps serving; the computer goes
+  back online at the same generation and the idle clock starts again;
+- a sealed node ends its placement (every process of its host stops with it)
+  and the host's dispatcher is told to `stop` it. The archive becomes
+  canonical through `SealedVolumes.suspend`: the generation is closed but the
+  placement is not retired. The computer is `suspended`.
+
+The next attach (a person's message, a timer's run) starts the same computer
+from that archive at a higher generation, on the node the host chooses, with
+the same bytes. A move of a suspended computer is proven by its last seal and
+retires the placement then. A node without the contract never receives the
+conditional seal, so its placements are never released as idle. Without
+`idle_seconds` nothing changes.
+
+Processes a tool detached on its own (outside a provider's declared
+background work) are not seen as kept work and end with the placement.
+
+A turn may last longer than one lease. A provider with `renew(allocation,
+machine_id, generation)` (here: the same placement still connected at that
+generation) renews the lease a turn holds, keeping its epoch, and an attach
+after the lease expired renews a live placement at a new epoch instead of
+refusing it. A lost placement is not renewed.
+
+`tests/public/test_remote_computers_idle.py`: two node processes over TLS. A
+background shell keeps the computer running past the threshold; once it
+ended, the node seals and its placement ends; the next turn reads the same
+files, including the one the background shell wrote, at a higher generation.
+A turn held longer than its lease and the threshold keeps its computer.
+
 #### Excluding a lost placement
 
 `openagent_core.computer_fencing` is the public contract a host uses to prove
@@ -1071,8 +1119,9 @@ processes on one host, not two physical hosts.
 
 `openagent_capability_host.stdio.serve(host, reader, writer)` answers one
 JSON request per line: `catalog`, `call` (with `principal`, and the optional
-`ceiling` and `control_epoch` the broker admitted), `read_resource` and
-`cancel` with the `target` request ID. Each answer carries `ok` and either
+`ceiling` and `control_epoch` the broker admitted), `read_resource`,
+`activity` (what `CapabilityHost.activity()` reports: active calls and work
+providers keep running) and `cancel` with the `target` request ID. Each answer carries `ok` and either
 `result` or the host's `error` with its `code`. Requests run concurrently,
 and closing the input cancels all of them. The controller's guest channel
 sends `cancel` when a caller stops waiting, for example after revocation,

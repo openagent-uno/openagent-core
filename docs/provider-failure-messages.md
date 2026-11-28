@@ -12,6 +12,14 @@ record stores `error_code` and `error_public` next to `error_type`.
 | `request_too_large` | HTTP 413 or a request-body size limit of the model endpoint | No: shorten the conversation, drop attachments or choose another model |
 | `context_length` | The model's context window is exceeded | No |
 | `rate_limit` | Temporary request-rate limit (HTTP 429) | Yes, after the interval |
+| `computer_unavailable` | The run's task computer could not be reached or started (`computer_tasks.ComputerUnavailable`): its node does not answer, or no placement could start. Not a model provider failure | Yes, once the machine is back; the run failed before any model call |
+
+An exception that carries an allowlisted `public_code` attribute is
+classified by it before its cause is read. The run binding of
+`TaskComputerBroker.run_binding` raises `ComputerUnavailable` (code
+`computer_unavailable`) when provisioning or attaching the run's computer
+fails, so a connection timeout to a lost node is not reported as the model
+provider timing out, and model fallback does not apply.
 
 HTTP 402 and 413 are recognised by status code whatever exception wraps
 them, including a rate-limit error raised by a retry layer, and by the
