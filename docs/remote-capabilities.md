@@ -1016,6 +1016,21 @@ and nothing is pending on it. The broker's trusted
   canonical through `SealedVolumes.suspend`: the generation is closed but the
   placement is not retired. The computer is `suspended`.
 
+The idle decision is atomic at both ends. The broker fences the admission
+before asking the node: a turn that starts meanwhile waits for the release
+and then wakes the computer, so its effect runs once. The node decides in the
+loop that reads requests: it seals only if no request it handed to its host
+is still unanswered and the host reports nothing running, and it reads no
+further request once sealed.
+
+A disk larger than the archive transport (`MAX_ARCHIVE`, measured from file
+metadata, nothing read) is not carried: the node ends the placement and keeps
+its disk ("parked"). The writer stays recorded, `verify` says its data are
+only on that node, and the computer resumes there, exclusively, at the same
+generation. `archive_directory` refuses such a disk before reading it and
+never holds more than the limit in memory (`ArchiveTooLarge`). The release
+history kept for the host is bounded.
+
 The next attach (a person's message, a timer's run) starts the same computer
 from that archive at a higher generation, on the node the host chooses, with
 the same bytes. A move of a suspended computer is proven by its last seal and

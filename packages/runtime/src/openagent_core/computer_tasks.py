@@ -867,8 +867,10 @@ class TaskComputerBroker:
         same = (conn.host_id, conn.generation) == (row["host_id"], row["generation"])
         # A provider that attests a live placement (`renew`) renews an
         # expired lease of the same generation; the lease epoch still moves.
-        renewed = (same and row["state"] == "online" and row["expires_at"] <= now
-                   and callable(getattr(self.provider, "renew", None)))
+        # A computer suspended on its own disk (parked) resumes as the same
+        # writer, attested by the volume record, at a new epoch.
+        renewed = (same and callable(getattr(self.provider, "renew", None))
+                   and (row["state"] == "suspended" or (row["state"] == "online" and row["expires_at"] <= now)))
         if same and not renewed and (row["state"] != "online" or row["expires_at"] <= now):
             raise CapabilityUnavailable("An expired or disconnected registration needs a new generation")
         if row["host_id"] is not None and conn.host_id != row["host_id"]:
@@ -1586,7 +1588,8 @@ class TaskComputerBroker:
         seals and releases the placement only if nothing runs there. A busy
         computer (`code == "computer_busy"`) goes back online for the same
         generation, and so does one the provider could not seal. Returns
-        "suspended", "busy" or None when nothing was done.
+        "suspended", "parked" (suspended on its node's own disk), "busy" or
+        None when nothing was done.
         """
         suspend_at = getattr(self.provider, "suspend_at", None)
         if not callable(suspend_at):
@@ -1612,7 +1615,7 @@ class TaskComputerBroker:
             if result.rowcount != 1:
                 return None
             try:
-                await suspend_at(_StoredAllocation(key), epoch)
+                kept = await suspend_at(_StoredAllocation(key), epoch)
             except BaseException as exc:
                 # Not sealed: the same placement keeps serving at this generation.
                 async with self.engine.begin() as con:
@@ -1629,7 +1632,8 @@ class TaskComputerBroker:
                 await con.execute(
                     tasks.update().filter_by(**identity, state="suspending", epoch=epoch).values(state="suspended")
                 )
-            return "suspended"
+            # "parked": suspended on its node's own disk (too large to carry).
+            return "parked" if kept == "parked" else "suspended"
         finally:
             self._releasing.pop(key, None)
             done.set_result(None)

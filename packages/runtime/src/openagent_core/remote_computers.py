@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import contextlib
 import fcntl
 import hashlib
@@ -250,9 +251,41 @@ def order_mac(secret: str, allocation: str, machine: str, generation: int) -> st
     return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
 
 
+class ArchiveTooLarge(ValueError):
+    """The disk does not fit this transport's archive limit; nothing larger was held in memory."""
+
+
+class _BoundedBuffer(io.BytesIO):
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+
+    def write(self, data):
+        if self.tell() + len(data) > self.limit:
+            raise ArchiveTooLarge("The computer's disk exceeds this transport's archive limit")
+        return super().write(data)
+
+
+def disk_bytes(directory: Path, stop_above: int | None = None) -> int:
+    """The bytes of a disk's regular files, from metadata only (nothing is read)."""
+    total = 0
+    for path in Path(directory).rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            total += path.stat().st_size
+            if stop_above is not None and total > stop_above:
+                break
+    return total
+
+
 def archive_directory(directory: Path) -> bytes:
-    """A deterministic archive of a disk: sorted entries, fixed owner and times."""
-    buffer = io.BytesIO()
+    """A deterministic archive of a disk: sorted entries, fixed owner and times.
+
+    Bounded: a disk whose files alone exceed `MAX_ARCHIVE` is refused before
+    anything is read, and the archive itself never grows past the limit in
+    memory (`ArchiveTooLarge`)."""
+    if disk_bytes(directory, stop_above=MAX_ARCHIVE) > MAX_ARCHIVE:
+        raise ArchiveTooLarge("The computer's disk exceeds this transport's archive limit")
+    buffer = _BoundedBuffer(MAX_ARCHIVE)
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for path in sorted(Path(directory).rglob("*")):
             if path.is_symlink() or not (path.is_file() or path.is_dir()):
@@ -267,10 +300,7 @@ def archive_directory(directory: Path) -> bytes:
                     archive.addfile(info, stream)
             else:
                 archive.addfile(info)
-    data = buffer.getvalue()
-    if len(data) > MAX_ARCHIVE:
-        raise ValueError("The computer's disk exceeds this transport's archive limit")
-    return data
+    return buffer.getvalue()
 
 
 def restore_archive(data: bytes, sha256: str, directory: Path) -> None:
@@ -623,7 +653,7 @@ class RemoteComputers(GuestTransport):
         self.idle_seconds = idle_seconds
         self._idler = None
         # What the idle release did, for the host's view and its tests.
-        self.releases: list[dict[str, Any]] = []
+        self.releases = collections.deque(maxlen=256)
         self._watch = None
         if ssl is None:
             if not plaintext or not _loopback(listen[0]):
@@ -795,6 +825,16 @@ class RemoteComputers(GuestTransport):
             raise ComputerBusy("The computer's node did not answer the idle seal in time") from exc
         if result.get("busy"):
             raise ComputerBusy("The computer is still running work")
+        if result.get("parked"):
+            # Too large to carry: the node ended the placement and kept its
+            # disk. The writer stays recorded, so the computer resumes on
+            # that node, exclusively, at the same generation.
+            machine.channel.proc.kill()
+            await asyncio.gather(machine.channel.reader, return_exceptions=True)
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(self.seal_seconds):
+                    await self.dispatcher.stop(key, machine_id)
+            return "parked"
         data = base64.b64decode(result["archive"], validate=True)
         await asyncio.to_thread(self.volumes.suspend, key, machine_id, machine.generation, data, result["sha256"])
         machine.channel.proc.kill()
@@ -1059,6 +1099,27 @@ def _accepts_peer(function):
 # The node's side
 
 
+class _Answers:
+    """The host's writer, noting which requests were answered."""
+
+    def __init__(self, writer, inflight):
+        self.writer, self.inflight = writer, inflight
+
+    def write(self, data):
+        for line in bytes(data).splitlines():
+            with contextlib.suppress(ValueError, AttributeError):
+                frame = json.loads(line)
+                if frame.get("type") == "response":
+                    self.inflight.discard(frame.get("id"))
+        self.writer.write(data)
+
+    async def drain(self):
+        await self.writer.drain()
+
+    def __getattr__(self, name):
+        return getattr(self.writer, name)
+
+
 async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Path, Path], Awaitable[Any]], *,
                           ssl=None, plaintext=False):
     """Run one placement on this node until it is sealed or its connection ends.
@@ -1158,8 +1219,11 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
             claim.stop()
             raise
         inner = asyncio.StreamReader(limit=MAX_FRAME)
-        serving = asyncio.create_task(serve(host, inner, writer))
-        sealed, superseded = None, False
+        # Requests handed to the host and not yet answered: the idle seal is
+        # decided in this loop, so nothing handed over is still running.
+        inflight: set = set()
+        serving = asyncio.create_task(serve(host, inner, _Answers(writer, inflight)))
+        sealed, superseded, parked = None, False, False
 
         async def watch():
             # A later controller's token was recorded: end this connection, so
@@ -1191,6 +1255,8 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                             if request.get("fence") != token:
                                 raise StaleController("The request does not carry this placement's controller token")
                             if request.get("type") != "seal":
+                                if request.get("type") != "cancel":
+                                    inflight.add(request.get("id"))
                                 inner.feed_data(line)
                     except StaleController:
                         # Refused before the host saw it: nothing ran.
@@ -1209,6 +1275,17 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                             activity = await report() if callable(report) else {"busy": True, "reason": "unsupported"}
                         except Exception:
                             activity = {"busy": True, "reason": "unknown"}
+                        if inflight:
+                            activity = {**activity, "busy": True, "inflight": len(inflight)}
+                        if not activity.get("busy", True) and await asyncio.to_thread(disk_bytes, disk, MAX_ARCHIVE) > MAX_ARCHIVE:
+                            # Larger than the archive transport: suspended on
+                            # its own disk instead, nothing read into memory.
+                            with contextlib.suppress(Exception):
+                                writer.write((json.dumps({"type": "response", "id": request.get("id"), "ok": True,
+                                                          "result": {"parked": True}}) + "\n").encode())
+                                await writer.drain()
+                            parked = True
+                            break
                         if activity.get("busy", True):
                             # Something runs or is kept running: keep serving.
                             with contextlib.suppress(Exception):
@@ -1220,6 +1297,8 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                     sealed = request.get("id")
                     break
                 if token is None:
+                    if request.get("type") != "cancel":
+                        inflight.add(request.get("id"))
                     inner.feed_data(line)
         finally:
             if watcher is not None:
@@ -1231,6 +1310,8 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
             claim.stop()
         if superseded:
             return {"outcome": "superseded"}
+        if parked:
+            return {"outcome": "parked"}
         if sealed is None:
             return {"outcome": "disconnected"}
         data = await asyncio.to_thread(archive_directory, disk)

@@ -178,6 +178,54 @@ class IdleRelease(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((again.machine_id, again.generation), (lease.machine_id, lease.generation))
         self.assertGreater(again.epoch, lease.epoch)
 
+    async def test_a_turn_that_starts_during_the_release_waits_and_its_effect_runs_once(self):
+        first, _ = await self.turn([["write_file", {"path": "report.txt", "content": "kept"}]])
+        entered, gate = asyncio.Event(), asyncio.Event()
+        original = self.machines.suspend_at
+
+        async def held(allocation, epoch):
+            # The barrier: the admission is fenced, the node not yet asked.
+            entered.set()
+            await gate.wait()
+            return await original(allocation, epoch)
+
+        self.machines.suspend_at = held
+        await asyncio.wait_for(entered.wait(), 30)
+        turn = asyncio.create_task(self.turn([["shell_exec", {"command": "printf x >> effects.txt"}],
+                                              ["read_text_file", {"path": "effects.txt"}],
+                                              ["read_text_file", {"path": "report.txt"}]]))
+        await asyncio.sleep(1)
+        self.assertFalse(turn.done(), "the message ran while the computer was being sealed")
+        gate.set()
+        lease, outputs = await asyncio.wait_for(turn, 90)
+        self.assertEqual([self.text(output) for output in outputs[1:]], ["x", "kept"])
+        self.assertGreater(lease.generation, first.generation)
+        self.assertIn("suspended", [row["outcome"] for row in self.machines.releases])
+
+    async def test_a_disk_larger_than_the_archive_limit_is_parked_on_its_node(self):
+        first, outputs = await self.turn([["shell_exec", {"command": "head -c 25300000 /dev/urandom > big.bin && printf ok"}],
+                                          ["write_file", {"path": "report.txt", "content": "large"}]])
+        self.assertFalse(any(output.get("isError") for output in outputs), outputs)
+
+        async def parked():
+            return any(row["outcome"] == "parked" for row in self.machines.releases)
+
+        self.assertTrue(await self.until(parked, 40), list(self.machines.releases))
+        self.assertEqual((await self.state(first.allocation))["state"], "suspended")
+        record = self.machines.volumes.state(first.allocation)
+        # Nothing was carried: its writer stays, its data only on that node.
+        self.assertEqual(record["writer"], {"machine": first.machine_id, "generation": first.generation})
+        self.assertIsNone(record["latest"])
+        report = self.machines.volumes.verify(first.allocation)
+        self.assertEqual((report["state"], report["recoverable"], report["writesSinceSealOnNode"]), ("no_seal", False, True))
+        self.assertNotIn(first.machine_id, self.machines._machines)
+        again, outputs = await self.turn([["read_text_file", {"path": "report.txt"}],
+                                          ["shell_exec", {"command": "wc -c < big.bin"}]])
+        self.assertEqual(self.text(outputs[0]), "large")
+        self.assertIn("25300000", self.text(outputs[1]))
+        # Resumed exclusively on its own disk, at the same generation.
+        self.assertEqual((again.machine_id, again.generation), (first.machine_id, first.generation))
+
     async def _released(self, outcome):
         return any(row["outcome"] == outcome for row in self.machines.releases)
 
@@ -349,3 +397,23 @@ class Recoverability(unittest.TestCase):
         junk = b"not an archive"
         other.suspend("j", "m", 1, junk, hashlib.sha256(junk).hexdigest())
         self.assertEqual(other.verify("j")["state"], "unreadable")
+
+
+class BoundedArchive(unittest.TestCase):
+    def test_a_disk_just_over_the_limit_is_refused_before_it_is_read(self):
+        import tracemalloc
+
+        from openagent_core.remote_computers import MAX_ARCHIVE, ArchiveTooLarge, archive_directory
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        with (root / "big.bin").open("wb") as stream:
+            for _ in range(MAX_ARCHIVE // (1 << 20) + 1):
+                stream.write(os.urandom(1 << 20))
+        tracemalloc.start()
+        try:
+            with self.assertRaises(ArchiveTooLarge):
+                archive_directory(root)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1 << 20, "the archive was read into memory")
