@@ -1101,9 +1101,11 @@ sealed into the store in pieces, as above), then the next machine recorded.
 The computer is `offline` afterwards and its next turn starts it on the new
 machine from the store. Only a `suspended` computer is evacuated, never while
 a turn uses it or an idle release runs; a turn arriving meanwhile waits for
-it, and `transfer` waits too. Repeat the same ID after an interruption; a
+it, and `transfer` waits too. Repeat the same ID after an interruption (a cut
+before the commit leaves the disk on its node and resumes at its offset); a
 turn whose relocation names the same ID resumes the same transfer. Test:
-`test_the_host_evacuates_a_parked_disk_without_a_turn`.
+`test_the_host_evacuates_a_parked_disk_without_a_turn`,
+`test_an_evacuation_cut_before_its_commit_resumes_under_the_same_id`.
 
 #### Verifying that a computer can be recovered
 

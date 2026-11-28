@@ -316,6 +316,37 @@ class IdleRelease(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.nodes.log[-1]["node"], "node-b")
         self.assertNotEqual(moved.machine_id, first.machine_id)
 
+    async def test_an_evacuation_cut_before_its_commit_resumes_under_the_same_id(self):
+        from openagent_core.remote_computers import STREAM_CHUNK
+
+        first, outputs = await self.turn([["shell_exec", {"command": "head -c 25300000 /dev/urandom > big.bin && printf ok"}]])
+        self.assertFalse(any(output.get("isError") for output in outputs), outputs)
+        self.assertTrue(await self.until(lambda: self._released("parked"), 40), list(self.machines.releases))
+        store = self.machines.volumes.archives
+        original, pieces = store.append_archive, {"n": 0}
+
+        def cut(*args):
+            pieces["n"] += 1
+            if pieces["n"] == 3:
+                raise ValueError("the controller stopped receiving")
+            return original(*args)
+
+        store.append_archive = cut
+        with self.assertRaises(Exception):
+            await self.broker.evacuate(first.allocation, "evacuate-cut")
+        cut_at = self.machines.transfers[-1]
+        self.assertEqual(store.archive_partial(first.allocation, cut_at["sha256"]), 2 * STREAM_CHUNK)
+        # Not carried: its disk is still its node's only, nothing canonical in the store.
+        record = self.machines.volumes.state(first.allocation)
+        self.assertEqual(record["writer"]["machine"], first.machine_id)
+        self.assertIsNone(record["latest"])
+        store.append_archive = original
+        done = await self.broker.evacuate(first.allocation, "evacuate-cut")
+        self.assertEqual(done.state, "completed")
+        resumed = self.machines.transfers[-1]
+        self.assertEqual((resumed["sha256"], resumed["resumedAt"]), (cut_at["sha256"], 2 * STREAM_CHUNK))
+        self.assertEqual(self.machines.volumes.verify(first.allocation)["state"], "verified")
+
     async def _released(self, outcome):
         return any(row["outcome"] == outcome for row in self.machines.releases)
 
