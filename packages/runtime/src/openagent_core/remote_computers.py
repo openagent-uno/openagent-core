@@ -344,6 +344,10 @@ class SealedVolumes:
                 # The decisions say which archive the computer continues from;
                 # without those bytes it is never started empty instead.
                 raise VolumeRefused("volume_unavailable", "The sealed archive this computer continues from is not available")
+            if record["latest"] is not None:
+                # Intact before anyone is admitted: a damaged archive leaves
+                # no writer behind, so the computer starts once it is repaired.
+                self.read(allocation, record["latest"])
             record["writer"] = {"machine": machine, "generation": generation}
             record["admitted"] = machine
             record["floor"] = max(record["floor"], generation - 1)

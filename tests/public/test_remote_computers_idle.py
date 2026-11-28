@@ -332,6 +332,17 @@ class Recoverability(unittest.TestCase):
         self.assertEqual((gone["state"], gone["recoverable"]), ("missing", False))
         stored.write_bytes(original)
         self.assertEqual(volumes.verify("k")["state"], "verified")
+        # A damaged archive refuses the next placement and leaves no writer behind.
+        fresh = SealedVolumes(root / "fresh")
+        fresh.begin("f", "m", 1)
+        fresh.suspend("f", "m", 1, data, sha)
+        kept = next(path for path in (root / "fresh").rglob("*") if path.is_file() and sha in path.name)
+        kept.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        with self.assertRaises(CapabilityUnavailable):
+            fresh.begin("f", "m", 2)
+        self.assertIsNone(fresh.state("f")["writer"])
+        kept.write_bytes(original)
+        self.assertEqual(fresh.begin("f", "m", 2), sha)
         # Intact bytes that are not an archive.
         other = SealedVolumes(root / "other")
         other.begin("j", "m", 1)
