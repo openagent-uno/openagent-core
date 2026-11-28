@@ -453,3 +453,43 @@ async def test_heartbeat_waiting_on_a_worker_lock_cannot_revive_an_expired_epoch
         assert not await store.worker_lease_ready()
     finally:
         await store.close()
+
+
+async def test_a_lost_workers_never_started_run_is_withdrawn_and_admitted_again_by_another(pg):
+    from openagent_core import RunRequest
+    from openagent_core.contracts import WITHDRAWN_BEFORE_START
+
+    a, b = pg(), pg()
+    await a.start()
+    await b.start()
+    try:
+        context = make_context()
+        started = RunRequest("started", "session", "key-started", "hold")
+        waiting = RunRequest("waiting", "session", "key-waiting", "hello")
+        assert (await a.accept(started, context))[1]
+        await a.transition("started", "running")
+        assert (await a.accept(waiting, context))[1]
+        assert (await a.get("waiting")).status == "queued"
+        async with b._db() as db:
+            await db.execute("UPDATE workers SET expires_at=clock_timestamp() WHERE id=%s", (a._worker,))
+        await b.recover()
+        assert (await b.get("started")).status == "interrupted"
+        withdrawn = await b.get("waiting")
+        assert (withdrawn.status, withdrawn.output) == ("cancelled", WITHDRAWN_BEFORE_START)
+        # Another request under the key: refused; the same request: admitted again, for B.
+        assert await b.readmit_withdrawn("waiting", "another digest") is None
+        again = await b.readmit_withdrawn("waiting", withdrawn.request_digest)
+        assert again is not None and again.status == "queued"
+        await b.transition("waiting", "running")
+        await b.transition("waiting", "success", output="hello")
+        assert (await b.get("waiting")).status == "success"
+        # The lost worker is fenced: it never advances it, and it is never admitted twice.
+        from openagent_core.contracts import WorkerLeaseExpired
+        with pytest.raises(WorkerLeaseExpired):
+            await a.transition("waiting", "failed")
+        assert (await b.get("waiting")).status == "success"
+        assert await b.readmit_withdrawn("waiting", withdrawn.request_digest) is None
+        assert (await b.get("started")).status == "interrupted"
+    finally:
+        await a.close()
+        await b.close()

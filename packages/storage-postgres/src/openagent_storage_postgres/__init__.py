@@ -22,6 +22,7 @@ from openagent_core.contracts import (
     WorkerLeaseExpired,
     SessionRef,
     TERMINAL_STATUSES,
+    WITHDRAWN_BEFORE_START,
     canonical_json,
 )
 from .sessions import RUN_AUDIENCE, Sessions, _audience, _members
@@ -247,6 +248,11 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                 )
             ).fetchall()
             for row in victims:
+                if row["status"] == "queued":
+                    # Never started by the lost worker: nothing ran, and the
+                    # same key admits it again (RUN_WITHDRAWAL_CONTRACT).
+                    await self._terminal(db, row, "cancelled", dict(WITHDRAWN_BEFORE_START))
+                    continue
                 error = dict(reason="worker_lease_expired", effects="unknown", retry_allowed=False)
                 calls = await (
                     await db.execute(
@@ -622,6 +628,26 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
             task = asyncio.current_task()
             self._executing[ident] = task
             task.add_done_callback(lambda completed: self._executing.pop(ident, None))
+            return _record(await cur.fetchone())
+
+    async def readmit_withdrawn(self, ident, request_digest):
+        """Admit again, for this worker, a run withdrawn before it started.
+
+        The run becomes this worker's: the lost worker that never started
+        it can no longer advance it."""
+        async with self._db() as db:
+            await self._fence(db)
+            row = await self._run(db, ident, locked=True)
+            output = row["output"]
+            if (row["status"] != "cancelled" or not isinstance(output, dict)
+                    or output.get("reason") != WITHDRAWN_BEFORE_START["reason"] or row["digest"] != request_digest):
+                return None
+            cur = await db.execute(
+                "UPDATE runs SET status='queued',output=NULL,finished_at=NULL,worker=%s WHERE agent=%s AND id=%s RETURNING *",
+                (self._worker, self.agent_id, ident),
+            )
+            await self._event(db, ident, "run.readmitted", {"status": "queued", "request_digest": request_digest})
+            await self._notices.publish(db, "run", ident)
             return _record(await cur.fetchone())
 
     async def request_cancel(self, ident):

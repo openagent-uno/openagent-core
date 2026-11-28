@@ -18,9 +18,11 @@ key then starts it like a new admission; another request under that key is
 refused (`IdempotencyConflict`). A store without the method keeps the
 withdrawn outcome and the run is not admitted again.
 
-The SQLite store implements both the withdrawal at recovery and the
-readmission. The PostgreSQL store, which reconciles runs by worker lease,
-keeps its earlier behaviour.
+The SQLite and PostgreSQL stores implement both the withdrawal at recovery
+and the readmission. In PostgreSQL the recovery runs when a worker's lease
+expired: its runs that never started end withdrawn, its started runs
+interrupted. The readmission makes the run the readmitting worker's, so the
+lost worker, fenced by its expired lease, can never advance it.
 
 A host that moves or restarts an installation can therefore resubmit what it
 had accepted with the same identity: the work accepted and never started runs
@@ -28,4 +30,6 @@ exactly once at the destination, and work that had started is reported
 interrupted without being replayed.
 
 Tests: `tests/public/test_run_withdrawal.py` (close with a run executing and
-one waiting; a lost runtime; another request under a withdrawn key).
+one waiting; a lost runtime; another request under a withdrawn key) and, with
+a disposable PostgreSQL, `tests/public/test_postgres_runtime.py`
+(`test_a_lost_workers_never_started_run_is_withdrawn_and_admitted_again_by_another`).
