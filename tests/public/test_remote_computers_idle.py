@@ -478,3 +478,76 @@ class BoundedArchive(unittest.TestCase):
         finally:
             tracemalloc.stop()
         self.assertLess(peak, 1 << 20, "the archive was read into memory")
+
+
+class StagedRestore(unittest.IsolatedAsyncioTestCase):
+    """A streamed restore lands in a private staging directory, checked, or nowhere."""
+
+    async def test_announced_size_completeness_and_interruption_leave_no_disk(self):
+        import base64
+        import hashlib
+        import shutil
+
+        from openagent_core.remote_computers import _receive_streamed_restore, archive_directory_to
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        source = root / "source"
+        source.mkdir()
+        (source / "report.txt").write_text("restored")
+        sha, size = archive_directory_to(source, root / "archive.tar")
+        data = (root / "archive.tar").read_bytes()
+
+        def feed(pieces, end=True):
+            reader = asyncio.StreamReader()
+            for piece in pieces:
+                reader.feed_data((json.dumps({"type": "restore_chunk", "data": base64.b64encode(piece).decode()}) + "\n").encode())
+            if end:
+                reader.feed_data(b'{"type": "restore_end"}\n')
+            reader.feed_eof()
+            return reader
+
+        for name, reader, announced, code in [
+            ("oversized", feed([data, b"x"]), size, "restore_oversized"),
+            ("incomplete", feed([data[:-10]]), size, "restore_incomplete"),
+            ("interrupted", feed([data[:100]], end=False), size, "restore_interrupted"),
+        ]:
+            staged = root / ("staging-" + name)
+            staged.mkdir()
+            self.assertEqual(await _receive_streamed_restore(reader, announced, sha, staged), code, name)
+            self.assertFalse((staged / "disk").exists(), name)
+            shutil.rmtree(staged)
+        staged = root / "staging-ok"
+        staged.mkdir()
+        self.assertIsNone(await _receive_streamed_restore(feed([data[:4096], data[4096:]]), size, sha, staged))
+        self.assertEqual((staged / "disk" / "report.txt").read_text(), "restored")
+        # A damaged archive of the announced size is refused by its digest.
+        staged = root / "staging-damaged"
+        staged.mkdir()
+        damaged = bytearray(data)
+        damaged[len(damaged) // 2] ^= 1
+        with self.assertRaises(ValueError):
+            await _receive_streamed_restore(feed([bytes(damaged)]), size, sha, staged)
+        self.assertFalse((staged / "disk" / "report.txt").exists())
+        self.assertEqual(hashlib.sha256(data).hexdigest(), sha)
+
+    def test_many_small_files_restore_in_bounded_memory(self):
+        import tracemalloc
+
+        from openagent_core.remote_computers import archive_directory_to, restore_archive_file
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        source = root / "source"
+        for index in range(20000):
+            folder = source / f"d{index % 100}"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"f{index}.txt").write_text(str(index))
+        sha, _ = archive_directory_to(source, root / "archive.tar")
+        tracemalloc.start()
+        try:
+            restore_archive_file(root / "archive.tar", sha, root / "restored")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual((root / "restored" / "d7" / "f19907.txt").read_text(), "19907")
+        # The entries are never held as one list (20,000 TarInfo objects).
+        self.assertLess(peak, 8 << 20, peak)

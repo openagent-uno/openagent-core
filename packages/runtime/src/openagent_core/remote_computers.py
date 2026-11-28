@@ -62,6 +62,7 @@ import ipaddress
 import json
 import os
 import secrets
+import shutil
 import ssl as _ssl
 import tarfile
 import time
@@ -298,9 +299,20 @@ def archive_directory(directory: Path) -> bytes:
     return buffer.getvalue()
 
 
+def _sorted_tree(directory: Path):
+    """Every entry under directory in a fixed order, one directory listed at a time."""
+    with os.scandir(directory) as listing:
+        entries = sorted(listing, key=lambda entry: entry.name)
+    for entry in entries:
+        path = Path(entry.path)
+        yield path
+        if entry.is_dir(follow_symlinks=False):
+            yield from _sorted_tree(path)
+
+
 def _write_archive(directory: Path, fileobj) -> None:
     with tarfile.open(fileobj=fileobj, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        for path in sorted(Path(directory).rglob("*")):
+        for path in _sorted_tree(Path(directory)):
             if path.is_symlink() or not (path.is_file() or path.is_dir()):
                 continue
             info = archive.gettarinfo(str(path), arcname=str(path.relative_to(directory)))
@@ -313,6 +325,7 @@ def _write_archive(directory: Path, fileobj) -> None:
                     archive.addfile(info, stream)
             else:
                 archive.addfile(info)
+            archive.members = []
 
 
 def archive_directory_to(directory: Path, target: Path) -> tuple[str, int]:
@@ -340,11 +353,15 @@ def restore_archive_file(path: Path, sha256: str, directory: Path) -> None:
     if digest.hexdigest() != sha256:
         raise ValueError("The archive does not match its digest")
     directory = Path(directory)
-    with Path(path).open("rb") as stream, tarfile.open(fileobj=stream, mode="r") as archive:
-        for member in archive.getmembers():
+    # Read as a stream, one entry at a time: the entries' metadata is never
+    # held as a whole list, however many files the disk has.
+    with Path(path).open("rb") as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
+        for member in archive:
             if not (member.isfile() or member.isdir()) or member.name.startswith("/") or ".." in Path(member.name).parts:
                 raise ValueError("The archive holds an entry outside the disk")
-        archive.extractall(directory, filter="data")
+            archive.extract(member, directory, filter="data")
+            # TarFile keeps every entry read; a disk of many files must not.
+            archive.members = []
 
 
 def restore_archive(data: bytes, sha256: str, directory: Path) -> None:
@@ -1098,15 +1115,22 @@ class RemoteComputers(GuestTransport):
             sealed = await machine.channel.request(_fenced({"type": "seal", "stream": True}, machine.fence))
         digest, size = sealed["sha256"], int(sealed["bytes"])
         store = self.volumes.archives
+        discard = getattr(store, "discard_partials", None)
+        if callable(discard):
+            # A partial of another archive of this computer is abandoned now.
+            await asyncio.to_thread(discard, key, digest)
         offset = await asyncio.to_thread(store.archive_partial, key, digest)
+        free = getattr(store, "free_bytes", None)
+        if callable(free) and await asyncio.to_thread(free, key) < size - offset + (64 << 20):
+            raise ValueError("The controller's store has no room for this computer's archive")
         self.transfers.append({"allocation": key, "machine": machine_id, "sha256": digest, "bytes": size, "resumedAt": offset})
         while offset < size:
             async with asyncio.timeout(self.seal_seconds):
                 piece = await machine.channel.request(_fenced({"type": "chunk", "offset": offset, "length": min(STREAM_CHUNK, size - offset)},
                                                               machine.fence))
             data = base64.b64decode(piece["data"], validate=True)
-            if not data:
-                raise ValueError("The node sent an empty piece")
+            if len(data) != min(STREAM_CHUNK, size - offset):
+                raise ValueError("The node sent a piece of another size")
             offset = await asyncio.to_thread(store.append_archive, key, digest, offset, data)
         await asyncio.to_thread(store.commit_archive, key, digest)
         await asyncio.to_thread(self.volumes.seal_streamed, key, machine_id, machine.generation, digest, retire=True)
@@ -1244,6 +1268,34 @@ class RemoteComputers(GuestTransport):
             return
         if not ready.done():
             ready.set_result(machine)
+
+
+async def _receive_streamed_restore(reader, size, sha256, staged):
+    """Receive an announced archive in pieces into `staged`, check it and extract it there.
+
+    Returns a refusal code, or None once `staged / "disk"` holds the restore.
+    The announced size, the bytes received and the free space are checked
+    before and while pieces arrive."""
+    if size <= 0 or shutil.disk_usage(staged).free < 2 * size + (64 << 20):
+        return "insufficient_space"
+    incoming, received = staged / "restore.tar", 0
+    with incoming.open("wb") as stream:
+        while True:
+            piece = json.loads(await reader.readline() or b"{}")
+            if piece.get("type") == "restore_end":
+                break
+            if piece.get("type") != "restore_chunk":
+                return "restore_interrupted"
+            data = base64.b64decode(piece["data"], validate=True)
+            received += len(data)
+            if received > size:
+                return "restore_oversized"
+            stream.write(data)
+    if received != size:
+        return "restore_incomplete"
+    await asyncio.to_thread(restore_archive_file, incoming, sha256, staged / "disk")
+    incoming.unlink()
+    return None
 
 
 async def _serve_streamed_seal(root, disk, request_id, reader, writer, token):
@@ -1409,26 +1461,23 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                 await asyncio.to_thread(recipient.admit, token)
             except StaleController:
                 return {"outcome": "refused", "code": "stale_controller"}
-        if welcome.get("archive"):
-            await asyncio.to_thread(restore_archive, base64.b64decode(welcome["archive"]), welcome["restore"], disk)
-        elif welcome.get("stream_bytes"):
-            # The archive follows in pieces: written to a file, checked, then restored.
-            incoming = root / "restore.tar"
-            received = 0
-            with incoming.open("wb") as stream:
-                while True:
-                    piece = json.loads(await reader.readline() or b"{}")
-                    if piece.get("type") == "restore_end":
-                        break
-                    if piece.get("type") != "restore_chunk":
-                        return {"outcome": "refused", "code": "restore_interrupted"}
-                    data = base64.b64decode(piece["data"], validate=True)
-                    stream.write(data)
-                    received += len(data)
-            if received != int(welcome["stream_bytes"]):
-                return {"outcome": "refused", "code": "restore_incomplete"}
-            await asyncio.to_thread(restore_archive_file, incoming, welcome["restore"], disk)
-            incoming.unlink()
+        # A restore goes to a staging directory of this attempt only; the disk
+        # receives it after this node's own fence, never half extracted.
+        staged = None
+        if welcome.get("archive") or welcome.get("stream_bytes"):
+            staged = root / ("staging-" + secrets.token_hex(8))
+            staged.mkdir(mode=0o700)
+            try:
+                if welcome.get("archive"):
+                    await asyncio.to_thread(restore_archive, base64.b64decode(welcome["archive"]), welcome["restore"], staged / "disk")
+                else:
+                    refusal = await _receive_streamed_restore(reader, int(welcome["stream_bytes"]), welcome["restore"], staged)
+                    if refusal is not None:
+                        shutil.rmtree(staged, ignore_errors=True)
+                        return {"outcome": "refused", "code": refusal}
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
         # This node's own fence: one writer process for this placement's disk.
         # A later controller's placement waits for the earlier connection's
         # host to stop (it does once it sees the recorded token).
@@ -1444,6 +1493,19 @@ async def serve_placement(order: dict[str, Any], home, build_host: Callable[[Pat
                 if await asyncio.to_thread(recipient.current) > token:
                     return {"outcome": "superseded"}
                 await asyncio.sleep(0.2)
+        if staged is not None:
+            # Fenced: promote the complete restore. The disk of a new
+            # placement is empty; a disk with content is never replaced.
+            try:
+                if any(disk.iterdir()):
+                    raise ValueError("The placement's disk is not empty")
+                disk.rmdir()
+                os.replace(staged / "disk", disk)
+            except BaseException:
+                claim.stop()
+                raise
+            finally:
+                shutil.rmtree(staged, ignore_errors=True)
         try:
             host = await build_host(disk, state)
         except BaseException:

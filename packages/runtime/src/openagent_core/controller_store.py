@@ -50,6 +50,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import time
 from pathlib import Path
@@ -411,6 +412,15 @@ class FileVolumeStore:
             partial.unlink()
             raise ValueError("The received archive does not match its digest")
         os.replace(partial, partial.with_suffix(""))
+
+    def discard_partials(self, allocation, keep: str) -> None:
+        """Remove the partial archives of this computer other than `keep`."""
+        for partial in (self._dir(allocation) / "archives").glob("*.partial"):
+            if partial.name != keep + ".partial":
+                partial.unlink(missing_ok=True)
+
+    def free_bytes(self, allocation) -> int:
+        return shutil.disk_usage(self._dir(allocation)).free
 
     def open_archive(self, allocation, sha256: str):
         """The stored archive as a binary stream (read in bounded pieces)."""

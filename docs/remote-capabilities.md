@@ -1069,8 +1069,14 @@ it on its own disk, then seals with `{"type": "seal", "stream": true}`:
 - an interruption before the commit leaves the computer on its node, parked
   as before, with what arrived kept: the same disk gives the same archive,
   so the next attempt continues from that offset;
-- the next placement receives the archive in pieces after its welcome and
-  restores it from a file.
+- the next placement receives the archive in pieces after its welcome into a
+  staging directory of that attempt only, checks the announced size, the
+  bytes received, the free space and the digest, extracts it there entry by
+  entry, and moves it onto the placement's empty disk only after its own
+  fence; an interrupted or damaged restore leaves the disk untouched;
+- the controller checks its store's free space before pulling, requires each
+  piece to have the exact expected length, and drops a partial archive of
+  this computer that another digest replaced.
 
 Memory holds one piece at a time (a 25.3 MB disk moved with a traced peak
 under 16 MiB). Only a node that announces the contract is asked to stream, a
