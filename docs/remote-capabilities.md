@@ -986,6 +986,10 @@ Regressions:
   same placement continues, and stale writes are refused. Everything runs on
   one machine, so this is not a proof of high availability.
 
+A dispatcher whose `start` fails (the host's registry refused the order or
+did not answer) makes the placement unavailable: `CapabilityUnavailable`
+with the dispatcher's error as its cause.
+
 #### Releasing idle computers
 
 `RemoteComputers(..., idle_seconds=N)` releases a node that serves a computer

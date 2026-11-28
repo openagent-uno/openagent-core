@@ -820,7 +820,14 @@ class RemoteComputers(GuestTransport):
         ready = asyncio.get_running_loop().create_future()
         self._orders[machine_id] = (order, ready)
         try:
-            await self.dispatcher.start(order)
+            try:
+                await self.dispatcher.start(order)
+            except CapabilityUnavailable:
+                raise
+            except Exception as exc:
+                # The host could not deliver the order (its registry refused
+                # or did not answer): the computer is unavailable now.
+                raise CapabilityUnavailable("The host could not deliver the placement's order") from exc
             async with asyncio.timeout(self.connect_seconds):
                 return await ready
         except TimeoutError as exc:

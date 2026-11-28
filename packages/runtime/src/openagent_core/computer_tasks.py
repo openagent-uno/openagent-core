@@ -1866,7 +1866,12 @@ class _RunComputer:
             if isinstance(exc, ComputerUnavailable):
                 raise
             raise ComputerUnavailable(str(exc)) from exc
-        transfer_id = await self.relocate(request, context, task, lease) if self.relocate is not None else None
+        try:
+            transfer_id = await self.relocate(request, context, task, lease) if self.relocate is not None else None
+        except CapabilityUnavailable as exc:
+            if isinstance(exc, ComputerUnavailable):
+                raise
+            raise ComputerUnavailable(str(exc)) from exc
         if transfer_id is not None:
             moved = await self.broker.transfer(context, task, transfer_id)
             if moved.state != "completed":

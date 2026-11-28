@@ -242,6 +242,31 @@ class PublicCode(unittest.TestCase):
             asyncio.run(bind())
         self.assertEqual(classify_run_error(caught.exception).code, "computer_unavailable")
 
+    def test_an_order_the_host_cannot_deliver_makes_the_computer_unavailable(self):
+        class Refusing:
+            async def start(self, order):
+                raise OSError("HTTP Error 409: no machine may take this order")
+
+            async def stop(self, allocation, machine_id):
+                pass
+
+        async def scenario():
+            root = Path(self.enterContext(TemporaryDirectory())).resolve()
+            home = root / "controller"
+            home.mkdir(mode=0o700)
+            machines = RemoteComputers(home, Refusing(), plaintext=True, connect_seconds=1)
+            await machines.start()
+            try:
+                from types import SimpleNamespace
+
+                with self.assertRaises(CapabilityUnavailable) as caught:
+                    await machines._open(SimpleNamespace(key="k"), "remote-k-a", None)
+                self.assertIsInstance(caught.exception.__cause__, OSError)
+            finally:
+                await machines.close()
+
+        asyncio.run(scenario())
+
     def test_volume_suspension_keeps_the_placement_and_a_move_retires_it(self):
         import hashlib
 
