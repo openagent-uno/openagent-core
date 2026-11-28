@@ -1847,7 +1847,13 @@ class _RunComputer:
 
     @asynccontextmanager
     async def bind(self, request, context):
-        task = await self.select(request, context)
+        try:
+            task = await self.select(request, context)
+        except CapabilityUnavailable as exc:
+            # The host's policy says no computer can serve this run now.
+            if isinstance(exc, ComputerUnavailable):
+                raise
+            raise ComputerUnavailable(str(exc)) from exc
         if task is None:
             yield context
             return

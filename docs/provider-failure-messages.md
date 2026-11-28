@@ -17,8 +17,8 @@ record stores `error_code` and `error_public` next to `error_type`.
 An exception that carries an allowlisted `public_code` attribute is
 classified by it before its cause is read. The run binding of
 `TaskComputerBroker.run_binding` raises `ComputerUnavailable` (code
-`computer_unavailable`) when provisioning or attaching the run's computer
-fails, so a connection timeout to a lost node is not reported as the model
+`computer_unavailable`) when the host's `select` policy, provisioning or
+attaching the run's computer fails with `CapabilityUnavailable`, so a connection timeout to a lost node is not reported as the model
 provider timing out, and model fallback does not apply.
 
 HTTP 402 and 413 are recognised by status code whatever exception wraps

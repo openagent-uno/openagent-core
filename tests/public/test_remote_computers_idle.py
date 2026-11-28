@@ -228,6 +228,20 @@ class PublicCode(unittest.TestCase):
         self.assertTrue(classified.retryable)
         self.assertNotIn("provider", classified.public_message)
 
+    def test_a_run_whose_host_policy_has_no_computer_fails_as_computer_unavailable(self):
+        from openagent_core.computer_tasks import _RunComputer
+
+        async def select(request, context):
+            raise CapabilityUnavailable("No machine serves this workspace now")
+
+        async def bind():
+            async with _RunComputer(None, None, select).bind(None, None):
+                pass
+
+        with self.assertRaises(ComputerUnavailable) as caught:
+            asyncio.run(bind())
+        self.assertEqual(classify_run_error(caught.exception).code, "computer_unavailable")
+
     def test_volume_suspension_keeps_the_placement_and_a_move_retires_it(self):
         import hashlib
 
