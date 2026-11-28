@@ -1038,6 +1038,32 @@ ended, the node seals and its placement ends; the next turn reads the same
 files, including the one the background shell wrote, at a higher generation.
 A turn held longer than its lease and the threshold keeps its computer.
 
+#### Verifying that a computer can be recovered
+
+`SealedVolumes.verify(allocation)` answers, from the controller's store
+alone (`remote_computers.RECOVERABILITY_CONTRACT`, 1 since this contract),
+whether the computer can start now on any node: it reads the canonical
+archive the record names, checks its digest and that it opens. Its `state`
+is `verified`, `missing` (not in the store, or the store cannot be reached
+now), `corrupt`, `unreadable` or `no_seal`; `recoverable` is true only for a
+verified archive with no live writer. With a live writer the seal is still
+verified but `writesSinceSealOnNode` says newer writes exist only on that
+node. Nothing changes and no node is asked.
+
+What this means after the sudden loss of a node:
+
+- a computer released while idle (or moved) has its last seal canonical and
+  no writer: it starts from those bytes elsewhere at its next use, and
+  nothing confirmed is lost; the lost node's placement generation is closed
+  and its orders are refused if it comes back;
+- a computer that was writing on the lost node has its writes since the last
+  seal only on that node's disk: without an exclusion proof
+  (`computer_fencing`) it stays closed and waits for that node; with one, it
+  resumes from the last seal and those writes are given up by name;
+- a missing, corrupt or unreadable archive never starts an empty computer:
+  `begin` refuses it (`volume_unavailable`, `corrupt`) and the run fails as
+  `computer_unavailable`.
+
 #### Excluding a lost placement
 
 `openagent_core.computer_fencing` is the public contract a host uses to prove

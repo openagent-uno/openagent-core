@@ -155,6 +155,12 @@ CHANNEL_AUTHORIZATION_CONTRACT = 1
 # take the placement over once the previous connection's host stopped.
 RECIPIENT_FENCING_CONTRACT = 1
 
+# Version of the recoverability contract: 1 means `SealedVolumes.verify`
+# reads a computer's canonical archive from the controller's store, checks
+# its digest and that it opens, and says whether the computer can start from
+# it on any node now (see its docstring for the states).
+RECOVERABILITY_CONTRACT = 1
+
 # Version of the idle release contract: 1 means a node seals on
 # `{"type": "seal", "if_idle": true}` only when its capability host reports
 # nothing running (`CapabilityHost.activity()`), and otherwise answers
@@ -401,6 +407,54 @@ class SealedVolumes:
         if hashlib.sha256(data).hexdigest() != sha256:
             raise VolumeRefused("corrupt", "A sealed archive no longer matches its digest")
         return data
+
+    def verify(self, allocation) -> dict[str, Any]:
+        """Whether this computer can be recovered now from this controller's store alone.
+
+        Reads the canonical archive the record names from the store (never
+        from a node), checks its digest and that it opens as an archive. The
+        answer separates what is known:
+
+        - ``state``: ``verified`` (present, intact, readable), ``missing``
+          (the store does not have it or cannot be reached now), ``corrupt``
+          (its bytes no longer match), ``unreadable`` (intact bytes that do
+          not open), or ``no_seal`` (never sealed: its data exist only on the
+          disk of its node);
+        - ``recoverable``: verified and no live writer, so the computer
+          starts from these bytes on any node with nothing written after
+          them; with a live writer, writes since the seal exist only on its
+          node (``writesSinceSealOnNode``).
+
+        It changes nothing and is safe to call at any time
+        (``RECOVERABILITY_CONTRACT``).
+        """
+        record = self.state(allocation)
+        latest, writer = record["latest"], record["writer"]
+        report: dict[str, Any] = {"contract": RECOVERABILITY_CONTRACT, "latest": latest, "checkedAt": round(time.time(), 3),
+                                  "writer": writer, "revoked": bool(record.get("revoked"))}
+        if latest is None:
+            report.update(state="no_seal", recoverable=False, writesSinceSealOnNode=writer is not None)
+            return report
+        entry = record["archives"].get(latest, {})
+        report.update(sealedAt=entry.get("at"), generation=entry.get("generation"), suspended=bool(entry.get("suspended")))
+        try:
+            data = self.read(allocation, latest)
+        except VolumeRefused as exc:
+            report.update(state="corrupt" if exc.code == "corrupt" else "missing", recoverable=False, reason=exc.code,
+                          writesSinceSealOnNode=writer is not None)
+            return report
+        except Exception:
+            report.update(state="missing", recoverable=False, reason="store_unreachable", writesSinceSealOnNode=writer is not None)
+            return report
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+                members = archive.getmembers()
+        except (tarfile.TarError, OSError, EOFError):
+            report.update(state="unreadable", recoverable=False, bytes=len(data), writesSinceSealOnNode=writer is not None)
+            return report
+        report.update(state="verified", bytes=len(data), entries=len(members), recoverable=writer is None and not report["revoked"],
+                      writesSinceSealOnNode=writer is not None)
+        return report
 
     def proof(self, allocation, transfer) -> ComputerExclusion | None:
         """The transfer's proof once its source sealed; also records it."""

@@ -290,3 +290,51 @@ class PublicCode(unittest.TestCase):
         self.assertEqual((proof.kind, proof.evidence_sha256), ("stopped", sha))
         self.assertIn("m", volumes.state("k")["retired"])
         self.assertEqual(IDLE_SEAL_CONTRACT, 1)
+
+
+class Recoverability(unittest.TestCase):
+    """What the controller's store alone can recover, and how the answer degrades."""
+
+    def test_verify_reads_the_archive_from_the_store_and_degrades_when_it_is_damaged_or_gone(self):
+        import hashlib
+        import io as _io
+        import tarfile as _tar
+
+        from openagent_core.remote_computers import RECOVERABILITY_CONTRACT, archive_directory
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        volumes = SealedVolumes(root / "store")
+        self.assertEqual(volumes.verify("k")["state"], "no_seal")
+        volumes.begin("k", "m", 1)
+        unsealed = volumes.verify("k")
+        self.assertEqual((unsealed["state"], unsealed["recoverable"], unsealed["writesSinceSealOnNode"]), ("no_seal", False, True))
+        disk = root / "disk"
+        disk.mkdir()
+        (disk / "report.txt").write_text("confirmed")
+        data = archive_directory(disk)
+        sha = hashlib.sha256(data).hexdigest()
+        volumes.suspend("k", "m", 1, data, sha)
+        report = volumes.verify("k")
+        self.assertEqual((report["contract"], report["state"], report["recoverable"], report["latest"], report["generation"], report["suspended"]),
+                         (RECOVERABILITY_CONTRACT, "verified", True, sha, 1, True))
+        self.assertGreaterEqual(report["entries"], 1)
+        # A new writer: the seal is still verified, newer writes exist only on its node.
+        volumes.begin("k", "m", 2)
+        live = volumes.verify("k")
+        self.assertEqual((live["state"], live["recoverable"], live["writesSinceSealOnNode"]), ("verified", False, True))
+        stored = next(path for path in (root / "store").rglob("*") if path.is_file() and sha in path.name)
+        original = stored.read_bytes()
+        # Damaged in the store: corrupt, not recoverable, never an empty computer.
+        stored.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        self.assertEqual(volumes.verify("k")["state"], "corrupt")
+        stored.unlink()
+        gone = volumes.verify("k")
+        self.assertEqual((gone["state"], gone["recoverable"]), ("missing", False))
+        stored.write_bytes(original)
+        self.assertEqual(volumes.verify("k")["state"], "verified")
+        # Intact bytes that are not an archive.
+        other = SealedVolumes(root / "other")
+        other.begin("j", "m", 1)
+        junk = b"not an archive"
+        other.suspend("j", "m", 1, junk, hashlib.sha256(junk).hexdigest())
+        self.assertEqual(other.verify("j")["state"], "unreadable")
