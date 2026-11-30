@@ -83,6 +83,19 @@ verified client device. They share `CapabilityCatalog` and opaque `tool_ref`
 dispatch; tool arguments cannot select another principal, source or computer.
 The capability host is optional, not a mandatory hop for every Python function.
 
+**Network policy.** The host declares where each source sends network traffic
+when it registers it (`network_egress`: `"none"`, `"local"` for this host
+only, or `"remote"`); discovery reports it on every `ToolDescriptor`. A
+catalog created with `network_policy="local"` discovers and calls only sources
+declared `"none"` or `"local"`. An undeclared source is excluded, because its
+egress is unknown. A call to an excluded source raises `NetworkEgressDenied`
+(`code = "network_egress_denied"`, a `CapabilityUnavailable`) before the
+source runs. The error is distinct from an unreachable or slow source, so an
+agent can explain that the tool is not allowed here rather than retry it. The
+default policy `"open"` changes nothing for existing hosts. The policy
+governs which declared sources the engine uses; enforcing it on processes that
+open their own connections (a shell, a browser) remains the host's sandbox.
+
 For remote use, `openagent_gateway.create_app(runtime, resolve_context)` exposes
 `/api/v1/runs`; `RunClient` submits/reads/replays/cancels through those routes.
 The resolver is an async context manager supplied by trusted host code. The

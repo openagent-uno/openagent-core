@@ -13,7 +13,7 @@ from .provider_history import ProviderHistory, ProviderHistoryMessage
 from .provider_admission import ProviderAccount, ProviderRoute, ProviderAdmission
 from .deliveries import ConfirmedDelivery
 from .capabilities import (CapabilityCatalog, CapabilitySource, ToolExecutor,
-    ToolDefinition, ToolDescriptor, FunctionSource, CapabilityUnavailable, TransientToolTransportError)
+    ToolDefinition, ToolDescriptor, FunctionSource, CapabilityUnavailable, TransientToolTransportError, NetworkEgressDenied)
 from .extensions import EngineExtensions
 from .tool_scope import capability_scope
 from .discovery import DISCOVERY_PRESENTATION_API_VERSION, DiscoveryPresentation
@@ -34,7 +34,7 @@ __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','Pr
     'AutomationRunKind','AutomationRunCancellationStore',
     'IdentityDirectory','RuntimeStore','SessionRef','SessionStore','ModelCatalog','ModelCatalogManagement','DocumentVault','CredentialResolver','DelegationService',
     'CapabilityCatalog','capability_scope','CapabilitySource','ToolExecutor','ToolDefinition','ToolDescriptor',
-    'FunctionSource','CapabilityUnavailable','TransientToolTransportError','IdempotencyConflict','EngineExtensions',
+    'FunctionSource','CapabilityUnavailable','TransientToolTransportError','NetworkEgressDenied','IdempotencyConflict','EngineExtensions',
     'DISCOVERY_PRESENTATION_API_VERSION','DiscoveryPresentation',
     'NotificationCapability','NotificationRequest','NotificationSink',
     'ChannelDestination','ChannelMessageCapability','ChannelMessageRequest','ChannelMessageSink',

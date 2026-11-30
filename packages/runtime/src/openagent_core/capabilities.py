@@ -42,6 +42,21 @@ class CapabilityUnavailable(LookupError):
     pass
 
 
+NETWORK_EGRESS = frozenset({"none", "local", "remote"})
+NETWORK_POLICIES = frozenset({"open", "local"})
+
+
+class NetworkEgressDenied(CapabilityUnavailable):
+    """The host's network policy excludes where this source sends its traffic.
+
+    Distinct from an unreachable or slow source: nothing was sent, and the
+    tool stays unavailable until the host's policy or the source's declared
+    egress changes.
+    """
+
+    code = "network_egress_denied"
+
+
 class PreDispatchReferenceError(CapabilityUnavailable):
     """A classification for an exact, rejected reference before dispatch."""
 
@@ -100,6 +115,9 @@ class ToolDescriptor:
     target_label: str
     effects: frozenset[str] = frozenset()
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    # Where the source sends network traffic, as its host declared it:
+    # "none", "local" (this host only), "remote", or None when undeclared.
+    network_egress: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +157,7 @@ class _Registration:
     references: dict[str, tuple[str, ToolDefinition]] = field(default_factory=dict)
     partition: str | None = None
     remote_instance: tuple[str, int] | None = None
+    network_egress: str | None = None
 
 
 EffectObserver = Callable[[ToolDescriptor, Mapping[str, Any], Any, ExecutionContext, str], Awaitable[None]]
@@ -151,7 +170,13 @@ class CapabilityCatalog:
     mutable DB metadata can turn a host registration into a user-owned source.
     """
     def __init__(self, authorizer: Authorizer, *, allow_dynamic: bool = False,
-                 observers: tuple[EffectObserver, ...] = ()) -> None:
+                 observers: tuple[EffectObserver, ...] = (), network_policy: str = "open") -> None:
+        if network_policy not in NETWORK_POLICIES:
+            raise ValueError("network_policy must be 'open' or 'local'")
+        # "open": every registered source may be used. "local": only sources
+        # whose host declared no egress or egress to this host only; an
+        # undeclared source is excluded (its egress is unknown).
+        self.network_policy = network_policy
         self.authorizer = authorizer
         self.allow_dynamic = allow_dynamic
         self.observers = observers
@@ -184,15 +209,17 @@ class CapabilityCatalog:
                  trusted_effects: Mapping[str, frozenset[str]] | frozenset[str] = frozenset(),
                  graph_generation: int | None = None, result_provenance: Callable | None = None,
                  privacy_fenced: Mapping[str, bool] | bool = False, invocation_provenance: Callable | None = None,
-                 partition: str | None = None, remote_instance: tuple[str, int] | None = None) -> None:
+                 partition: str | None = None, remote_instance: tuple[str, int] | None = None,
+                 network_egress: str | None = None) -> None:
         self._register(source_id, source, executor, target_label=target_label, managed=True,
                        lease=lease, trusted_effects=trusted_effects,
                        graph_generation=graph_generation, result_provenance=result_provenance,
                        privacy_fenced=privacy_fenced,invocation_provenance=invocation_provenance,
-                       partition=partition,remote_instance=remote_instance)
+                       partition=partition,remote_instance=remote_instance,network_egress=network_egress)
 
     def register_user_source(self, source_id: str, source: CapabilitySource, executor: ToolExecutor, *,
-                             target_label: str, graph_generation: int | None = None) -> None:
+                             target_label: str, graph_generation: int | None = None,
+                             network_egress: str | None = None) -> None:
         """Restore a user-owned source from the host's trusted registry service.
 
         This is a composition API, never a REST deserializer. Imported MCP
@@ -201,15 +228,18 @@ class CapabilityCatalog:
         if not self.allow_dynamic:
             raise PermissionError("This host has a fixed capability catalog")
         self._register(source_id, source, executor, target_label=target_label, managed=False,
-                       graph_generation=graph_generation)
+                       graph_generation=graph_generation, network_egress=network_egress)
 
     def _register(self, source_id: str, source: CapabilitySource, executor: ToolExecutor, *,
                   target_label: str, managed: bool, lease: CapabilityLease | None = None,
                   trusted_effects: Mapping[str, frozenset[str]] | frozenset[str] = frozenset(),
                   graph_generation: int | None = None, result_provenance: Callable | None = None,
                   privacy_fenced: Mapping[str, bool] | bool = False, invocation_provenance: Callable | None = None,
-                  partition: str | None = None, remote_instance: tuple[str, int] | None = None) -> None:
+                  partition: str | None = None, remote_instance: tuple[str, int] | None = None,
+                  network_egress: str | None = None) -> None:
         key = (source_id, graph_generation)
+        if network_egress is not None and network_egress not in NETWORK_EGRESS:
+            raise ValueError("network_egress must be 'none', 'local' or 'remote'")
         if not source_id or key in self._sources:
             raise ValueError("Capability source IDs must be unique")
         if lease and lease.source_id != source_id:
@@ -229,6 +259,7 @@ class CapabilityCatalog:
                                      privacy_fenced=copy.deepcopy(privacy_fenced),invocation_provenance=invocation_provenance)
         registration.partition = partition
         registration.remote_instance = remote_instance
+        registration.network_egress = network_egress
         self._sources[key] = registration
 
     def revoke(self, source_id: str) -> None:
@@ -307,7 +338,13 @@ class CapabilityCatalog:
             pass
         return self._active_generation, self._revision
 
+    def network_denied(self, registration: _Registration) -> bool:
+        """Whether the catalog's network policy excludes this registration."""
+        return self.network_policy == "local" and registration.network_egress not in {"none", "local"}
+
     def _available(self, registration: _Registration, context: ExecutionContext) -> bool:
+        if self.network_denied(registration):
+            return False
         from .tool_scope import current_capability_sources
         from .dream_evidence import DreamVaultSource, is_document_dream
         allowed = current_capability_sources()
@@ -450,7 +487,8 @@ class CapabilityCatalog:
     @staticmethod
     def _descriptor(reference: str, registration: _Registration, definition: ToolDefinition) -> ToolDescriptor:
         return ToolDescriptor(reference, definition.name, definition.description, copy.deepcopy(definition.input_schema),
-                              registration.source_id, registration.target_label, definition.effects, copy.deepcopy(definition.metadata))
+                              registration.source_id, registration.target_label, definition.effects, copy.deepcopy(definition.metadata),
+                              registration.network_egress)
 
     async def reference_failure(self, tool_ref: str, context: ExecutionContext, *, call_id: str | None = None) -> CapabilityUnavailable:
         """Classify a rejected model reference without invoking or replacing its destination."""
@@ -498,6 +536,8 @@ class CapabilityCatalog:
         if binding is None:
             raise await self.reference_failure(tool_ref, context)
         registration, definition = binding
+        if self.network_denied(registration):
+            raise NetworkEgressDenied("The host's network policy excludes this capability's egress")
         if not self._available(registration, context):
             raise CapabilityUnavailable("The exact capability instance is unavailable")
         await require_authorized(self.authorizer, context, "tool.discover",
@@ -674,6 +714,8 @@ class CapabilityCatalog:
         if binding is None:
             raise await self.reference_failure(tool_ref, context, call_id=call_id)
         registration, definition = binding
+        if self.network_denied(registration):
+            raise NetworkEgressDenied("The host's network policy excludes this capability's egress")
         if not self._available(registration, context):
             raise CapabilityUnavailable("The exact capability instance is unavailable")
         if _repeatable_read_probe.get() and definition.effects:
