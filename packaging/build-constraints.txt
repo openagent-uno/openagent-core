@@ -1,0 +1,7 @@
+# Build backend of the release wheels. Building in isolation would otherwise
+# resolve whatever setuptools and wheel are newest at build time, and the
+# backend's version is written into every wheel (WHEEL "Generator"), so two
+# builds of one commit would differ. Change these deliberately, requalify, and
+# record the change with the release.
+setuptools==84.0.0
+wheel==0.47.0

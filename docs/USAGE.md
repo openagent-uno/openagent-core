@@ -13,6 +13,15 @@ python packaging/build.py --out /path/to/new-wheel-directory
 python packaging/qualify.py --wheels /path/to/new-wheel-directory --environment /path/to/new-environment
 ```
 
+Two builds of one commit give the same wheel bytes. `packaging/build.py` takes
+the archive timestamps from the commit (`SOURCE_DATE_EPOCH`, since the source
+snapshot is written anew on every build) and builds every package with the
+backend fixed in `packaging/build-constraints.txt` (`uv build
+--build-constraints`); without that pin an isolated build resolves the newest
+setuptools and wheel, whose version is written into each wheel. The manifest
+records the builder (`uv` version, epoch, digest of the constraints). Change the
+pinned backend deliberately and requalify.
+
 The runner checks candidate wheel hashes/metadata and exact source files before
 creating an isolated environment. It installs the entire candidate cohort,
 including independently versioned optional modules, and checksum-pinned public

@@ -6,6 +6,7 @@ import ast
 import tomllib
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,6 +48,12 @@ def main():
         parser.error('Install the uv build frontend before building')
     revision=command('git','rev-parse','HEAD',cwd=root)
     dirty=bool(command('git','status','--porcelain',cwd=root))
+    # Reproducible builds: the snapshot's files are new on every build, so
+    # the archive timestamps come from the commit (SOURCE_DATE_EPOCH), and
+    # the build backend is the one fixed in build-constraints.txt.
+    constraints=root/'packaging/build-constraints.txt'
+    epoch=command('git','log','-1','--format=%ct',cwd=root)
+    environment={**os.environ,'SOURCE_DATE_EPOCH':epoch}
     names=subprocess.check_output(['git','ls-files','-z','--cached','--others','--exclude-standard'],cwd=root).decode().split('\0')
     sources={}
     with tempfile.TemporaryDirectory(prefix='openagent-core-build-') as temporary:
@@ -59,8 +66,8 @@ def main():
             destination=snapshot/name;destination.parent.mkdir(parents=True,exist_ok=True)
             destination.write_bytes(data);shutil.copymode(source,destination)
         for name in PACKAGES:
-            result=subprocess.run(['uv','build','--wheel','--out-dir',str(output),str(snapshot/name)],
-                text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            result=subprocess.run(['uv','build','--wheel','--build-constraints',str(constraints),'--out-dir',str(output),str(snapshot/name)],
+                text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,env=environment)
             if result.returncode:
                 raise RuntimeError(f'Build failed for {name}:\n'+result.stdout)
             print('Built '+name,flush=True)
@@ -71,8 +78,10 @@ def main():
         wheels.append({'file':wheel.name,'name':metadata['Name'],'version':metadata['Version'],
             'sha256':hashlib.sha256(wheel.read_bytes()).hexdigest(),'bytes':wheel.stat().st_size})
     source_digest=hashlib.sha256(json.dumps(sources,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    builder={'uv':command('uv','--version',cwd=root),'source_date_epoch':int(epoch),
+             'build_constraints_sha256':hashlib.sha256(constraints.read_bytes()).hexdigest()}
     manifest={'format':1,'repository_commit':revision,'dirty_snapshot':dirty,'source_sha256':source_digest,
-              'sources':sources,'wheels':wheels}
+              'sources':sources,'builder':builder,'wheels':wheels}
     (output/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     print('Manifest: '+str(output/'manifest.json'))
 
