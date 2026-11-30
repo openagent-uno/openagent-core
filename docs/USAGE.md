@@ -273,7 +273,8 @@ receipt attests only the transport outcome it records.
 ## Deferred tool transcripts on SQLite
 
 `SessionInspection.transcript` links the tool messages of each page to their
-saved invocations in one bounded lookup, within the boundary
+saved invocations in one lookup over exact (run, call) pairs, in chunks of at
+most 100 pairs, within the boundary
 `read_tool_invocation` applies: the same tenant, agent and session, a
 session-rooted invocation of the message's own run, and neither the invocation
 nor its session quarantined. A message is linked only when exactly one

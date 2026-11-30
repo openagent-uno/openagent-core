@@ -141,6 +141,29 @@ class TranscriptToolLinks(unittest.IsolatedAsyncioTestCase):
                          deferred["toolInfo"])
         self.assertIn("tool_args", message["toolInfo"], "the original message is not modified")
 
+    async def test_a_page_beyond_one_chunk_with_call_ids_repeated_across_runs_links_every_pair_exactly(self):
+        # 40 runs with the same three provider call ids each: 120 pairs, more
+        # than one chunk of 100, the chunk boundary splitting one run's pairs,
+        # and every call id appearing in many runs.
+        for index in range(40):
+            run = f"run-{index:02d}"
+            await self.store.accept(RunRequest(run, "parent", run, "Question " + run), self.context)
+            await self.store.transition(run, "running")
+            for call in ("call-a", "call-b", "call-c"):
+                binding = {"source_id": "fixture", "name": "counter", "tool_ref": "opaque-ref", "provider_call_id": call}
+                await self.store.begin_tool(run, call, binding, {"run": run, "call": call})
+                await self.store.finish_tool(run, call, result={"content": [{"type": "text", "text": f"{run}/{call}"}]})
+            await self.store.transition(run, "success", output="Answer " + run)
+        messages = await self.tools(limit=100)
+        self.assertEqual(120, len(messages))
+        self.assertTrue(all("tool_invocation_id" in message for message in messages), "a pair was left unlinked")
+        self.assertEqual(120, len({message["tool_invocation_id"] for message in messages}))
+        reference = SessionRef("host", "tenant", "agent", "parent")
+        for message in messages[::17]:
+            detail = await self.store.read_tool_invocation(reference, message["tool_invocation_id"], self.context)
+            self.assertEqual(message["toolInfo"]["tool_call_id"], detail["tool_call_id"])
+            self.assertIn(f"{detail['run_id']}/{detail['tool_call_id']}", str(detail["result"]))
+
 
 if __name__ == "__main__":
     unittest.main()

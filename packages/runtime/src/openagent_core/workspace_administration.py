@@ -497,7 +497,8 @@ class SessionInspection:
     async def _link_tool_invocations(self, conn, context, session_id, expanded_runs):
         """Link the page's tool messages to their saved invocations, exactly.
 
-        One lookup per page (in bounded chunks), within the same boundary
+        One lookup per page, in chunks of at most 100 exact (run, call) pairs,
+        within the same boundary
         ``read_tool_invocation`` applies: this tenant, agent and session, a
         session-rooted invocation of the message's own run, neither the
         invocation nor its session quarantined. A message is linked only when
@@ -524,10 +525,13 @@ class SessionInspection:
             return
         found = {}
         pairs = list(wanted)
+        prefix = f"run:{session_id}:"
         for start in range(0, len(pairs), 100):
             chunk = pairs[start:start + 100]
-            run_keys = sorted({key for run_id, _call in chunk for key in (run_id, f"run:{session_id}:{run_id}")})
-            calls = sorted({call for _run, call in chunk})
+            # Each pair matches exactly: its own run (either stored form of the
+            # run id) and its own provider call id, never a cross product.
+            clauses = " OR ".join(["(t.session_run_id IN (?,?) AND t.tool_call_id=?)"] * len(chunk))
+            values = [value for run_id, call in chunk for value in (run_id, prefix + run_id, call)]
             rows = await (await conn.execute(
                 "SELECT t.id,t.session_run_id,t.tool_call_id,t.status FROM tool_invocations t "
                 "JOIN session_runs r ON r.id=t.session_run_id "
@@ -535,19 +539,17 @@ class SessionInspection:
                 "WHERE t.tenant_id=? AND t.session_id=? AND r.tenant_id=? AND r.session_id=? AND r.agent_id=? "
                 "AND t.root_kind='session' AND t.root_id=? AND t.visibility<>'quarantined' "
                 "AND COALESCE(s.visibility,'')<>'quarantined' "
-                f"AND t.session_run_id IN ({','.join('?' * len(run_keys))}) "
-                f"AND t.tool_call_id IN ({','.join('?' * len(calls))})",
+                f"AND ({clauses})",
                 (context.tenant_id, session_id, context.tenant_id, session_id, context.agent_id, session_id,
-                 *run_keys, *calls))).fetchall()
-            prefix = f"run:{session_id}:"
+                 *values))).fetchall()
             for row in rows:
                 run_key = str(row["session_run_id"])
                 run_id = run_key[len(prefix):] if run_key.startswith(prefix) else run_key
                 key = (run_id, str(row["tool_call_id"]))
                 if key in wanted:
-                    found.setdefault(key, []).append(row)
+                    found.setdefault(key, {})[str(row["id"])] = row  # deduplicated by stable id
         for key, messages in wanted.items():
-            rows = found.get(key, [])
+            rows = list(found.get(key, {}).values())
             if len(rows) != 1 or len(messages) != 1:
                 continue  # none, or ambiguous: left unlinked
             message, row = messages[0], rows[0]
