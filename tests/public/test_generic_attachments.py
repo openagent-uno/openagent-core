@@ -1,5 +1,6 @@
 """All admitted originals survive routing; previews never grant tool access."""
 import asyncio
+from base64 import b64encode
 import hashlib
 import html
 import io
@@ -175,8 +176,100 @@ def test_native_pdf_and_incompatible_image_policy_unchanged():
     file = File(id='native-pdf', content=b'%PDF-', filename='original.pdf', mime_type='application/pdf')
     result = prepare([file], entry('anthropic', 'claude-sonnet-4-6', ('text', 'file')))
     assert result.files == [file]
+    assert prompt(result) == MESSAGES[-1]["content"]
+    from openagent_core.models.providers.message import Message
+    from openagent_core.models.providers.openai.chat import OpenAIChat
+
+    wire = OpenAIChat(id="gpt-4o-mini")._format_message(
+        Message(role="user", content=prompt(result), files=result.files)
+    )
+    assert wire["content"] == [
+        {"type": "file", "file": {"filename": "original.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}},
+        {"type": "text", "text": MESSAGES[-1]["content"]},
+    ]
     with pytest.raises(media.MediaCapabilityError, match='image input'):
         asyncio.run(media.prepare_media_for_entry(entry(), messages=MESSAGES, images=[Image(content=b'png')]))
+
+
+
+@pytest.mark.parametrize("mode", ["generate", "stream"])
+def test_verified_native_image_is_available_to_the_model_without_a_reader_tool(mode, tmp_path):
+    from openagent_core.artifacts import ArtifactContent, ModelAttachmentReader
+    from openagent_core.contracts import ExecutionContext, PrincipalRef
+    from openagent_core.core.agent import Agent
+    from openagent_core.mcp.pool import MCPPool
+    from openagent_core.models.base import ModelResponse
+    from openagent_core.models.providers.message import Message
+    from openagent_core.models.providers.openai.chat import OpenAIChat
+    from openagent_core.modules import ServiceRegistry
+    from openagent_core.runtime import Runtime, RuntimeServices, RuntimeSettings, execution_scope
+
+    original = b"\x89PNG\r\n\x1a\nfixture"
+    digest = hashlib.sha256(original).hexdigest()
+    reference = {"artifact_id": "art_" + "a" * 32, "sha256": digest}
+    user = PrincipalRef("fixture", "tenant", "person")
+    context = ExecutionContext(user, user, user, "thread", "agent", (user,))
+
+    class VerifiedReader:
+        max_model_input_bytes = 1024
+
+        async def model_content(self, current, attachment, *, max_bytes):
+            assert current == context and attachment == reference and len(original) <= max_bytes
+            return ArtifactContent(reference["artifact_id"], "swatch.png", "image/png", digest, original)
+
+    class NoToolAuthority:
+        async def authorize(self, context, action, resource, *, audience=()):
+            return False
+
+    host = Runtime(
+        RuntimeSettings("agent", workspace=tmp_path),
+        RuntimeServices(None, None, NoToolAuthority(), registry=ServiceRegistry({ModelAttachmentReader: VerifiedReader()})),
+    )
+    captured = []
+
+    class VisionModel:
+        history_mode = "caller"
+        model = "fixture/vision"
+
+        def effective_model_id(self, session_id=None):
+            return self.model
+
+        async def generate(self, messages, images=None, **kwargs):
+            captured.append((messages[-1]["content"], images))
+            return ModelResponse(content="inspected")
+
+        async def stream(self, messages, system=None, session_id=None, images=None):
+            captured.append((messages[-1]["content"], images))
+            yield "inspected"
+
+    async def run():
+        agent = Agent(name="fixture", model=VisionModel(), system_prompt="Describe admitted media", memory=None,
+                      mcp_pool=MCPPool.from_config([], include_defaults=False),
+                      config={"skills": {"enabled": False}, "ptc": {"enabled": False}})
+        try:
+            with execution_scope(host, context, None):
+                if mode == "stream":
+                    events = [event async for event in agent.run_stream(
+                        "What color is this?", session_id="thread", attachments=[reference]
+                    )]
+                    assert any(event.get("kind") == "delta" and event.get("text") == "inspected" for event in events), events
+                else:
+                    assert await agent.run("What color is this?", session_id="thread", attachments=[reference]) == "inspected"
+        finally:
+            await agent.shutdown()
+
+    asyncio.run(run())
+    assert len(captured) == 1
+    text, images = captured[0]
+    assert len(images) == 1 and images[0].content == original and images[0].filepath is None
+    assert "Analyze images supplied directly with the current model input" in text
+    assert "For an image available only by reference" in text and "A local path alone grants no access" in text
+    assert "Inspect images only through readers" not in text
+    wire = OpenAIChat(id="gpt-4o-mini")._format_message(Message(role="user", content=text, images=images))
+    assert wire["content"] == [
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64encode(original).decode()}},
+    ]
 
 
 def test_host_wire_ingest_preserves_file_identity_mime_path_and_original_bytes(tmp_path):

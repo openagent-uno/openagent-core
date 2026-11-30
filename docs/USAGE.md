@@ -140,6 +140,11 @@ The resolver receives `(request, action, run_id, session_id)` and yields a verif
 ExecutionContext. Verify attachment references through `resolve_attachments`
 when that route admits attachments.
 
+A host can resolve verified bytes with the public `ModelAttachmentReader`.
+Models with the required capabilities consume native images and PDFs as part
+of the current model input. An attachment described only by a reference needs
+an available, host-authorized reader. The reference grants no access.
+
 | Operation | Default HTTP route |
 | --- | --- |
 | Submit | `POST /api/v1/runs` |

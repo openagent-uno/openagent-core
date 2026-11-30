@@ -793,7 +793,6 @@ async def prepare_media_for_entry(
             # binary format support. Preserve existing native PDF handling only.
             if "file" in supported and (mime == "application/pdf" or suffix == ".pdf"):
                 native_files.append(file)
-                blocks.append(_attachment_reference(file, index, preview="provider_native_pdf"))
                 continue
             extractable = (_xlsx_file(file) or mime == "application/pdf" or suffix == ".pdf"
                            or mime.startswith("text/") or mime in _TEXT_MIMES or suffix in _TEXT_EXTENSIONS)

@@ -365,6 +365,33 @@ async def _prepare_runtime_media(attachments):
     return refs, _build_runtime_media(refs, verified_contents=contents)
 
 
+
+def _with_image_attachment_context(message, attachments):
+    from openagent_core.media import build_attachment_context, prepend_context_block
+
+    files_info = []
+    for attachment in attachments or ():
+        if attachment.get("type") != "image":
+            continue
+        name = attachment.get("filename", "")
+        path = attachment.get("path", "")
+        files_info.append(f"- image: {name} — local path: {path}" if path else f"- image: {name}")
+    if not files_info:
+        return message
+    return prepend_context_block(
+        message,
+        build_attachment_context(
+            files_info,
+            read_hint=(
+                "Analyze images supplied directly with the current model input. "
+                "For an image available only by reference, use an available reader authorized by the host. "
+                "A local path alone grants no access. If neither the image nor an authorized reader is available, "
+                "explain that the image could not be inspected."
+            ),
+        ),
+    )
+
+
 _VAULT_WRITE_TOOLS = frozenset({
     "vault_write_note",
     "vault_patch_note",
@@ -1769,33 +1796,7 @@ class Agent:
         # bytes directly (multimodal API content).
         attachments, (media_images, media_audios, media_videos, media_files) = await _prepare_runtime_media(attachments)
 
-        # Images still get a textual prepend — but non-image attachments
-        # are now routed natively through the runtime's ``files=`` kwarg
-        # so the leader doesn't paraphrase synthetic file-info blocks into
-        # delegation tasks.
-        if attachments:
-            from openagent_core.media import build_attachment_context, prepend_context_block
-            image_atts = [a for a in attachments if (a.get("type") or "file") == "image"]
-            if image_atts:
-                files_info: list[str] = []
-                for a in image_atts:
-                    a_name = a.get("filename", "")
-                    a_path = a.get("path", "")
-                    if a_path:
-                        files_info.append(f"- image: {a_name} — local path: {a_path}")
-                    else:
-                        files_info.append(f"- image: {a_name}")
-                message = prepend_context_block(
-                    message,
-                    build_attachment_context(
-                        files_info,
-                        read_hint=(
-                            "Inspect images only through readers actually available and authorized by the host. "
-                            "A supplied path is a reference, not a permission grant; if no reader is available, "
-                            "explain the limitation instead of claiming to have inspected the image."
-                        ),
-                    ),
-                )
+        message = _with_image_attachment_context(message, attachments)
 
         from openagent_core.mcp.servers.delegation.handlers import (
             install_context as install_delegation_context,
@@ -2201,30 +2202,7 @@ class Agent:
         # rationale. Same per-MIME split + content=bytes construction.
         attachments, (media_images, media_audios, media_videos, media_files) = await _prepare_runtime_media(attachments)
 
-        # Same images-prepend / files=-passthrough split as ``_run_inner``.
-        if attachments:
-            from openagent_core.media import build_attachment_context, prepend_context_block
-            image_atts = [a for a in attachments if (a.get("type") or "file") == "image"]
-            if image_atts:
-                files_info: list[str] = []
-                for a in image_atts:
-                    a_name = a.get("filename", "")
-                    a_path = a.get("path", "")
-                    if a_path:
-                        files_info.append(f"- image: {a_name} — local path: {a_path}")
-                    else:
-                        files_info.append(f"- image: {a_name}")
-                message = prepend_context_block(
-                    message,
-                    build_attachment_context(
-                        files_info,
-                        read_hint=(
-                            "Inspect images only through readers actually available and authorized by the host. "
-                            "A supplied path is a reference, not a permission grant; if no reader is available, "
-                            "explain the limitation instead of claiming to have inspected the image."
-                        ),
-                    ),
-                )
+        message = _with_image_attachment_context(message, attachments)
 
         from openagent_core.mcp.servers.delegation.handlers import (
             install_context as install_delegation_context,
