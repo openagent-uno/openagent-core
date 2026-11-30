@@ -237,6 +237,7 @@ def _infer_mime(filename: str | None, declared: str | None) -> str | None:
 
 def _build_runtime_media(
     attachments: list[dict] | None, *, verified_contents: list[bytes] | None = None,
+    native_image_indices: set[int] | None = None,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
     """Convert wire-format attachments into runtime media objects, AgentOS-style.
 
@@ -292,6 +293,8 @@ def _build_runtime_media(
             if a_mime in _AGNO_IMAGE_MIMES:
                 if content is not None:
                     images.append(Image(content=content, format=ext, mime_type=a_mime, id=attachment_id))
+                    if content and native_image_indices is not None:
+                        native_image_indices.add(index)
                 else:
                     images.append(Image(filepath=a_path, format=ext, mime_type=a_mime, id=attachment_id))
             elif a_mime in _AGNO_AUDIO_MIMES:
@@ -333,19 +336,19 @@ def _build_runtime_media(
     return (images, audios, videos, files)
 
 
-async def _prepare_runtime_media(attachments):
+async def _prepare_runtime_media(attachments, *, native_image_indices=None):
     from openagent_core.artifacts import ArtifactContent, ModelAttachmentReader
     from openagent_core.memory.artifacts import attachment_kind
     from openagent_core.runtime import current_execution_context, current_runtime
 
     runtime, ctx = current_runtime(), current_execution_context()
     if not attachments or runtime is None or ctx is None:
-        return attachments, _build_runtime_media(attachments)
+        return attachments, _build_runtime_media(attachments, native_image_indices=native_image_indices)
     reader = runtime.service(ModelAttachmentReader)
     if reader is None:
         reader = runtime.service("attachments.publisher")
         if not callable(getattr(reader, "model_content", None)):
-            return attachments, _build_runtime_media(attachments)
+            return attachments, _build_runtime_media(attachments, native_image_indices=native_image_indices)
     elif not callable(getattr(reader, "model_content", None)):
         raise TypeError("The host model attachment reader is incomplete")
     remaining = reader.max_model_input_bytes
@@ -362,15 +365,22 @@ async def _prepare_runtime_media(attachments):
         refs.append(dict(artifact_id=item.artifact_id, type=kind, kind=kind, filename=item.filename,
                          mime_type=item.mime_type, size_bytes=len(item.content), sha256=item.sha256))
         contents.append(item.content)
-    return refs, _build_runtime_media(refs, verified_contents=contents)
+    return refs, _build_runtime_media(refs, verified_contents=contents, native_image_indices=native_image_indices)
 
 
+async def _prepare_model_input(message, attachments):
+    native_image_indices: set[int] = set()
+    refs, media = await _prepare_runtime_media(attachments, native_image_indices=native_image_indices)
+    unresolved = (attachment for index, attachment in enumerate(refs or ())
+                  if index not in native_image_indices)
+    return _with_image_reference_context(message, unresolved), media
 
-def _with_image_attachment_context(message, attachments):
+
+def _with_image_reference_context(message, attachments):
     from openagent_core.media import build_attachment_context, prepend_context_block
 
     files_info = []
-    for attachment in attachments or ():
+    for attachment in attachments:
         if attachment.get("type") != "image":
             continue
         name = attachment.get("filename", "")
@@ -383,10 +393,10 @@ def _with_image_attachment_context(message, attachments):
         build_attachment_context(
             files_info,
             read_hint=(
-                "Analyze images supplied directly with the current model input. "
-                "For an image available only by reference, use an available reader authorized by the host. "
-                "A local path alone grants no access. If neither the image nor an authorized reader is available, "
-                "explain that the image could not be inspected."
+                "The listed images are available only by reference. "
+                "Use an available reader authorized by the host to inspect these references. "
+                "A local path alone grants no access. If no authorized reader is available for a listed image, "
+                "explain that this image could not be inspected."
             ),
         ),
     )
@@ -1794,9 +1804,7 @@ class Agent:
         # File) with ``content=bytes``, then pass each list to ``arun``'s
         # corresponding kwarg. API-native model adapters consume the
         # bytes directly (multimodal API content).
-        attachments, (media_images, media_audios, media_videos, media_files) = await _prepare_runtime_media(attachments)
-
-        message = _with_image_attachment_context(message, attachments)
+        message, (media_images, media_audios, media_videos, media_files) = await _prepare_model_input(message, attachments)
 
         from openagent_core.mcp.servers.delegation.handlers import (
             install_context as install_delegation_context,
@@ -2200,9 +2208,7 @@ class Agent:
 
         # AgentOS-aligned media: see ``_run_inner`` above for the full
         # rationale. Same per-MIME split + content=bytes construction.
-        attachments, (media_images, media_audios, media_videos, media_files) = await _prepare_runtime_media(attachments)
-
-        message = _with_image_attachment_context(message, attachments)
+        message, (media_images, media_audios, media_videos, media_files) = await _prepare_model_input(message, attachments)
 
         from openagent_core.mcp.servers.delegation.handlers import (
             install_context as install_delegation_context,

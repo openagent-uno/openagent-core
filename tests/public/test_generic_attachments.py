@@ -262,14 +262,36 @@ def test_verified_native_image_is_available_to_the_model_without_a_reader_tool(m
     assert len(captured) == 1
     text, images = captured[0]
     assert len(images) == 1 and images[0].content == original and images[0].filepath is None
-    assert "Analyze images supplied directly with the current model input" in text
-    assert "For an image available only by reference" in text and "A local path alone grants no access" in text
-    assert "Inspect images only through readers" not in text
+    assert text == "What color is this?"
     wire = OpenAIChat(id="gpt-4o-mini")._format_message(Message(role="user", content=text, images=images))
     assert wire["content"] == [
         {"type": "text", "text": text},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64encode(original).decode()}},
     ]
+
+
+def test_legacy_native_bytes_leave_only_unresolved_image_references_in_prompt(tmp_path):
+    from openagent_core.core.agent import _prepare_model_input
+
+    original = b"\x89PNG\r\n\x1a\nfixture"
+    readable = tmp_path / "readable.png"
+    readable.write_bytes(original)
+    missing = tmp_path / "missing.png"
+    refs = [
+        {"type": "image", "filename": readable.name, "path": str(readable)},
+        {"type": "image", "filename": missing.name, "path": str(missing)},
+        {"type": "image", "filename": "pending.png"},
+    ]
+    message = "Describe the attached images."
+    text, (images, _, _, _) = asyncio.run(_prepare_model_input(message, refs))
+    assert images[0].content == original and images[0].filepath is None
+    assert str(images[1].filepath) == str(missing) and images[1].content is None
+    assert readable.name not in text and missing.name in text and "pending.png" in text
+    assert text.endswith(message)
+    assert "reader authorized by the host" in text and "A local path alone grants no access" in text
+
+    text, _ = asyncio.run(_prepare_model_input(message, refs[:1]))
+    assert text == message
 
 
 def test_host_wire_ingest_preserves_file_identity_mime_path_and_original_bytes(tmp_path):

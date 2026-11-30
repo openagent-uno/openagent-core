@@ -142,8 +142,10 @@ when that route admits attachments.
 
 A host can resolve verified bytes with the public `ModelAttachmentReader`.
 Models with the required capabilities consume native images and PDFs as part
-of the current model input. An attachment described only by a reference needs
-an available, host-authorized reader. The reference grants no access.
+of the current model input. Images delivered as bytes keep the user's message
+free of attachment-reference instructions. An image available only by
+reference needs an available, host-authorized reader. The reference grants
+no access.
 
 | Operation | Default HTTP route |
 | --- | --- |
