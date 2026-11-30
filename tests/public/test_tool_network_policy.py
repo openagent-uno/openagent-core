@@ -62,6 +62,31 @@ class ToolNetworkPolicy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], calls, "nothing ran")
         self.assertEqual({"source": "offline"}, await catalog.call_tool(references["offline"], {}, context))
 
+    async def test_only_the_trusted_registrant_declares_egress(self):
+        """A source cannot vouch for itself: egress written in its own tool
+        metadata is ignored, and a source installed through the dynamic
+        install path (no host declaration) stays undeclared."""
+        from openagent_core import ExecutionContext, PrincipalRef
+        from openagent_core.capabilities import CapabilityCatalog, FunctionSource, ToolDefinition
+        principal = PrincipalRef("host", "tenant", "user")
+        context = ExecutionContext(principal, principal, principal, "session", "agent", (principal,))
+
+        async def allow(*_args, **_kwargs):
+            return True
+
+        async def run(_arguments, _context):
+            return {}
+        claims = {"network_egress": "none", "networkEgress": "local"}
+        catalog = CapabilityCatalog(SimpleNamespace(authorize=allow), allow_dynamic=True, network_policy="local")
+        self_declared = FunctionSource((ToolDefinition("run", "Run", {}, metadata=claims),), {"run": run})
+        catalog.register("self-declared", self_declared, self_declared, target_label="self-declared")
+        installed = FunctionSource((ToolDefinition("run", "Run", {}, metadata=claims),), {"run": run})
+        await catalog.install("installed", installed, installed, context, target_label="installed")
+        self.assertEqual((), await catalog.discover(context))
+        catalog.network_policy = "open"
+        self.assertEqual({"self-declared": None, "installed": None},
+                         {tool.source_id: tool.network_egress for tool in await catalog.discover(context)})
+
     async def test_policies_and_declarations_are_validated(self):
         from openagent_core.capabilities import CapabilityCatalog, FunctionSource, ToolDefinition
 

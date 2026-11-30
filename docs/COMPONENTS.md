@@ -92,9 +92,13 @@ egress is unknown. A call to an excluded source raises `NetworkEgressDenied`
 (`code = "network_egress_denied"`, a `CapabilityUnavailable`) before the
 source runs. The error is distinct from an unreachable or slow source, so an
 agent can explain that the tool is not allowed here rather than retry it. The
-default policy `"open"` changes nothing for existing hosts. The policy
-governs which declared sources the engine uses; enforcing it on processes that
-open their own connections (a shell, a browser) remains the host's sandbox.
+default policy `"open"` changes nothing for existing hosts. Only the trusted
+registrant declares egress: `register` and `register_user_source` are host
+composition APIs. A source cannot vouch for itself: egress written in its tool
+metadata is ignored, and a source added through `install` is undeclared. The
+policy governs which declared sources the engine uses. Processes that open
+their own connections (a shell, a browser) and gateways outside the catalog
+need their own protection from the host runtime or infrastructure.
 
 For remote use, `openagent_gateway.create_app(runtime, resolve_context)` exposes
 `/api/v1/runs`; `RunClient` submits/reads/replays/cancels through those routes.
