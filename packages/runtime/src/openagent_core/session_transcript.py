@@ -564,6 +564,11 @@ def defer_tool_message_content(message: dict) -> dict:
             or summary.get('id') != identifier):
         return message
     result = {**message, 'text': '', 'tool_summary': {**summary, 'details_deferred': True}}
+    # A transcript card may also carry the call's arguments and result in its
+    # tool info; those are the body too. Name, ids and status stay.
+    if isinstance(message.get('toolInfo'), dict):
+        result['toolInfo'] = {key: value for key, value in message['toolInfo'].items()
+                              if key not in ('tool_args', 'result', 'output')}
     if isinstance(message.get('parts'), list):
         result['parts'] = [part for part in message['parts']
                            if not isinstance(part, dict) or part.get('kind') != 'text']

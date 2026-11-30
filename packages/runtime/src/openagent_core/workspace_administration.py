@@ -487,9 +487,42 @@ class SessionInspection:
         from .session_transcript import expand_run_messages
         originals, canonical = await self._public_transcript_sources(context, session_id, runs)
         messages=[];counter=[0]
-        for run in reversed(runs):messages.extend(expand_run_messages(run,timestamp=int(run.get("created_at",0) or 0),msg_counter=counter,parent_session_id=session_id,child_by_run_id=child_by_run,authorized_child_sessions=frozenset(allowed_children),canonical_inputs=originals,canonical_messages=canonical))
+        for run in reversed(runs):
+            expanded=expand_run_messages(run,timestamp=int(run.get("created_at",0) or 0),msg_counter=counter,parent_session_id=session_id,child_by_run_id=child_by_run,authorized_child_sessions=frozenset(allowed_children),canonical_inputs=originals,canonical_messages=canonical)
+            await self._link_tool_invocations(conn,context,session_id,run,expanded)
+            messages.extend(expanded)
         await self.authorize(context,session_id)
         return {"session_id":session_id,"messages":messages}
+
+    async def _link_tool_invocations(self, conn, context, session_id, run, expanded):
+        """Link each tool message to its saved invocation, exactly or not at all.
+
+        A message names its provider call id; the invocation is looked up in
+        this tenant, session and run only, and linked when exactly one matches
+        (``tool_invocation_id`` and a ``tool_summary`` with id, name and
+        status), so ``defer_tool_message_content`` can defer its body and a
+        host can read it with ``read_tool_invocation``. Historical messages
+        without a saved invocation stay as they were.
+        """
+        run_id = str(run.get("run_id") or "")
+        if not run_id:
+            return
+        for message in expanded:
+            info = message.get("toolInfo") if message.get("role") == "tool" else None
+            call = info.get("tool_call_id") if isinstance(info, dict) else None
+            if not isinstance(call, str) or not call:
+                continue
+            try:
+                rows = await (await conn.execute(
+                    "SELECT id,status FROM tool_invocations WHERE tenant_id=? AND session_id=? "
+                    "AND session_run_id IN (?,?) AND tool_call_id=? AND visibility<>'quarantined' LIMIT 2",
+                    (context.tenant_id, session_id, run_id, f"run:{session_id}:{run_id}", call))).fetchall()
+            except Exception:
+                return  # a database without saved invocations: nothing to link
+            if len(rows) != 1:
+                continue
+            message["tool_invocation_id"] = str(rows[0]["id"])
+            message["tool_summary"] = {"id": str(rows[0]["id"]), "name": info.get("tool_name"), "status": rows[0]["status"]}
 
     async def fork_text(self, context, session_id: str, message_id: str) -> dict:
         """Seed a new private session from the visible text through an exact message.
