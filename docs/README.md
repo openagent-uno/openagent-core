@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Embedding beta 186](releases/v1.1.0-beta.186.md) preserves the original message when images arrive as native input.
+
 [Embedding beta 185](releases/v1.1.0-beta.185.md) corrects native image and PDF input guidance.
 
 [Embedding beta 184](releases/v1.1.0-beta.184.md) describes subscription account selection after a streamed provider error.
