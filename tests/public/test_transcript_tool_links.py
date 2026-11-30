@@ -48,8 +48,8 @@ class TranscriptToolLinks(unittest.IsolatedAsyncioTestCase):
         await self.store.finish_tool(run, call, result={"content": [{"type": "text", "text": result}]})
         await self.store.transition(run, "success", output="Answer " + run)
 
-    async def tools(self):
-        result = await self.inspection.transcript(ManagementContext(self.alice, "agent"), "parent")
+    async def tools(self, limit=20):
+        result = await self.inspection.transcript(ManagementContext(self.alice, "agent"), "parent", limit=limit)
         return [message for message in result["messages"] if message["role"] == "tool"]
 
     async def test_a_tool_message_is_linked_and_its_body_deferred_and_read_back(self):
@@ -90,6 +90,56 @@ class TranscriptToolLinks(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tool_summary", message)
         self.assertIn("result", message["toolInfo"])
         self.assertEqual(message, defer_tool_message_content(message), "an unlinked card is never deferred")
+
+    def snapshot(self):
+        connection = sqlite3.connect(self.path)
+        try:
+            return {table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                    for table in ("session_runs", "tool_invocations", "events") if connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()}
+        finally:
+            connection.close()
+
+    async def test_a_page_links_only_its_runs_and_reading_the_transcript_writes_nothing(self):
+        await self.turn("run-1", "call-1", result="older")
+        await self.turn("run-2", "call-2", result="newer")
+        before = self.snapshot()
+        [message] = await self.tools(limit=1)
+        self.assertEqual("call-2", message["toolInfo"]["tool_call_id"])
+        self.assertIn("tool_invocation_id", message)
+        self.assertEqual(before, self.snapshot(), "linking read nothing but wrote something")
+
+    async def test_a_quarantined_invocation_or_a_database_without_invocations_is_never_linked(self):
+        await self.turn("run-1", "call-1")
+        connection = sqlite3.connect(self.path)
+        connection.execute("UPDATE tool_invocations SET visibility='quarantined'")
+        connection.commit()
+        connection.close()
+        [message] = await self.tools()
+        self.assertNotIn("tool_invocation_id", message)
+        connection = sqlite3.connect(self.path)
+        connection.execute("DROP TABLE tool_invocations")  # a synthetic database of an older layout
+        connection.commit()
+        connection.close()
+        [message] = await self.tools()
+        self.assertNotIn("tool_invocation_id", message)
+        self.assertIn("result", message["toolInfo"])
+
+    def test_deferral_keeps_attachments_media_parts_and_card_metadata(self):
+        message = {
+            "role": "tool", "text": "body", "tool_invocation_id": "inv-1",
+            "tool_summary": {"id": "inv-1", "name": "render", "status": "success"},
+            "toolInfo": {"tool_name": "render", "tool_call_id": "call-1", "tool_args": {"q": 1}, "result": {"content": []},
+                         "output": "x", "execution_host": {"kind": "local"}, "child_session_id": "child"},
+            "attachments": [{"id": "file-1", "kind": "image"}],
+            "parts": [{"kind": "text", "text": "body"}, {"kind": "image", "attachmentId": "file-1"}],
+        }
+        deferred = defer_tool_message_content(message)
+        self.assertEqual([{"id": "file-1", "kind": "image"}], deferred["attachments"])
+        self.assertEqual([{"kind": "image", "attachmentId": "file-1"}], deferred["parts"])
+        self.assertEqual({"tool_name": "render", "tool_call_id": "call-1", "execution_host": {"kind": "local"}, "child_session_id": "child"},
+                         deferred["toolInfo"])
+        self.assertIn("tool_args", message["toolInfo"], "the original message is not modified")
 
 
 if __name__ == "__main__":

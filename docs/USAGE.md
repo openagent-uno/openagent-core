@@ -272,15 +272,23 @@ receipt attests only the transport outcome it records.
 
 ## Deferred tool transcripts on SQLite
 
-`SessionInspection.transcript` links each tool message to its saved
-invocation when exactly one matches the same tenant, session, run and provider
-call id: the message gains `tool_invocation_id` and a `tool_summary` (id, name,
-status). A host that wants lighter transcripts applies
-`session_transcript.defer_tool_message_content` to those messages. The text,
-text parts and the call's arguments and result inside `toolInfo` are deferred,
-while name, ids and status stay. The host then serves the body through its own
-detail operation: authorize `session.read`, call
-`read_tool_invocation(reference, tool_invocation_id, context)` and authorize
-again, as the MCP Apps reader does. A historical message without a saved
-invocation is left unchanged and never deferred. Two runs that reused a
-provider call id are linked to their own runs.
+`SessionInspection.transcript` links the tool messages of each page to their
+saved invocations in one bounded lookup, within the boundary
+`read_tool_invocation` applies: the same tenant, agent and session, a
+session-rooted invocation of the message's own run, and neither the invocation
+nor its session quarantined. A message is linked only when exactly one
+invocation matches its run and provider call id. It then gains
+`tool_invocation_id` and a `tool_summary` (id, name, status).
+
+A host that wants lighter transcripts applies
+`session_transcript.defer_tool_message_content` to linked messages. The text,
+text parts and the call's arguments and result inside `toolInfo` are
+deferred; name, ids, status, other card metadata, attachments and non-text
+parts stay. Deferral is a presentation choice, not an access boundary. The
+host serves the body through its own detail operation: authorize
+`session.read`, call `read_tool_invocation(reference, tool_invocation_id,
+context)` and authorize again, as the MCP Apps reader does.
+
+Historical messages without a saved invocation, ambiguous matches and
+databases without saved invocations are left unchanged; other database errors
+propagate. Reading a transcript writes nothing.

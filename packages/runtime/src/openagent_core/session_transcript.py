@@ -565,7 +565,10 @@ def defer_tool_message_content(message: dict) -> dict:
         return message
     result = {**message, 'text': '', 'tool_summary': {**summary, 'details_deferred': True}}
     # A transcript card may also carry the call's arguments and result in its
-    # tool info; those are the body too. Name, ids and status stay.
+    # tool info; those are the body too. Name, ids, status and any other card
+    # metadata stay, as do attachments and non-text parts. Deferral lightens a
+    # transcript; it is not an access boundary (the host still authorizes the
+    # detail read).
     if isinstance(message.get('toolInfo'), dict):
         result['toolInfo'] = {key: value for key, value in message['toolInfo'].items()
                               if key not in ('tool_args', 'result', 'output')}

@@ -487,42 +487,72 @@ class SessionInspection:
         from .session_transcript import expand_run_messages
         originals, canonical = await self._public_transcript_sources(context, session_id, runs)
         messages=[];counter=[0]
-        for run in reversed(runs):
-            expanded=expand_run_messages(run,timestamp=int(run.get("created_at",0) or 0),msg_counter=counter,parent_session_id=session_id,child_by_run_id=child_by_run,authorized_child_sessions=frozenset(allowed_children),canonical_inputs=originals,canonical_messages=canonical)
-            await self._link_tool_invocations(conn,context,session_id,run,expanded)
-            messages.extend(expanded)
+        expanded_runs=[]
+        for run in reversed(runs):expanded_runs.append((run,expand_run_messages(run,timestamp=int(run.get("created_at",0) or 0),msg_counter=counter,parent_session_id=session_id,child_by_run_id=child_by_run,authorized_child_sessions=frozenset(allowed_children),canonical_inputs=originals,canonical_messages=canonical)))
+        await self._link_tool_invocations(conn,context,session_id,expanded_runs)
+        for _run,expanded in expanded_runs:messages.extend(expanded)
         await self.authorize(context,session_id)
         return {"session_id":session_id,"messages":messages}
 
-    async def _link_tool_invocations(self, conn, context, session_id, run, expanded):
-        """Link each tool message to its saved invocation, exactly or not at all.
+    async def _link_tool_invocations(self, conn, context, session_id, expanded_runs):
+        """Link the page's tool messages to their saved invocations, exactly.
 
-        A message names its provider call id; the invocation is looked up in
-        this tenant, session and run only, and linked when exactly one matches
-        (``tool_invocation_id`` and a ``tool_summary`` with id, name and
-        status), so ``defer_tool_message_content`` can defer its body and a
-        host can read it with ``read_tool_invocation``. Historical messages
-        without a saved invocation stay as they were.
+        One lookup per page (in bounded chunks), within the same boundary
+        ``read_tool_invocation`` applies: this tenant, agent and session, a
+        session-rooted invocation of the message's own run, neither the
+        invocation nor its session quarantined. A message is linked only when
+        exactly one invocation matches its run and provider call id; it then
+        gains ``tool_invocation_id`` and a ``tool_summary`` (id, name,
+        status), so a host may defer its body with
+        ``defer_tool_message_content`` and read it back with
+        ``read_tool_invocation``. Deferral is a presentation choice, not an
+        access boundary. Historical messages without a saved invocation, and a
+        database without saved invocations, are left unchanged; any other
+        database error propagates.
         """
-        run_id = str(run.get("run_id") or "")
-        if not run_id:
+        wanted = {}
+        for run, expanded in expanded_runs:
+            run_id = str(run.get("run_id") or "")
+            for message in expanded:
+                info = message.get("toolInfo") if message.get("role") == "tool" else None
+                call = info.get("tool_call_id") if isinstance(info, dict) else None
+                if run_id and isinstance(call, str) and call:
+                    wanted.setdefault((run_id, call), []).append(message)
+        if not wanted:
             return
-        for message in expanded:
-            info = message.get("toolInfo") if message.get("role") == "tool" else None
-            call = info.get("tool_call_id") if isinstance(info, dict) else None
-            if not isinstance(call, str) or not call:
-                continue
-            try:
-                rows = await (await conn.execute(
-                    "SELECT id,status FROM tool_invocations WHERE tenant_id=? AND session_id=? "
-                    "AND session_run_id IN (?,?) AND tool_call_id=? AND visibility<>'quarantined' LIMIT 2",
-                    (context.tenant_id, session_id, run_id, f"run:{session_id}:{run_id}", call))).fetchall()
-            except Exception:
-                return  # a database without saved invocations: nothing to link
-            if len(rows) != 1:
-                continue
-            message["tool_invocation_id"] = str(rows[0]["id"])
-            message["tool_summary"] = {"id": str(rows[0]["id"]), "name": info.get("tool_name"), "status": rows[0]["status"]}
+        if await (await conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_invocations'")).fetchone() is None:
+            return
+        found = {}
+        pairs = list(wanted)
+        for start in range(0, len(pairs), 100):
+            chunk = pairs[start:start + 100]
+            run_keys = sorted({key for run_id, _call in chunk for key in (run_id, f"run:{session_id}:{run_id}")})
+            calls = sorted({call for _run, call in chunk})
+            rows = await (await conn.execute(
+                "SELECT t.id,t.session_run_id,t.tool_call_id,t.status FROM tool_invocations t "
+                "JOIN session_runs r ON r.id=t.session_run_id "
+                "LEFT JOIN sessions_v2 s ON s.id=r.session_id "
+                "WHERE t.tenant_id=? AND t.session_id=? AND r.tenant_id=? AND r.session_id=? AND r.agent_id=? "
+                "AND t.root_kind='session' AND t.root_id=? AND t.visibility<>'quarantined' "
+                "AND COALESCE(s.visibility,'')<>'quarantined' "
+                f"AND t.session_run_id IN ({','.join('?' * len(run_keys))}) "
+                f"AND t.tool_call_id IN ({','.join('?' * len(calls))})",
+                (context.tenant_id, session_id, context.tenant_id, session_id, context.agent_id, session_id,
+                 *run_keys, *calls))).fetchall()
+            prefix = f"run:{session_id}:"
+            for row in rows:
+                run_key = str(row["session_run_id"])
+                run_id = run_key[len(prefix):] if run_key.startswith(prefix) else run_key
+                key = (run_id, str(row["tool_call_id"]))
+                if key in wanted:
+                    found.setdefault(key, []).append(row)
+        for key, messages in wanted.items():
+            rows = found.get(key, [])
+            if len(rows) != 1 or len(messages) != 1:
+                continue  # none, or ambiguous: left unlinked
+            message, row = messages[0], rows[0]
+            message["tool_invocation_id"] = str(row["id"])
+            message["tool_summary"] = {"id": str(row["id"]), "name": message["toolInfo"].get("tool_name"), "status": row["status"]}
 
     async def fork_text(self, context, session_id: str, message_id: str) -> dict:
         """Seed a new private session from the visible text through an exact message.
