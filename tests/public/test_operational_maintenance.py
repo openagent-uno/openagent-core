@@ -70,6 +70,43 @@ class OperationalMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.get('run')).status, 'success')
         self.assertEqual(self.store.connection.execute('SELECT COUNT(*) FROM session_messages').fetchone()[0], 2)
 
+    async def test_backlog_uses_each_batches_verified_status(self):
+        seq = await self.write()
+        sync_original = search.sync_operational_search
+
+        async def sync_one(db, *, limit, source_conn):
+            return await sync_original(db, limit=1, source_conn=source_conn)
+
+        with patch.object(search, 'operational_search_status', wraps=search.operational_search_status) as status, \
+                patch.object(search, 'sync_operational_search', wraps=sync_one) as sync:
+            await self.start_worker()
+            self.assertGreater(sync.call_count, 1)
+            self.assertEqual(status.call_count, 1)
+            self.assertGreaterEqual(self.updates[-1].search['seq'], seq)
+
+    async def test_equal_counts_with_changed_fts_rowids_trigger_a_rebuild(self):
+        await self.write()
+        before = await search.sync_operational_search(self.db)
+        self.assertTrue(before.ready)
+        index_path = search.operational_search_path(self.store.path)
+        with sqlite3.connect(index_path) as index:
+            rowid = index.execute('SELECT MIN(chunk_rowid) FROM search_chunks').fetchone()[0]
+            wrong_rowid = index.execute('SELECT MAX(chunk_rowid) + 1 FROM search_chunks').fetchone()[0]
+            index.execute('DELETE FROM search_fts WHERE rowid=?', (rowid,))
+            index.execute('INSERT INTO search_fts(rowid) VALUES (?)', (wrong_rowid,))
+
+        degraded = await search.operational_search_status(self.db)
+        self.assertEqual(degraded['state'], 'degraded')
+        self.assertFalse(degraded['ready'])
+        recovered = await search.sync_operational_search(self.db)
+        self.assertTrue(recovered.ready)
+        self.assertNotEqual(recovered.generation, before.generation)
+        with sqlite3.connect(index_path) as index:
+            self.assertGreater(index.execute(
+                "SELECT COUNT(*) FROM search_fts WHERE search_fts MATCH 'orchid'"
+            ).fetchone()[0], 0)
+        self.assertEqual((await self.store.get('run')).output, 'orchid complete')
+
     async def test_reports_history_ready_while_repairing_previous_search_intents(self):
         await self.write()
         self.store.connection.execute('DELETE FROM search_outbox')
