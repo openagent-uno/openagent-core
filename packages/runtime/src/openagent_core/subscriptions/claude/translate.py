@@ -140,6 +140,9 @@ def openai_to_anthropic(
         "system": [billing_block()],
         "messages": convo,
     }
+    output_config = req.get("output_config")
+    if isinstance(output_config, dict) and output_config.get("effort") in ("low", "medium", "high", "xhigh", "max"):
+        payload["output_config"] = {"effort": output_config["effort"]}
     if req.get("temperature") is not None:
         payload["temperature"] = req["temperature"]
     if req.get("top_p") is not None:

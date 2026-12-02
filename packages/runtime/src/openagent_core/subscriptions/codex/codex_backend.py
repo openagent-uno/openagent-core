@@ -29,6 +29,8 @@ from .. import blocking
 
 import json
 import platform
+import re
+import time
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -43,7 +45,8 @@ DEFAULT_REALTIME_MODEL = "gpt-realtime-1.5"
 # tracking a newer CLI; the backend has been observed to reject stale
 # originators, and `originator` itself is what routes the request onto the
 # subscription rather than the metered API.
-CODEX_CLI_VERSION = "0.149.0"
+CODEX_CLI_VERSION = "0.172.0"
+_registry_version: tuple[float, str] = (0, CODEX_CLI_VERSION)
 # Ci presentiamo come la CLI di Codex perche' e' quello che il backend si
 # aspetta sul percorso responses. Sul realtime pero' la CLI non fa telefonate:
 # se il server tratta diversamente un originator che non dovrebbe chiamare,
@@ -148,6 +151,27 @@ def reset_after_seconds(headers: Dict[str, str]) -> Optional[float]:
     return None
 
 
+async def catalog_client_version(client) -> str:
+    """Use a real current Codex release for the version-filtered catalog."""
+    global _registry_version
+    import httpx
+
+    refreshed, previous = _registry_version
+    now = time.monotonic()
+    if now - refreshed < 900 and refreshed > 0:
+        return previous
+    try:
+        response = await client.get("https://registry.npmjs.org/@openai%2Fcodex/latest", timeout=4)
+        response.raise_for_status()
+        version = response.json().get("version")
+        if isinstance(version, str) and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", version):
+            previous = version
+    except (httpx.HTTPError, ValueError, AttributeError):
+        pass  # Keep the last confirmed or the bundled protocol version.
+    _registry_version = (now, previous)
+    return previous
+
+
 def codex_headers(token: str, account_id: str, *, session_id: Optional[str] = None) -> Dict[str, str]:
     """The header set the real Codex CLI sends."""
     os_name = platform.system() or "Mac OS"
@@ -160,7 +184,7 @@ def codex_headers(token: str, account_id: str, *, session_id: Optional[str] = No
         "originator": ORIGINATOR,
         "session_id": session_id or codex_session_id(),
         "user-agent": (
-            f"{ORIGINATOR}/{CODEX_CLI_VERSION} "
+            f"{ORIGINATOR}/{_registry_version[1]} "
             f"({os_name} {platform.release()}; {platform.machine()})"
         ),
     }

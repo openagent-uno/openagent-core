@@ -490,7 +490,7 @@ class ChatCommandService:
 
     async def _pin_model(self, control: Any, db: Any, session_id: str, runtime_id: str) -> ChatCommandResult:
         try:
-            row = await db.get_model_by_runtime_id(runtime_id)
+            row = await control.model_row(runtime_id)
             if row is None:
                 models = await db.list_models(enabled_only=True)
                 valid = [m.get("runtime_id") or "" for m in models if m.get("runtime_id")]
