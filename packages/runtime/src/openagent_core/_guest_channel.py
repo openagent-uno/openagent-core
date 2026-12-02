@@ -1,11 +1,11 @@
 """Multiplex the guest capability protocol over one authenticated device connection."""
 
 import asyncio
-import fcntl
 import json
 import time
 from uuid import uuid4
 
+from ._computer_file_state import lock_file
 from .capabilities import CapabilityUnavailable
 from .contracts import canonical_json
 
@@ -39,7 +39,7 @@ class GuestChannel:
         lock = (directory / "transport.lock").open("a+b")
         try:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_file(lock, blocking=False)
             except BlockingIOError as exc:
                 raise CapabilityUnavailable("Another controller owns this device connection") from exc
             proc = await asyncio.create_subprocess_exec(

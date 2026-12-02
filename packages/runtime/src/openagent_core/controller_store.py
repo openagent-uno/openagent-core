@@ -59,6 +59,7 @@ from typing import Any, Callable, Iterator
 import sqlalchemy as sa
 from sqlalchemy import event
 
+from ._computer_file_state import lock_file
 from .capabilities import CapabilityUnavailable
 
 # Version of this contract. A host reads it to know whether the installed
@@ -346,11 +347,9 @@ class FileVolumeStore:
 
     @contextlib.contextmanager
     def record(self, allocation) -> Iterator[tuple[dict, Callable[[], None]]]:
-        import fcntl
-
         path = self._dir(allocation)
         with (path / "record.lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_file(lock)
             file = path / "record.json"
             record = json.loads(file.read_text()) if file.exists() else default_record(allocation)
 

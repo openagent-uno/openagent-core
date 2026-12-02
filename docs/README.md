@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Embedding beta 190](releases/v1.1.0-beta.190.md) adds native Windows locks and record replacement for computer state.
+
 [Embedding beta 189](releases/v1.1.0-beta.189.md) combines owned and remote computer contracts with lower-cost operational search maintenance.
 
 [Embedding beta 188](releases/v1.1.0-beta.188.md) reduces the CPU cost of validating the operational search index.

@@ -53,7 +53,6 @@ import asyncio
 import base64
 import collections
 import contextlib
-import fcntl
 import hashlib
 import hmac
 import inspect
@@ -70,6 +69,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
+from ._computer_file_state import lock_file, replace_record
 from ._guest_channel import GuestChannel
 from ._guest_transport import GuestTransport
 from .capabilities import CapabilityUnavailable
@@ -197,7 +197,7 @@ class RecipientFence:
     `admit(token)` is the takeover boundary on the node: under an exclusive
     lock it refuses a token below the recorded one and persists a higher one
     (written, synced and renamed) before the node answers. `holding(token)`
-    keeps a shared lock while a request of that token is handed to the host,
+    keeps a read lock while a request of that token is handed to the host,
     so a request is either admitted before a later token was recorded or
     refused after it, never in between.
     """
@@ -208,9 +208,9 @@ class RecipientFence:
         self.file = self.directory / "controller.json"
 
     @contextlib.contextmanager
-    def _locked(self, mode):
+    def _locked(self, *, shared=False):
         with (self.directory / "controller.lock").open("a+b") as lock:
-            fcntl.flock(lock, mode)
+            lock_file(lock, shared=shared)
             yield
 
     def _read(self) -> int:
@@ -223,13 +223,13 @@ class RecipientFence:
         return value
 
     def current(self) -> int:
-        with self._locked(fcntl.LOCK_SH):
+        with self._locked(shared=True):
             return self._read()
 
     def admit(self, token: int) -> int:
         if type(token) is not int or token < 1:
             raise ValueError("A controller token is a positive integer")
-        with self._locked(fcntl.LOCK_EX):
+        with self._locked():
             recorded = self._read()
             if token < recorded:
                 raise StaleController("A later controller holds this placement")
@@ -239,17 +239,12 @@ class RecipientFence:
                     handle.write(json.dumps({"token": token, "at": round(time.time(), 3)}))
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.replace(temporary, self.file)
-                directory = os.open(self.directory, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                replace_record(temporary, self.file)
             return token
 
     @contextlib.contextmanager
     def holding(self, token: int):
-        with self._locked(fcntl.LOCK_SH):
+        with self._locked(shared=True):
             if token < self._read():
                 raise StaleController("A later controller holds this placement")
             yield

@@ -1,4 +1,4 @@
-"""A durable single-writer fence for a computer's volume on a local POSIX filesystem.
+"""A durable single-writer fence for a computer's volume on a local filesystem.
 
 Core's task row says which placement may be used. This record lives with the
 volume and says which machine may write it, the lowest generation it may
@@ -10,8 +10,8 @@ refused by the storage side on its own.
 A writer holds an exclusive kernel lock for as long as its process, or any
 process that inherited the handle, lives. Exclusion of a previous writer is
 proven by obtaining that lock, never by waiting for a lease to expire or by a
-machine's absence from an inventory. The guarantee is exactly as strong as
-`flock` on the filesystem that holds the fence directory: a local disk
+machine's absence from an inventory. The guarantee is as strong as the
+kernel lock on the filesystem that holds the fence directory: a local disk
 qualifies, a network filesystem without reliable locks, a block device
 attached to several hosts or a remote hypervisor does not and needs the
 host's own storage authority behind the same provider hooks.
@@ -20,7 +20,6 @@ host's own storage authority behind the same provider hooks.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
@@ -30,6 +29,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from ._computer_file_state import lock_file, replace_record
 from .capabilities import CapabilityUnavailable
 from .contracts import canonical_json
 
@@ -101,7 +101,7 @@ class LocalVolume:
         """Serialize short record updates across processes and save them durably."""
         path = self.directory / "fence.json"
         with (self.directory / "record.lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_file(lock)
             record = (
                 json.loads(path.read_bytes())
                 if path.exists()
@@ -125,22 +125,20 @@ class LocalVolume:
                     output.write(canonical_json(record).encode())
                     output.flush()
                     os.fsync(output.fileno())
-                os.replace(output.name, path)
-                directory = os.open(self.directory, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                replace_record(output.name, path)
 
             yield record, save
 
     def _hold(self):
         handle = (self.directory / "writer.lock").open("a+b")
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(handle, blocking=False)
         except BlockingIOError:
             handle.close()
             raise VolumeBusy("A live writer still holds this volume") from None
+        except BaseException:
+            handle.close()
+            raise
         return handle
 
     def _live(self):
