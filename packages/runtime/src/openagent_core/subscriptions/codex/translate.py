@@ -33,7 +33,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 logger = logging.getLogger("codex_sub_proxy.translate")
 
 _SYSTEM_ROLES = ("system", "developer")
-_VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+_VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 _TOOL_NAME_DISALLOWED = re.compile(r"[^a-zA-Z0-9_-]")
 # Server-side tools the subscription exposes. They carry no function schema —
 # the caller just declares the type and the backend runs them, so they pass
@@ -85,12 +85,14 @@ def split_model(
 
 def _effort_from_request(req: Dict[str, Any]) -> str:
     """OpenAI's own reasoning knobs, in the order clients actually send them."""
+    from openagent_core.models.chat_options import option_value
+
     for key in ("reasoning_effort", "reasoning"):
         value = req.get(key)
         if isinstance(value, dict):
             value = value.get("effort")
-        if isinstance(value, str) and value.strip().lower() in _VALID_EFFORTS:
-            return value.strip().lower()
+        if (effort := option_value(value)) is not None:
+            return effort
     return ""
 
 
@@ -325,6 +327,9 @@ def openai_to_responses(
         "include": ["reasoning.encrypted_content"],
         "prompt_cache_key": prompt_cache_key(instructions, items),
     }
+    from openagent_core.models.chat_options import option_value
+    if (tier := option_value(req.get("service_tier"))) is not None:
+        payload["service_tier"] = "priority" if tier == "fast" else tier
     if effort and effort != "none":
         payload["reasoning"] = {"effort": effort, "summary": reasoning_summary}
     elif effort == "none":

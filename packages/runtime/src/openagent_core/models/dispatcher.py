@@ -46,6 +46,7 @@ from openagent_core.core.budget_guard import BudgetGuard
 from openagent_core.core.logging import elog
 from openagent_core.models import stream_usage
 from openagent_core.models.base import BaseModel, ModelResponse
+from openagent_core.models.chat_options import ChatOptions, include_discovered_model, resolve_row, split_reference
 from openagent_core.models.final_answer import completed_final_answer, is_parent_run_event
 from openagent_core.models.budget import BudgetTracker
 from openagent_core.models.local_fallback import LocalFallbackPolicy
@@ -809,10 +810,14 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         budget_guard: Any = None,
         local_fallback: LocalFallbackPolicy | None = None,
         video_frame_extractor: FfmpegVideoFrameExtractor | None = None,
+        chat_options: ChatOptions | None = None,
+        discovered_model: dict[str, Any] | None = None,
     ):
         self._initialize_resources()
         self._entry_runtime_id = entry_runtime_id
-        self._providers_config = providers_config if providers_config is not None else []
+        self._chat_options = chat_options
+        self._discovered_model = discovered_model
+        self._providers_config = include_discovered_model(providers_config or [], discovered_model)
         self._db: Any = None
         self._mcp_pool: Any = None
         self._fallback_config: Any = None
@@ -888,6 +893,8 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         self._invalidate_session_cache()
 
     def set_fallback_config(self, fallback_config: Any) -> None:
+        if self._chat_options is not None:
+            fallback_config = None
         if fallback_config is self._fallback_config:
             return
         self._fallback_config = fallback_config
@@ -914,7 +921,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         if providers_config is not None and providers_config is self._providers_config:
             return
         if providers_config is not None:
-            self._providers_config = providers_config
+            self._providers_config = include_discovered_model(providers_config, self._discovered_model)
         self._invalidate_session_cache()
 
     def _invalidate_session_cache(self) -> None:
@@ -1088,7 +1095,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         from openagent_core.runtime import current_execution_context
         execution = current_execution_context()
         delegated = execution is not None and execution.parent_run_id is not None
-        force_solo = lean_local_event_active() or delegated
+        force_solo = lean_local_event_active() or delegated or self._chat_options is not None
         # Budget gate for MEMBERS (C1). The leader is already gated upstream
         # (``ModelDispatcher._enabled_catalog`` → ``guard.filter_catalog``), but
         # members were built straight from the catalog — so an over-cap provider
@@ -1113,6 +1120,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
                 providers_config=self._providers_config,
                 db_path=_runtime_db_path(self._db),
                 budget_guard=self._budget_guard,
+                chat_options=self._chat_options,
             )
             provider.set_fallback_config(self._fallback_config)
             if self._mcp_pool is not None:
@@ -1128,6 +1136,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
                 session_id=session_id,
                 entry=entry.runtime_id,
                 reason=("delegated_worker" if delegated else
+                        "conversation_options" if self._chat_options else
                         "lean_local_event" if force_solo else "no_other_llm_models"),
             )
             return provider
@@ -1831,6 +1840,8 @@ class RoutingDecision:
     reason: str
     primary_model: str
     candidates: list[str]
+    chat_options: ChatOptions | None = None
+    discovered_model: dict[str, Any] | None = None
 
 
 _CATALOG_FALLBACK_ATTRS = ("on_rate_limit", "on_error")
@@ -1920,6 +1931,7 @@ class ModelDispatcher(BaseModel):
         # by ``effective_model_id`` so the chat UI's model badge always
         # has something to render.
         self._last_pick_by_session: dict[str, str] = {}
+        self._last_provider_by_session: dict[str, BaseModel] = {}
 
     def rebuild_routing(self, providers_config: Any = None) -> None:
         """Called by the hot-reload loop when the ``models`` DB table changes.
@@ -2154,6 +2166,7 @@ class ModelDispatcher(BaseModel):
         if not session_id:
             return
         self._last_pick_by_session.pop(session_id, None)
+        self._last_provider_by_session.pop(session_id, None)
         await self._fan_out_async("close_session", session_id)
 
     async def invalidate_session_context(self, session_id: str) -> None:
@@ -2168,11 +2181,13 @@ class ModelDispatcher(BaseModel):
                 seen.add(id(provider))
                 await provider.invalidate_session_context(session_id)
         self._last_pick_by_session.pop(session_id, None)
+        self._last_provider_by_session.pop(session_id, None)
 
     async def forget_session(self, session_id: str) -> None:
         if not session_id:
             return
         self._last_pick_by_session.pop(session_id, None)
+        self._last_provider_by_session.pop(session_id, None)
         if self._db is not None:
             # delete_sdk_session is kept callable for back-compat with
             # gateway/clear code; the runtime-side persistence no longer
@@ -2211,6 +2226,8 @@ class ModelDispatcher(BaseModel):
         falling back to ``None`` when the session hasn't been routed
         yet (or the provider has since been evicted).
         """
+        if provider := self._last_provider_by_session.get(session_id):
+            return provider
         runtime_id = self._last_pick_by_session.get(session_id)
         if not runtime_id:
             return None
@@ -2329,11 +2346,12 @@ class ModelDispatcher(BaseModel):
             )
         return self._get_team_provider(runtime_id)
 
-    def _get_team_provider(self, entry_runtime_id: str) -> BaseModel:
-        """Per-entry-model TeamRouterProvider. Cached so subsequent
-        sessions on the same entry model reuse the same Team builder.
-        """
-        if entry_runtime_id not in self._team_providers:
+    def _get_team_provider(
+        self, entry_runtime_id: str, *, chat_options: ChatOptions | None = None,
+        discovered_model: dict[str, Any] | None = None,
+    ) -> BaseModel:
+        cache_key = chat_options.reference(entry_runtime_id) if chat_options is not None else entry_runtime_id
+        if cache_key not in self._team_providers:
             provider = TeamRouterProvider(
                 entry_runtime_id=entry_runtime_id,
                 providers_config=self._providers_config,
@@ -2345,6 +2363,8 @@ class ModelDispatcher(BaseModel):
                 budget_guard=self._budget_guard,
                 local_fallback=self._local_fallback,
                 video_frame_extractor=self._video_frame_extractor,
+                chat_options=chat_options,
+                discovered_model=discovered_model,
             )
             wire_model_runtime(
                 provider,
@@ -2352,8 +2372,8 @@ class ModelDispatcher(BaseModel):
                 mcp_pool=self._mcp_pool,
                 fallback_config=self._fallback_config,
             )
-            self._team_providers[entry_runtime_id] = provider
-        return self._team_providers[entry_runtime_id]
+            self._team_providers[cache_key] = provider
+        return self._team_providers[cache_key]
 
     async def _resolve_entry_model(
         self,
@@ -2372,28 +2392,33 @@ class ModelDispatcher(BaseModel):
             except Exception as e:  # noqa: BLE001
                 raise RuntimeError("The session model selection could not be read") from e
             if pinned_id:
-                configured_ids = {
-                    entry.runtime_id for entry in self._configured_enabled_catalog()
-                }
-                if pinned_id not in configured_ids:
+                reference = pinned_id
+                pinned_id, chat_options = split_reference(reference)
+                discovered_model = None
+                if chat_options is not None:
+                    row, _ = await resolve_row(self._db, reference)
+                    if not row or not row["enabled"] or not row["provider_enabled"] or row["kind"] != "llm":
+                        raise LookupError("The pinned model is unavailable")
+                    if row.get("discovered_chat_model"):
+                        discovered_model = row
+                pin_catalog = iter_configured_models(include_discovered_model(self._providers_config, discovered_model))
+                if not any(entry.runtime_id == pinned_id for entry in pin_catalog):
                     # Preserve the user's pin. An unavailable destination is
                     # an explicit failure, never authority to select another.
                     raise LookupError('The pinned model is unavailable')
-                else:
-                    # A manual pin overrides the standby/cooldown policy, but
-                    # never a real spend cap. Check the budget-filtered catalog
-                    # before local policy removes standby models.
-                    pin_catalog = self._configured_enabled_catalog()
-                    if self._budget_guard is not None:
-                        pin_catalog = self._budget_guard.filter_catalog(pin_catalog)
-                    enabled_ids = {entry.runtime_id for entry in pin_catalog}
-                    if pinned_id not in enabled_ids:
+                if self._budget_guard is not None:
+                    if chat_options is not None:
+                        blocked = pinned_id in self._budget_guard.blocked_runtime_ids(pin_catalog)
+                    else:
+                        blocked = not any(entry.runtime_id == pinned_id for entry in self._budget_guard.filter_catalog(pin_catalog))
+                    if blocked:
                         raise PermissionError('The pinned model is currently excluded by its budget')
-            if pinned_id:
                 return RoutingDecision(
                     reason="session_pin",
                     primary_model=pinned_id,
                     candidates=[pinned_id],
+                    chat_options=chat_options,
+                    discovered_model=discovered_model,
                 )
 
         catalog = self._enabled_catalog()
@@ -2433,6 +2458,8 @@ class ModelDispatcher(BaseModel):
         audio: list[Any] | None,
         videos: list[Any] | None,
         session_id: str | None,
+        chat_options: ChatOptions | None = None,
+        discovered_model: dict[str, Any] | None = None,
     ) -> Any:
         """Resolve a compatible model and provider-ready media payload.
 
@@ -2441,7 +2468,7 @@ class ModelDispatcher(BaseModel):
         the ordinary budget/local gates are considered as a per-turn fallback;
         the user's durable pin is never rewritten.
         """
-        configured = self._configured_enabled_catalog()
+        configured = iter_configured_models(include_discovered_model(self._providers_config, discovered_model))
         selected = next(
             (entry for entry in configured if entry.runtime_id == selected_runtime_id),
             None,
@@ -2452,7 +2479,7 @@ class ModelDispatcher(BaseModel):
             )
         selection = await select_media_model(
             selected,
-            self._enabled_catalog(),
+            [selected] if chat_options is not None else self._enabled_catalog(),
             messages=messages,
             files=files,
             images=images,
@@ -2512,6 +2539,8 @@ class ModelDispatcher(BaseModel):
                     audio=audio,
                     videos=videos,
                     session_id=session_id,
+                    chat_options=decision.chat_options,
+                    discovered_model=decision.discovered_model,
                 )
             except MediaCapabilityError as exc:
                 elog(
@@ -2541,7 +2570,11 @@ class ModelDispatcher(BaseModel):
             model=runtime_id,
         )
 
-        provider = self._get_team_provider(runtime_id)
+        provider = self._get_team_provider(
+            runtime_id, chat_options=decision.chat_options, discovered_model=decision.discovered_model,
+        )
+        if session_id:
+            self._last_provider_by_session[session_id] = provider
         resp = await provider.generate(
             messages, system=system, tools=tools,
             on_status=on_status, session_id=session_id,
@@ -2621,6 +2654,8 @@ class ModelDispatcher(BaseModel):
                     audio=audio,
                     videos=videos,
                     session_id=session_id,
+                    chat_options=decision.chat_options,
+                    discovered_model=decision.discovered_model,
                 )
             except MediaCapabilityError as exc:
                 elog(
@@ -2649,7 +2684,11 @@ class ModelDispatcher(BaseModel):
 
         # The provider opens its own usage sink and bills the turn — see
         # TeamRouterProvider.stream / .record_cost.
-        provider = self._get_team_provider(runtime_id)
+        provider = self._get_team_provider(
+            runtime_id, chat_options=decision.chat_options, discovered_model=decision.discovered_model,
+        )
+        if session_id:
+            self._last_provider_by_session[session_id] = provider
         async for chunk in provider.stream(
             messages, system=system, tools=tools,
             on_status=on_status, session_id=session_id,

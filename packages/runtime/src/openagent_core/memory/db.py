@@ -5881,10 +5881,13 @@ class MemoryDB:
             await conn.execute("UPDATE providers SET name=?,api_key=?,base_url=?,enabled=?,metadata_json=?,updated_at=? WHERE id=?",
                 (name.strip(), merged.get("api_key") or None, merged.get("base_url") or None, int(merged["enabled"]), json.dumps(merged.get("metadata") or {}), time.time(), int(provider_id)))
             if name.strip() != before["name"]:
+                from openagent_core.models.chat_options import rename_references
+
                 for model in rows:
                     old_ref = build_runtime_model_id(before["name"], model["model"], before["framework"])
                     new_ref = build_runtime_model_id(name.strip(), model["model"], before["framework"])
                     await conn.execute("UPDATE pinned_sessions SET runtime_id=? WHERE runtime_id=?", (new_ref, old_ref))
+                await rename_references(conn, before["name"] + ":", name.strip() + ":", provider=True)
             row = await (await conn.execute("SELECT * FROM providers WHERE id=?", (int(provider_id),))).fetchone()
             return self._row_to_provider(row)
 
@@ -5918,7 +5921,10 @@ class MemoryDB:
                 (model.strip(), merged.get("display_name"), merged.get("tier_hint"), int(merged["enabled"]), int(merged["is_classifier"]), json.dumps(metadata), time.time(), int(model_id)))
             new_ref = build_runtime_model_id(before["provider_name"], model.strip(), before["framework"])
             if new_ref != before["runtime_id"]:
+                from openagent_core.models.chat_options import rename_references
+
                 await conn.execute("UPDATE pinned_sessions SET runtime_id=? WHERE runtime_id=?", (new_ref, before["runtime_id"]))
+                await rename_references(conn, before["runtime_id"], new_ref)
             row = await (await conn.execute(self._ENRICHED_MODEL_SELECT + " WHERE m.id=?", (int(model_id),))).fetchone()
             return self._shape_enriched(row)
 

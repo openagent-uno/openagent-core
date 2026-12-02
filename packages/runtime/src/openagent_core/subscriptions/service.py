@@ -1,8 +1,11 @@
 """Explicit, instance-owned Claude/Codex subscription lifecycle and OAuth API."""
 from __future__ import annotations
 
+import asyncio
 import importlib
+import json
 import secrets
+import time
 from pathlib import Path
 
 from openagent_core.instance_state import InstanceMapping
@@ -41,7 +44,9 @@ class SubscriptionService:
         self.provider, self.settings = provider, settings
         self._inference_clients = {}
         self._inference_apps = {}
-        self._catalog_client = httpx.AsyncClient(timeout=10) if provider == "claude" else None
+        self._catalog_client = httpx.AsyncClient(timeout=10)
+        self._chat_catalog = {}
+        self._chat_catalog_lock = asyncio.Lock()
         self._adapter = adapter
         self._access_grant = _access_grant is not None
         if self._access_grant:
@@ -242,7 +247,7 @@ class SubscriptionService:
                 headers={"Authorization": "Bearer " + self.settings.api_key}, timeout=self.settings.request_timeout)
         return self._inference_clients[client_key]
 
-    async def _claude_models(self, account_id=None):
+    async def _claude_models(self, account_id=None, *, chat_options=False):
         """Read the authenticated provider catalog rather than a version snapshot."""
         import asyncio
         import json
@@ -275,10 +280,15 @@ class SubscriptionService:
                         if identifier in seen: continue
                         seen.add(identifier)
                         known_media = identifier.startswith(("claude-opus-", "claude-sonnet-", "claude-haiku-"))
-                        entries.append({"id": identifier, "object": "model", "kind": "llm",
+                        entry = {"id": identifier, "object": "model", "kind": "llm",
                             "display_name": item.get("display_name") or identifier,
                             "owned_by": "anthropic-subscription", "catalog_source": "provider",
-                            "input_modalities": ["text", "image", "file"] if known_media else ["text"]})
+                            "input_modalities": ["text", "image", "file"] if known_media else ["text"]}
+                        if chat_options:
+                            from openagent_core.models.chat_options import claude_capability
+
+                            entry["chat_options"] = claude_capability(item)
+                        entries.append(entry)
                     if not page.get("has_more"): return entries
                     next_cursor = page.get("last_id")
                     if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
@@ -288,6 +298,55 @@ class SubscriptionService:
         except Exception:
             # Preserve cancellation and never expose token exchange/upstream bodies.
             raise ValueError("Subscription model discovery failed; retry or reconnect the account") from None
+
+    async def chat_capabilities(self, *, account_id=None):
+        """Short-lived capability cache scoped to the credential used for inference."""
+        import httpx
+        from openagent_core.models.chat_options import codex_catalog
+        from openagent_core.persistence import run_sync
+        from .codex.codex_backend import catalog_client_version, codex_headers
+
+        if self._access_grant:
+            return {}
+        async with self._chat_catalog_lock:
+            identity = None
+            try:
+                accounts = await run_sync(self.manager.list_accounts)
+                matches = [account for account in accounts if account.get("enabled") is not False
+                           and (account_id is None or account.get("id") == account_id)]
+                if len(matches) != 1:
+                    return {}
+                account = matches[0]
+                identity = (account["id"], account.get("account_id"), account.get("expires_at_ms"),
+                            account.get("last_refresh_at_ms"))
+                cached = self._chat_catalog.get(account_id)
+                if cached and cached[0] == identity and cached[1] > time.monotonic():
+                    return cached[2]
+                if self.provider == "claude":
+                    models = await self._claude_models(account_id=account["id"], chat_options=True)
+                    result = {model["id"]: model["chat_options"] for model in models}
+                else:
+                    token = await run_sync(self.manager.get_account_token, account["id"])
+                    version = await catalog_client_version(self._catalog_client)
+                    headers = codex_headers(token, account.get("account_id") or "")
+                    headers["accept"] = "application/json"
+                    payload = bytearray()
+                    async with asyncio.timeout(12):
+                        async with self._catalog_client.stream(
+                            "GET", "https://chatgpt.com/backend-api/codex/models",
+                            headers=headers, params={"client_version": version},
+                        ) as response:
+                            response.raise_for_status()
+                            async for chunk in response.aiter_bytes():
+                                payload.extend(chunk)
+                                if len(payload) > 2 << 20:
+                                    raise ValueError("Catalog exceeds limit")
+                    result = codex_catalog(json.loads(payload), default_effort=self.settings.default_reasoning_effort)
+            except (httpx.HTTPError, TimeoutError, ValueError, KeyError, RuntimeError, OSError):
+                result = {}
+            if identity is not None:
+                self._chat_catalog[account_id] = (identity, time.monotonic() + (300 if result else 20), result)
+            return result
 
     async def models(self, *, account_id=None):
         # Before sign-in, the declared catalog is a credential-free preview.
