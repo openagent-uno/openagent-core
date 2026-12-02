@@ -942,6 +942,7 @@ class NativeProvider(ProviderResources, BaseModel):
         *,
         stateless_json_schema: bool = False,
         budget_guard: Any = None,
+        chat_options: Any = None,
     ):
         self._providers_config = providers_config or {}
         self.model = normalize_runtime_model_id(model, self._providers_config)
@@ -951,6 +952,7 @@ class NativeProvider(ProviderResources, BaseModel):
         self._history_runs = history_runs
         self._stateless_json_schema = stateless_json_schema
         self._account_budget_guard = budget_guard
+        self._chat_options = chat_options
         self._fallback_config: Any = None
         # Pre-connected MCPTools instances supplied by MCPPool. Shared
         # across all NativeProvider instances under the same ModelDispatcher
@@ -1586,9 +1588,18 @@ class NativeProvider(ProviderResources, BaseModel):
             # I parametri di campionamento della riga del modello vincono sui
             # default del provider: sono la scelta esplicita di un operatore.
             extra_kwargs = {**extra_kwargs, **self._sampling_from_model_row()}
+            if self._chat_options is not None:
+                if self._chat_options.effort is not None:
+                    if (self._provider_config().get("metadata") or {}).get("vendor") == "anthropic":
+                        extra_kwargs["extra_body"] = {**(extra_kwargs.get("extra_body") or {}),
+                                                      "output_config": {"effort": self._chat_options.effort}}
+                    else:
+                        extra_kwargs["reasoning_effort"] = self._chat_options.effort
+                if self._chat_options.speed is not None:
+                    extra_kwargs["service_tier"] = self._chat_options.speed
             if subscription is not None:
                 metadata = self._provider_config().get('metadata') or {}
-                route_options = {'single_attempt': True} if metadata.get('account_fallback_group') else {}
+                route_options = {'single_attempt': True} if metadata.get('account_fallback_group') or self._chat_options else {}
                 extra_kwargs['http_client'] = subscription.inference_client(metadata.get('account_id'), **route_options)
                 extra_kwargs["max_retries"] = 0
             model = self._construct_model(
@@ -1622,7 +1633,7 @@ class NativeProvider(ProviderResources, BaseModel):
                     model.base_url = selected.base_url
                     model.client = model.async_client = None
                 model._openagent_cred_pool = pool
-            if subscription is not None and account_fallback:
+            if subscription is not None and account_fallback and self._chat_options is None:
                 from .subscription_routes import account_routes_for
                 policy = account_routes_for(self._provider_config(), self.model,
                     self._providers_config, self._db_path, self._account_budget_guard)

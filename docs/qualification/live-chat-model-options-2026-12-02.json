@@ -1,0 +1,12 @@
+{
+  "date": "2026-12-02",
+  "status": "source-qualified",
+  "component": "runtime",
+  "verification": [
+    "Authenticate catalog requests with the exact selected account and the current Codex release.",
+    "Publish provider-declared options without inserting a default speed.",
+    "Keep discovered models out of automatic routing and apply the exact session selections.",
+    "Preserve the selection on connection rename and reject choices for another account.",
+    "Forward declared Codex service tiers and Anthropic effort values to their adapters."
+  ]
+}

@@ -38,10 +38,53 @@ class SessionControl:
     async def available_models(self) -> list[dict[str, Any]]:
         return await self._db.list_models_enriched(enabled_only=True, kind="llm")
 
+    async def chat_catalog(self, rows: list[dict[str, Any]]) -> list[dict]:
+        import asyncio
+        from .models.chat_options import ChatOptions, capabilities_for, discovered_row
+
+        eligible = [row for row in rows if row.get("enabled") and row.get("provider_enabled")
+                    and row.get("kind") == "llm"]
+        provider_ids = sorted({row["provider_id"] for row in eligible})
+
+        async def load(provider_id):
+            provider = await self._db.get_provider(provider_id)
+            capabilities = await capabilities_for(provider, self._db.db_path) if provider else {}
+            return provider, capabilities
+
+        catalogs = dict(zip(provider_ids, await asyncio.gather(*(load(pid) for pid in provider_ids))))
+        out = []
+        for row in rows:
+            _, capabilities = catalogs.get(row["provider_id"], (None, {}))
+            capability = capabilities.get(row["model"]) if row.get("kind") == "llm" else None
+            if capability:
+                options = capability.choices(row["runtime_id"])
+                out.append({**row, "chat_options": options, "description": capability.description})
+            else:
+                out.append(row)
+        for provider_id, (provider, capabilities) in catalogs.items():
+            if not capabilities:
+                continue
+            configured = await self._db.list_models_enriched(provider_id=provider_id, kind="llm")
+            known = {row["model"] for row in configured}
+            for model, capability in capabilities.items():
+                if model in known:
+                    continue
+                row = discovered_row(provider, model, capability)
+                base_id = row["runtime_id"]
+                out.append({**row, "runtime_id": ChatOptions().reference(base_id),
+                            "chat_options": capability.choices(base_id)})
+        return out
+
+    async def model_row(self, runtime_id: str) -> dict[str, Any] | None:
+        from .models.chat_options import resolve_row
+
+        row, _ = await resolve_row(self._db, runtime_id)
+        return row
+
     async def pin_model(self, session_id: str, runtime_id: str) -> dict[str, Any]:
         if not session_id or not runtime_id:
             raise ValueError("session_id and runtime_id are required")
-        row = await self._db.get_model_by_runtime_id(runtime_id)
+        row = await self.model_row(runtime_id)
         if (row is None or row.get("kind") != "llm" or not row.get("enabled")
                 or not row.get("provider_enabled")):
             raise LookupError(f"Model {runtime_id!r} is unavailable")
