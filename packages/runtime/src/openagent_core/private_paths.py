@@ -159,7 +159,9 @@ def _windows_handle(handle, *, directory, owner_only=False):
             principal = sid_text(ace.value + 8)
             if 8 + security.GetLengthSid(ace.value + 8) > length:
                 raise ValueError('Private state access entry has an invalid size')
-            if principal not in trusted and mask & forbidden:
+            # The descriptor has a trusted owner. Owner Rights refers to that
+            # owner on the current object, including Python's private mkdir ACL.
+            if principal not in trusted and principal != 'S-1-3-4' and mask & forbidden:
                 raise ValueError('Private state grants access to other principals')
     finally:
         kernel.LocalFree(descriptor)

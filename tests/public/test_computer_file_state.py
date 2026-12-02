@@ -9,6 +9,7 @@ import unittest
 
 from openagent_core.computer_volumes import LocalVolume
 from openagent_core.controller_store import FileVolumeStore
+from openagent_core.private_paths import require_private_file
 from openagent_core.remote_computers import RecipientFence, RemoteComputers, StaleController
 
 
@@ -24,6 +25,10 @@ class ComputerFileState(unittest.TestCase):
             directory.mkdir(mode=0o700)
             controller = RemoteComputers(directory, object(), plaintext=True)
             self.assertEqual(controller.home, directory)
+            state = directory / "operator-state"
+            with state.open("xb") as file:
+                state.chmod(0o600)
+                require_private_file(file.fileno())
 
     def test_fence_and_controller_records_survive_reopening(self):
         with TemporaryDirectory() as folder:

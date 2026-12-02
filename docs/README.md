@@ -1,6 +1,6 @@
 # OpenAgent core documentation
 
-[Embedding beta 191](releases/v1.1.0-beta.191.md) qualifies the remote controller's private state on Windows.
+[Embedding beta 192](releases/v1.1.0-beta.192.md) qualifies the remote controller and private files on Windows.
 
 [Embedding beta 190](releases/v1.1.0-beta.190.md) adds native Windows locks and record replacement for computer state.
 
