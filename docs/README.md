@@ -1,5 +1,6 @@
 # OpenAgent core documentation
 
+[Core 1.1.0](releases/v1.1.0.md) is the stable embedding release.
 [Embedding beta 193](releases/v1.1.0-beta.193.md) qualifies the remote controller and private files on Windows.
 
 [Embedding beta 190](releases/v1.1.0-beta.190.md) adds native Windows locks and record replacement for computer state.
@@ -111,12 +112,12 @@
 - [Session retention](session-retention.md): what retention deletes and why interactive conversations are only bounded by `days`.
 - [Unreleased deferred-tool child-card provenance](session-history.md#branching-a-conversation-at-a-message)
   ([source qualification](qualification/deferred-child-link-2026-11-12.json)).
-- [Unreleased owned computers, delegated access and fenced moves between placements](remote-capabilities.md#owned-computers-and-delegated-access)
-  (source candidate; [compatibility and open qualification](remote-capabilities.md#compatibility-of-the-ownership-candidate)).
-- [Unreleased durable controller state and one active controller](remote-capabilities.md#controller-state-in-a-database-and-one-active-controller)
-  (lease with a monotonic token, fenced writes, migration; processes on one machine only).
-- [Unreleased local process computers and the guest protocol](remote-capabilities.md#local-process-computers)
-  (single trusted host reference; [what it does not qualify](remote-capabilities.md#local-process-computers)).
+- [Owned computers, delegated access and fenced moves between placements](remote-capabilities.md#owned-computers-and-delegated-access)
+  ([compatibility and host qualification](remote-capabilities.md#compatibility-of-the-ownership-candidate)).
+- [Durable controller state and one active controller](remote-capabilities.md#controller-state-in-a-database-and-one-active-controller)
+  (lease, fenced writes and migration, exercised with processes on one host).
+- [Local process computers and the guest protocol](remote-capabilities.md#local-process-computers)
+  (single trusted host reference).
 
 - [Beta81: explicit stream stop terminal boundary](releases/v1.1.0-beta.81.md).
 
@@ -189,11 +190,11 @@
 
 - [Interactive tool budgets and final delivery](interactive-tool-budgets.md)
 
-The published modular family is `1.1.0b54`: Core, SQLite, gateway and Python SDK
-pin the same Core wheel. The independent capability host is `1.0.0b3` and
-continues to consume tool protocol `1.0.0b2`. Core and Python SDK expose an
-optional `capabilities` extra requiring capability-host `1.0.0b3`; the base
-embedding package keeps no mandatory MCP dependency.
+In the historical `1.1.0b54` cohort, Core, SQLite, gateway and Python SDK
+pinned the same Core wheel. The independent capability host was `1.0.0b3` and
+used tool protocol `1.0.0b2`. The optional `capabilities` extra required
+capability-host `1.0.0b3`. The stable embedding package still has no mandatory
+MCP dependency.
 See [the beta40 SQLite resource lifetime fix](releases/v1.1.0-beta.40.md).
 It retains [beta39 connection-generation protections](releases/v1.1.0-beta.39.md)
 and [the beta38 integration boundary](releases/v1.1.0-beta.38.md). Publication,

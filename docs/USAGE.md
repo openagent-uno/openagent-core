@@ -28,6 +28,11 @@ the GitHub Release API and pass their directory as `--test-wheelhouse`. The
 qualification runner checks each file against the same test dependency lock
 before installing it. The official release workflow uses this path.
 
+A stable tag must match the Core version in `pyproject.toml` and the coupled
+wheel metadata. The tag-triggered embedding workflow publishes the release
+after the native platform contracts and the installed public engine suite
+pass on that commit.
+
 Do not mix a source checkout with an older installed Core: audio workers use
 `python -I`, deliberately ignoring source `PYTHONPATH`. Likewise, do not replace
 the SDK compiler with a global `tsc`; run `npm --prefix sdk/typescript ci`.
@@ -233,4 +238,4 @@ Payload reduction is not an end-to-end session-opening speedup. Measure projecti
 transfer and client rendering separately on the intended authenticated route.
 
 
-The 1.1.0-beta.153 release carries `openagent-sdk-1.0.0-beta.3.tgz`. Install the release asset in a JavaScript or TypeScript host, and retain its integrity in the application's package lock. The SHA-256 is in `engine-qualification.json`. Use `RunClient.iterEvents(runId, after, limit, signal)` or Python's `RunClient.iter_events(run_id, after, limit=...)` for sequential replay. The cursor advances after each page, and a viewer can stop iterating without fetching later pages.
+Install the `javascript_sdk.file` asset from the selected Core release in a JavaScript or TypeScript host. Verify its SHA-256 against the release manifest and keep the integrity in the application's package lock. Use `RunClient.iterEvents(runId, after, limit, signal)` or Python's `RunClient.iter_events(run_id, after, limit=...)` for sequential replay. The cursor advances after each page, and a viewer can stop iterating without fetching later pages.

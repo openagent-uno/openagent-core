@@ -13,9 +13,9 @@ Products supply authentication, system instructions, resources, tools, and polic
 An embedding host builds its own worker and sandbox from pinned Core packages; the
 standalone app/CLI/server are maintained in the `openagent` product monorepo.
 
-The published `1.1.0b54` cohort adds optional video frame previews for image
-models. Sessions is `1.1.0b3` and the compatibility/full profile is `1.1.0b4`.
-See [the release and its qualification](docs/releases/v1.1.0-beta.54.md).
+The stable `1.1.0` cohort aligns Core, the gateway, the SQLite and PostgreSQL
+stores, and the Python SDK. See [the release notes](docs/releases/v1.1.0.md)
+for the included runtime changes. Optional modules retain independent versions.
 
 The `1.1.0b36` kernel, SQLite adapter, gateway and SDK add bounded completion
 repair when an authenticated send-file call is omitted from the terminal reply.
@@ -30,8 +30,8 @@ the unchanged full transcript; see [the contract](docs/final-answer.md).
 Beta24 added canonical original-input history and explicit
 host-authorized output attachment delivery to the beta23 previews/delegation
 contract. Deterministic source tests are recorded separately from live
-provider/product qualification, which remains owned by the embedding host. The module compatibility and full-profile packages are
-`1.1.0b4`. See the
+provider/product qualification, which remains owned by the embedding host.
+The module compatibility and full-profile packages are `1.1.0b11`. See the
 [documentation](docs/README.md), [module contract](docs/modules-v1.1.md), and
 [acceptance ledger](docs/migration/implementation.md) for verified behavior and
 the boundaries that still require product-specific qualification.
@@ -39,14 +39,14 @@ the boundaries that still require product-specific qualification.
 Public architecture and product installation guides are published at
 [openagent.uno](https://openagent.uno/guide/architecture). Download the exact
 Core wheel set and manifest from
-[`v1.1.0-beta.54`](https://github.com/openagent-uno/openagent-core/releases/tag/v1.1.0-beta.54).
+[`v1.1.0`](https://github.com/openagent-uno/openagent-core/releases/tag/v1.1.0).
 
 ```sh
-pip install --find-links /path/to/verified-wheelhouse \
-  openagent-core==1.1.0b54 openagent-storage-sqlite==1.1.0b54
-# Hosts that need the full algorithm select the relevant extras:
-pip install --find-links /path/to/verified-wheelhouse \
-  'openagent-core[engine,providers,modules,retrieval]==1.1.0b54'
+pip install --no-index --find-links /path/to/verified-wheelhouse \
+  openagent-core==1.1.0 openagent-storage-sqlite==1.1.0
+# Include the extras' third-party dependencies in the verified wheelhouse.
+pip install --no-index --find-links /path/to/verified-wheelhouse \
+  'openagent-core[engine,providers,modules,retrieval]==1.1.0'
 ```
 
 Packages shown above are independent distribution names. Hosts pin exact wheel

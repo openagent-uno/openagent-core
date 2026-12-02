@@ -230,9 +230,9 @@ its own VM isolation, certified transport, cancellation and snapshot provider.
 
 ### Owned computers and delegated access
 
-This section describes an unreleased source candidate built on `1.1.0b179`.
-Its [compatibility notes](#compatibility-of-the-ownership-candidate) list what
-changes for existing hosts and what is not yet qualified.
+These contracts first shipped in [Core beta 187](releases/v1.1.0-beta.187.md).
+The [compatibility notes](#compatibility-of-the-ownership-candidate) cover existing
+hosts and the boundaries each deployment must qualify.
 
 A host can give a computer an owner other than whoever happens to start a
 turn. Name the owner in the task:
@@ -592,14 +592,14 @@ reopens. The host's live authorizer is still consulted on every use.
 #### A volume fence that outlives the authority database
 
 `openagent_core.computer_volumes` provides the storage side for machines
-whose volume sits on a local POSIX filesystem. `LocalVolume(directory,
+whose volume sits on a local filesystem with native locking. `LocalVolume(directory,
 allocation)` keeps a record next to the volume: the one writer machine and
 generation, the generation floor, the highest admission epoch, retired
 placements, the admitted successor and every transfer's proof.
 
 - A machine process calls `claim(machine_id, generation)` before writing
-  and keeps the returned claim open. The claim is an exclusive `flock` that
-  the kernel releases only when every process holding it has exited. A
+  and keeps the returned claim open. The kernel enforces an exclusive file
+  lock with `flock` on POSIX or native locking on Windows. A
   retired placement, a generation at or below the floor, any machine other
   than the admitted successor, a sealed volume and a second live writer are
   refused.
@@ -635,7 +635,7 @@ A restored row may still list the previous lease as current until it
 expires. Its machine cannot write, because its process is gone and cannot
 claim again, and `reopen_after_restore` closes it.
 
-The guarantee is exactly as strong as `flock` on the filesystem that holds
+The guarantee depends on reliable native locks on the filesystem that holds
 the fence directory. A local disk qualifies. A network filesystem without
 reliable locks, a block device attached to several hosts, a cloud volume
 or a remote hypervisor does not: there, the host's own storage authority
@@ -1230,8 +1230,7 @@ the same server as its `oa-computer-stdio` launcher. A launcher that ignores
 
 ### Compatibility of the ownership candidate
 
-No package version changes with this source candidate. Publication and
-host adoption are separate steps. A host can test
+An embedding host can test
 `getattr(computer_tasks, "COMPUTER_OWNERSHIP_API_VERSION", 0) >= 1` before
 naming an owner, granting access or moving a computer.
 
@@ -1277,9 +1276,9 @@ the authority database is restored to an earlier point, a host calls
 `reopen_after_restore` and applies lost revocations again. Only a provider
 whose storage keeps its own record, such as `VolumeFencedProvider`, also
 keeps a superseded writer out by itself.
-`oa_computer_transfer` gained `exclusion_epoch` during this candidate; a
-database created by an earlier build of the same candidate must be
-recreated.
+The `exclusion_epoch` column is present from the first published ownership
+release. Pre-release development fixtures from before beta 187 require
+regeneration.
 
 `tests/public/test_computer_ownership.py` covers the broker on SQLite and,
 with `OPENAGENT_TEST_POSTGRES_URL`, on PostgreSQL.
