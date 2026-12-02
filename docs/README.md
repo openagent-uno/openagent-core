@@ -1,5 +1,9 @@
 # OpenAgent core documentation
 
+[Embedding beta 189](releases/v1.1.0-beta.189.md) combines owned and remote computer contracts with lower-cost operational search maintenance.
+
+[Embedding beta 188](releases/v1.1.0-beta.188.md) reduces the CPU cost of validating the operational search index.
+
 [Embedding beta 187](releases/v1.1.0-beta.187.md) publishes owned computers, remote placements with fenced moves, durable controller state, locality policy and run withdrawal.
 
 [Embedding beta 186](releases/v1.1.0-beta.186.md) preserves the original message when images arrive as native input.

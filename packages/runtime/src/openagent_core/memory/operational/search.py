@@ -185,17 +185,16 @@ def _index_is_incompatible(
 def _index_has_rowid_mismatch(conn: sqlite3.Connection) -> bool:
     """Verify that chunk metadata and contentful FTS expose identical rowids."""
 
-    missing_fts = conn.execute(
-        "SELECT 1 FROM search_chunks c WHERE NOT EXISTS ("
-        "SELECT 1 FROM search_fts f WHERE f.rowid=c.chunk_rowid) LIMIT 1"
+    # The contentful FTS5 table stores its rowids in search_fts_content.id.
+    # Both sides are non-null INTEGER PRIMARY KEYs. SQLite can probe their
+    # B-trees directly instead of opening a virtual-table cursor per row.
+    row = conn.execute(
+        "SELECT EXISTS(SELECT 1 FROM search_chunks WHERE chunk_rowid NOT IN "
+        "(SELECT id FROM search_fts_content)) OR "
+        "EXISTS(SELECT 1 FROM search_fts_content WHERE id NOT IN "
+        "(SELECT chunk_rowid FROM search_chunks))"
     ).fetchone()
-    if missing_fts is not None:
-        return True
-    orphan_fts = conn.execute(
-        "SELECT 1 FROM search_fts f WHERE NOT EXISTS ("
-        "SELECT 1 FROM search_chunks c WHERE c.chunk_rowid=f.rowid) LIMIT 1"
-    ).fetchone()
-    return orphan_fts is not None
+    return bool(row[0])
 
 
 def _reset_index_generation(
@@ -1070,16 +1069,11 @@ async def _sync_operational_search_unlocked(
             )
             documents = int(index.execute("SELECT COUNT(*) FROM search_documents WHERE deleted_at_ms IS NULL").fetchone()[0])
             chunks = int(index.execute("SELECT COUNT(*) FROM search_chunks").fetchone()[0])
-            fts_rows = int(index.execute("SELECT COUNT(*) FROM search_fts").fetchone()[0])
             rowids_match = not await _index_thread_call(
                 _index_has_rowid_mismatch,
                 index,
             )
-            coverage = (
-                "ready"
-                if remaining == 0 and chunks == fts_rows and rowids_match
-                else ("invalid" if chunks != fts_rows or not rowids_match else "building")
-            )
+            coverage = ("ready" if remaining == 0 else "building") if rowids_match else "invalid"
             completed = now_ms if coverage == "ready" else None
             index.execute(
                 "UPDATE search_index_state SET source_db_instance_id=?, source_schema_version=?, "
