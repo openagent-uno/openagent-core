@@ -11,14 +11,16 @@ from pathlib import Path
 import stat
 
 
-def require_private_directory(path: Path) -> None:
-    """Reject links, non-directories and mutation authority for other principals."""
+def require_private_directory(path: Path, *, owner_only: bool = False) -> None:
+    """Check a directory's owner and permissions without mutating them."""
     path = Path(path)
     info = path.lstat()
     if not path.is_absolute() or path.resolve() != path or not stat.S_ISDIR(info.st_mode):
         raise ValueError('Private state requires a literal absolute directory')
     if os.name == 'nt':
-        _windows_path(path)
+        _windows_path(path, owner_only=owner_only)
+    elif owner_only and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError('Private directory must be owned by the process user')
     elif info.st_mode & 0o022:
         raise ValueError('Private directory grants mutation to other principals')
 
@@ -61,7 +63,7 @@ def _windows_api():
     return c, w, kernel, security
 
 
-def _windows_path(path):
+def _windows_path(path, *, owner_only=False):
     c, _, kernel, _ = _windows_api()
     # READ_CONTROL | FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING,
     # BACKUP_SEMANTICS | OPEN_REPARSE_POINT. No handle follows the final link.
@@ -69,12 +71,12 @@ def _windows_path(path):
     if handle in (None, c.c_void_p(-1).value):
         raise ValueError('Private directory security cannot be inspected')
     try:
-        _windows_handle(handle, directory=True)
+        _windows_handle(handle, directory=True, owner_only=owner_only)
     finally:
         kernel.CloseHandle(handle)
 
 
-def _windows_handle(handle, *, directory):
+def _windows_handle(handle, *, directory, owner_only=False):
     c, w, kernel, security = _windows_api()
 
     def sid_text(pointer):
@@ -143,7 +145,7 @@ def _windows_handle(handle, *, directory):
         if not security.GetAclInformation(acl, c.byref(size), c.sizeof(size), 2) or size.count > 1024:
             raise ValueError('Private state DACL cannot be inspected')
         # Includes DELETE, WRITE_DAC and WRITE_OWNER, not merely data writes.
-        forbidden = 0x500D0156 if directory else 0xF00D01FF
+        forbidden = 0x500D0156 if directory and not owner_only else 0xF00D01FF
         for index in range(size.count):
             ace = c.c_void_p()
             if not security.GetAce(acl, index, c.byref(ace)):

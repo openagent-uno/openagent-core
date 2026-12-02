@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Embedding beta 191](releases/v1.1.0-beta.191.md) qualifies the remote controller's private state on Windows.
+
 [Embedding beta 190](releases/v1.1.0-beta.190.md) adds native Windows locks and record replacement for computer state.
 
 [Embedding beta 189](releases/v1.1.0-beta.189.md) combines owned and remote computer contracts with lower-cost operational search maintenance.

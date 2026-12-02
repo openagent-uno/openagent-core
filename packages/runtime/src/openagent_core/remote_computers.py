@@ -75,6 +75,7 @@ from ._guest_transport import GuestTransport
 from .capabilities import CapabilityUnavailable
 from .computer_fencing import FenceChallenge, FenceRefused, FencingPolicy, FencingProvider, verify_exclusion
 from .computer_tasks import ComputerConnection, ComputerExclusion
+from .private_paths import require_private_directory
 
 # One frame carries a whole archive in this reference transport.
 MAX_FRAME = 32 * 1024 * 1024
@@ -752,8 +753,10 @@ class RemoteComputers(GuestTransport):
                  authorize_seconds=5, volumes: "SealedVolumes | None" = None, authority=None,
                  authority_interval: float | None = None, idle_seconds: float | None = None):
         self.home = Path(home).resolve(strict=True)
-        if self.home.stat().st_uid != os.getuid() or self.home.stat().st_mode & 0o077:
-            raise PermissionError("Remote computers require a private operator-owned directory")
+        try:
+            require_private_directory(self.home, owner_only=True)
+        except (OSError, ValueError) as error:
+            raise PermissionError("Remote computers require a private operator-owned directory") from error
         if not 0 < lease_seconds <= 300 or not 0 < connect_seconds <= 600 or not 0 < seal_seconds <= 600:
             raise ValueError("Invalid lease, connect or seal duration")
         if not 0 < authorize_seconds <= lease_seconds:

@@ -9,7 +9,7 @@ import unittest
 
 from openagent_core.computer_volumes import LocalVolume
 from openagent_core.controller_store import FileVolumeStore
-from openagent_core.remote_computers import RecipientFence, StaleController
+from openagent_core.remote_computers import RecipientFence, RemoteComputers, StaleController
 
 
 class ComputerFileState(unittest.TestCase):
@@ -17,6 +17,13 @@ class ComputerFileState(unittest.TestCase):
         for name in ("remote_computers", "computer_fencing", "computer_volumes", "controller_store"):
             with self.subTest(module=name):
                 importlib.import_module(f"openagent_core.{name}")
+
+    def test_remote_controller_admits_a_private_operator_directory(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder).resolve() / "remote"
+            directory.mkdir(mode=0o700)
+            controller = RemoteComputers(directory, object(), plaintext=True)
+            self.assertEqual(controller.home, directory)
 
     def test_fence_and_controller_records_survive_reopening(self):
         with TemporaryDirectory() as folder:
