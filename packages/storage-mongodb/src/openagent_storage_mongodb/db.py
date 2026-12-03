@@ -92,3 +92,10 @@ def principal_keys(context):
 def check_limit(value, maximum):
     if type(value) is not int or not 1 <= value <= maximum:
         raise ValueError(f"Page limit must be between 1 and {maximum}")
+
+
+def message_body(value):
+    """Keep searchable text native and arbitrary JSON opaque to the BSON codec."""
+    if isinstance(value, str):
+        return {"body": value, "body_json": None}
+    return {"body": None, "body_json": canonical_json(value)}

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 from pymongo import ReturnDocument
 
-from openagent_core.contracts import IdempotencyConflict, SessionRef, canonical_json
+from openagent_core.contracts import IdempotencyConflict, SessionRef
 from openagent_core.provider_history import ProviderHistoryMessage
 
 from .db import check_limit, decode_cursor, encode_cursor, now_ms, principal_keys
@@ -42,7 +43,7 @@ def _message_view(row):
         author_kind=row["author_kind"],
         author_principal_id=row["author"],
         created_at_ms=row["created_at_ms"],
-        text=body if isinstance(body, str) else canonical_json(body),
+        text=body if body is not None else row["body_json"],
         content_json=None,
         tool_call_id=row["call_id"],
     )
@@ -364,7 +365,7 @@ class MongoSessions:
                         "$or": [
                             {"invocation_id": selector},
                             {"call_id": selector},
-                            {"intent.binding.provider_call_id": selector},
+                            {"provider_call_id": selector},
                         ],
                     },
                     session=session,
@@ -379,12 +380,14 @@ class MongoSessions:
                     "Tool invocation identifier is ambiguous; use the invocation id"
                 )
             row = rows[0]
+            intent = json.loads(row["intent_json"])
             if binding_only:
                 return {
                     "run_id": row["run_id"],
-                    "binding": {"tool_ref": row["intent"]["binding"].get("tool_ref")},
+                    "binding": {"tool_ref": intent["binding"].get("tool_ref")},
                 }
-            result, error = row.get("result"), row.get("error")
+            result = json.loads(row.get("result_json") or "null")
+            error = json.loads(row.get("error_json") or "null")
             status = (
                 "error"
                 if error is not None
@@ -396,8 +399,8 @@ class MongoSessions:
                 run_id=row["run_id"],
                 tool_call_id=row["call_id"],
                 session_id=reference.session_id,
-                binding=row["intent"]["binding"],
-                arguments=row["intent"]["arguments"],
+                binding=intent["binding"],
+                arguments=intent["arguments"],
                 result=result,
                 error=error,
                 status=status if row["finished"] else "running",
@@ -474,10 +477,10 @@ class MongoSessions:
         self._identity(run_id)
         row = await self._events.find_one(
             {"agent": self.agent_id, "run_id": run_id, "kind": "run.dream.evidence"},
-            {"payload": 1},
+            {"payload_json": 1},
             sort=[("cursor", 1)],
         )
-        return row["payload"] if row is not None else None
+        return json.loads(row["payload_json"]) if row is not None else None
 
     async def dream_session_activity(
         self, reference, context, *, since_ms, limit, run_ids=None
@@ -545,7 +548,7 @@ class MongoSessions:
                 events = (
                     await self._events.find(
                         source,
-                        {"kind": 1, "payload.status": 1},
+                        {"kind": 1, "tool_outcome": 1},
                         session=session,
                     )
                     .sort("cursor", -1)
@@ -570,11 +573,7 @@ class MongoSessions:
                         events=[
                             {
                                 "kind": event["kind"],
-                                "outcome": event["payload"]["status"]
-                                if event["kind"] == "tool.completed"
-                                and event.get("payload", {}).get("status")
-                                in {"success", "error"}
-                                else None,
+                                "outcome": event.get("tool_outcome"),
                             }
                             for event in reversed(events)
                             if event["kind"] in EVENT_KINDS

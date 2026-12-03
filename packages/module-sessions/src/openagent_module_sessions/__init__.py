@@ -44,7 +44,7 @@ that it ended.""",
 @dataclass(frozen=True, slots=True)
 class SessionsDescriptor:
     id: str = "sessions"
-    version: str = "1.1.0b5"
+    version: str = "1.1.0b6"
     api_version: str = MODULE_API_VERSION
     requires_modules: frozenset[str] = frozenset()
     optional_integrations: frozenset[str] = frozenset({"search"})
@@ -178,15 +178,16 @@ class SessionsModule:
         return result
 
     async def _list(self, args: dict, context: ExecutionContext):
-        response = await self.store.list_sessions(context,
-            include_archived=bool(args.get("include_archived", False)),
-            limit=int(args.get("limit", 20)), cursor=args.get("cursor"), agent_id=args.get("agent_id"))
-        return await self._filter(context, "session.list", response)
+        return await self._authorized_page(
+            context, include_archived=bool(args.get("include_archived", False)),
+            limit=int(args.get("limit", 20)), cursor=args.get("cursor"), agent_id=args.get("agent_id"),
+        )
 
     async def _search(self, args: dict, context: ExecutionContext):
-        response = await self.store.search_sessions(context, query=str(args.get("query") or ""),
-            limit=int(args.get("limit", 20)), cursor=args.get("cursor"), agent_id=args.get("agent_id"))
-        return await self._filter(context, "session.search", response)
+        return await self._authorized_page(
+            context, query=str(args.get("query") or ""), limit=int(args.get("limit", 20)),
+            cursor=args.get("cursor"), agent_id=args.get("agent_id"),
+        )
 
     async def _read(self, args: dict, context: ExecutionContext):
         reference = (self._parse(args["session_ref"]) if "session_ref" in args else
@@ -200,39 +201,58 @@ class SessionsModule:
 
     async def browse(self, context, *, query=None, limit=20, cursor=None, include_archived=False):
         """Return a personal page and expose only cursors following visible rows."""
+        return await self._authorized_page(
+            context, query=query, limit=limit, cursor=cursor, include_archived=include_archived, personal=True,
+        )
+
+    async def _authorized_page(self, context, *, query=None, limit=20, cursor=None,
+                               include_archived=False, agent_id=None, personal=False):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Invalid session page size")
         if query is not None and (not query.strip() or include_archived):
             raise ValueError("Invalid session search")
-        selected = []
-        next_visible = None
+        selected, next_visible, index = [], None, None
+        action = "session.list" if query is None else "session.search"
+        candidates = getattr(self.store, "personal_session_page", None) if personal else None
         while True:
-            # Once the page is full, look ahead for an authorized result.
-            # A page containing only denied rows cannot disclose a cursor.
-            size = min(100, limit - len(selected)) if len(selected) < limit else 100
-            candidates = getattr(self.store, "personal_session_page", None)
+            # With a full visible page, look ahead internally. A cursor
+            # anchored to a denied row would disclose its identity or match.
+            size = limit - len(selected) if len(selected) < limit else 100
             if candidates is not None:
-                page = await candidates(context, query=query, limit=size, cursor=cursor,
-                                        include_archived=include_archived)
-                page = await self._filter(context, "session.list" if query is None else "session.search", page)
+                raw = await candidates(context, query=query, limit=size, cursor=cursor,
+                                       include_archived=include_archived)
             elif query is None:
-                page = await self._list({"limit": size, "cursor": cursor, "include_archived": include_archived}, context)
+                raw = await self.store.list_sessions(context, include_archived=include_archived,
+                                                     limit=size, cursor=cursor, agent_id=agent_id)
             else:
-                page = await self._search({"limit": size, "cursor": cursor, "query": query}, context)
+                raw = await self.store.search_sessions(context, query=query, limit=size,
+                                                       cursor=cursor, agent_id=agent_id)
+            if len(raw.get("sessions", ())) > size:
+                raise ValueError("Session store exceeded the requested page size")
+            page = await self._filter(context, action, raw)
+            index = page.get("index", index)
             for item in page["sessions"]:
                 try:
                     await self._authorized(context, "session.publish", self._parse(item["session_ref"]))
                 except (PermissionError, LookupError):
                     continue
                 if len(selected) == limit:
-                    return {"sessions": selected, "next_cursor": next_visible}
+                    result = {"sessions": selected, "next_cursor": next_visible}
+                    if index is not None and not personal:
+                        result["index"] = index
+                    return result
                 selected.append(item)
-            previous, cursor = cursor, page.get("next_cursor")
+            previous, cursor = cursor, page["next_cursor"]
             if not cursor:
-                return {"sessions": selected, "next_cursor": None}
+                result = {"sessions": selected, "next_cursor": None}
+                if index is not None and not personal:
+                    result["index"] = index
+                return result
             if previous == cursor:
                 raise RuntimeError("Session store did not advance its cursor")
             if len(selected) == limit and next_visible is None:
+                # This fetch requested exactly the remaining visible count.
+                # Filling it proves the boundary row passed both live checks.
                 next_visible = cursor
 
     async def detail(self, context, session_ref, *, limit=50, cursor=None):

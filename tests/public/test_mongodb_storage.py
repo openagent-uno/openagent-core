@@ -55,9 +55,17 @@ pytestmark = pytest.mark.asyncio
 class Policy:
     def __init__(self):
         self.denied = set()
+        self.denied_sessions = set()
 
     async def authorize(self, context, action, resource, *, audience=()):
-        return action not in self.denied and context.tenant_id == resource.tenant_id
+        return (
+            action not in self.denied
+            and context.tenant_id == resource.tenant_id
+            and not (
+                resource.kind == "session"
+                and resource.resource_id in self.denied_sessions
+            )
+        )
 
 
 def context(user="owner", *, session="personal", tenant="tenant"):
@@ -662,3 +670,129 @@ async def test_native_model_uses_host_catalog_and_credentials_on_mongodb(
             assert "fixture-provider-key" not in repr(admitted)
         finally:
             await runtime.close()
+
+
+async def test_unbounded_json_in_tool_intents_results_and_replay(databases):
+    value = {"counter": (1 << 64) - 1, "map": {"$schema": "value", "one.two": 1}}
+    ctx = context()
+    store = MongoRuntimeStore(databases[0], agent_id="agent")
+    ref = SessionRef("host", ctx.tenant_id, ctx.agent_id, ctx.session_id)
+    await store.start()
+    try:
+        request = RunRequest(
+            "wide-json", ctx.session_id, "wide-key", "JSON", attachments=(value,)
+        )
+        await store.accept(request, ctx)
+        assert (await store.accepted_request(request.run_id)).request.attachments == (
+            value,
+        )
+        await store.transition(request.run_id, "running")
+        await store.begin_tool(
+            request.run_id, "saved", {"provider_call_id": "original"}, value
+        )
+        await store.finish_tool(request.run_id, "saved", result=value)
+        await store.append_event(
+            request.run_id, "run.stream", {"kind": "done", "final_answer": value}
+        )
+        await store.transition(request.run_id, "success", output=value)
+        invocation = await store.read_tool_invocation(ref, "original", ctx)
+        assert invocation["result"] == value and invocation["arguments"] == value
+        assert (await store.get(request.run_id)).output == value
+        assert await store.final_answer_for_run(request.run_id) == value
+        events = await store.events(request.run_id)
+        assert (
+            next(item for item in events if item.kind == "tool.completed").payload[
+                "result"
+            ]
+            == value
+        )
+    finally:
+        await store.close()
+
+
+async def test_search_cursor_exposes_only_published_sessions(databases):
+    class Executor:
+        async def execute(self, request, ctx, runtime):
+            return request.input
+
+    policy = Policy()
+    store = MongoRuntimeStore(databases[0], agent_id="agent")
+    runtime = Runtime(
+        RuntimeSettings("agent"),
+        RuntimeServices(store, Executor(), policy),
+        profile=RuntimeProfile(1, {"sessions": ModuleConfig()}),
+        module_catalog=ModuleCatalog((sessions_module,)),
+    )
+    await runtime.start()
+    try:
+        for session in ("old", "visible", "hidden"):
+            ctx = context(session=session)
+            request = RunRequest(session, session, session, "Searchable")
+            await runtime.submit(request, ctx)
+            await runtime.wait(request.run_id, ctx)
+        policy.denied_sessions = {"hidden"}
+        service = runtime.service("sessions.service")
+        page = await service.search(context(), query="Searchable", limit=1)
+        assert [row["session_id"] for row in page["sessions"]] == ["visible"]
+        from openagent_storage_mongodb.db import decode_cursor
+
+        assert decode_cursor(page["next_cursor"], int, str)[1] == "visible"
+        tail = await service.search(
+            context(), query="Searchable", limit=1, cursor=page["next_cursor"]
+        )
+        assert [row["session_id"] for row in tail["sessions"]] == ["old"]
+        assert tail["next_cursor"] is None
+        policy.denied_sessions.add("old")
+        assert (await service.search(context(), query="Searchable", limit=1))[
+            "next_cursor"
+        ] is None
+    finally:
+        await runtime.close()
+
+
+async def test_admission_ack_loss_reconciles_exact_attempt_or_retires(
+    databases, monkeypatch
+):
+    from pymongo.errors import ConnectionFailure
+
+    db, _ = databases
+    ctx = context()
+    first, replacement = (MongoRuntimeStore(db, agent_id="agent") for _ in range(2))
+    await asyncio.gather(first.start(), replacement.start())
+    transaction = first.transact
+
+    async def committed_then_disconnected(operation):
+        await transaction(operation)
+        raise ConnectionFailure("Lost reply after committing")
+
+    try:
+        request = RunRequest("lost-ack", ctx.session_id, "lost-ack", "Hello")
+        with monkeypatch.context() as fault:
+            fault.setattr(first, "transact", committed_then_disconnected)
+            record, created = await first.accept(request, ctx)
+        assert created and record.status == "queued"
+        assert not (await first.accept(request, ctx))[1]
+        await first.transition(request.run_id, "running")
+        await first.transition(request.run_id, "success", output="Hello")
+
+        async def inconclusive(*args):
+            return None
+
+        uncertain = replace(request, run_id="uncertain", idempotency_key="uncertain")
+        with monkeypatch.context() as fault:
+            fault.setattr(first, "transact", committed_then_disconnected)
+            fault.setattr(first, "_reconcile_admission", inconclusive)
+            with pytest.raises(ConnectionFailure):
+                await first.accept(uncertain, ctx)
+        assert not await first.worker_lease_ready()
+        await replacement.recover()
+        withdrawn = await replacement.get(uncertain.run_id)
+        assert withdrawn.status == "cancelled" and withdrawn.output["retry_allowed"]
+        assert await replacement.readmit_withdrawn(
+            uncertain.run_id, uncertain.fingerprint(ctx)
+        )
+        assert not await replacement.readmit_withdrawn(
+            uncertain.run_id, uncertain.fingerprint(ctx)
+        )
+    finally:
+        await asyncio.gather(first.close(), replacement.close())

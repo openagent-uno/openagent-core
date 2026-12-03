@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import asdict
 import logging
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from bson.errors import BSONError
 from pymongo import ReturnDocument, timeout
-from pymongo.errors import PyMongoError
+from pymongo.errors import ConnectionFailure, DocumentTooLarge, PyMongoError
 
 from openagent_core.contracts import (
     AcceptedRunRequest,
@@ -26,7 +28,7 @@ from openagent_core.contracts import (
 
 from openagent_core.runtime import current_run_id
 
-from .db import MongoTransactions, now_ms, principal_keys, stable_key
+from .db import MongoTransactions, message_body, now_ms, principal_keys, stable_key
 from .sessions import MongoSessions
 
 logger = logging.getLogger(__name__)
@@ -40,7 +42,7 @@ def _record(row):
         row["tenant"],
         row["status"],
         row["digest"],
-        row.get("output"),
+        json.loads(row.get("output_json") or "null"),
         row["cancel_requested"],
         row.get("parent_run_id"),
     )
@@ -61,6 +63,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
         super().__init__(database)
         self.agent_id, self.lease_seconds = agent_id, lease_seconds
         self.worker = None
+        self._retiring = False
         self._tasks = ()
         self._executing: dict[str, asyncio.Task] = {}
         self._runs = self.database["oa_runtime_runs"]
@@ -91,6 +94,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
             upsert=True,
         )
         self.worker = worker
+        self._retiring = False
         self._heartbeat_sent = heartbeat_sent
         self._tasks = (
             asyncio.create_task(self._renew(), name="openagent-mongo-lease"),
@@ -215,6 +219,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
     async def worker_lease_ready(self):
         return (
             self.worker is not None
+            and not self._retiring
             and await self._workers.find_one(self._live_worker(), {"_id": 1})
             is not None
         )
@@ -232,6 +237,8 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
         )
 
     async def _fence(self, session):
+        if self._retiring:
+            raise WorkerLeaseExpired("Worker is retiring after an uncertain admission")
         # An update takes the write lock so a competing lease revocation
         # cannot commit between a snapshot check and the ledger write.
         result = await self._workers.update_one(
@@ -291,7 +298,13 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
                 run_id=ident,
                 cursor=cursor,
                 kind=kind,
-                payload=dict(payload),
+                payload_json=canonical_json(dict(payload)),
+                is_final=kind == "run.stream" and payload.get("kind") == "done",
+                privacy_redacted=payload.get("privacy_redacted") is True,
+                tool_outcome=payload["status"]
+                if kind == "tool.completed"
+                and payload.get("status") in ("success", "error")
+                else None,
             ),
             session=session,
         )
@@ -325,7 +338,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
                 role=role,
                 author=author.key,
                 author_kind=author.kind,
-                body=body,
+                **message_body(body),
                 created_at_ms=stamp,
                 call_id=call_id,
                 status=status,
@@ -348,6 +361,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
         ):
             raise ValueError("Mismatched execution context")
         digest = request.fingerprint(context)
+        attempt = uuid4().hex
         members = principal_keys(context)
         snapshot = context.snapshot()
         snapshot.pop("capabilities")
@@ -429,7 +443,8 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
                 members=members,
                 digest=digest,
                 request_key=request.idempotency_key,
-                request=asdict(request),
+                admission_attempt=attempt,
+                request_json=canonical_json(asdict(request)),
                 context=snapshot,
                 worker=self.worker,
                 status=status,
@@ -456,7 +471,57 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
                 await self._event(request.run_id, "run.profile", profile, session)
             return _record(row), reserved is None
 
-        return await self.transact(admit)
+        try:
+            return await self.transact(admit)
+        except PyMongoError as error:
+            if not (
+                isinstance(error, ConnectionFailure)
+                or error.timeout
+                or error.has_error_label("UnknownTransactionCommitResult")
+            ):
+                raise
+            receipt = await self._reconcile_admission(request, digest, attempt)
+            if receipt is not None:
+                return receipt
+            await self._retire_uncertain_worker()
+            raise
+
+    async def _reconcile_admission(self, request, digest, attempt):
+        try:
+            with timeout(3):
+                row = await self._runs.find_one(self._identity(request.run_id))
+                if row is None:
+                    return None
+                if row["digest"] != digest:
+                    raise IdempotencyConflict(
+                        "Different request or authority already admitted"
+                    )
+                if row["admission_attempt"] != attempt or row["status"] != "queued":
+                    return _record(row), False
+                if row["worker"] == self.worker and await self.worker_lease_ready():
+                    return _record(row), True
+        except PyMongoError:
+            return None
+        return None
+
+    async def _retire_uncertain_worker(self):
+        # A late commit can leave a queued run with no local task. Stop
+        # renewing this worker so another worker can withdraw the claim.
+        if self._retiring:
+            return
+        self._retiring = True
+        heartbeat = self._tasks[0]
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+        self._stop_executing()
+        try:
+            with timeout(3):
+                await self._workers.update_one(
+                    {"_id": self.worker, "agent": self.agent_id},
+                    {"$currentDate": {"expires": True}},
+                )
+        except PyMongoError:
+            logger.warning("MongoDB worker retirement will use lease expiry")
 
     async def get(self, run_id):
         key = self._identity(run_id)
@@ -499,7 +564,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
 
     async def accepted_request(self, run_id):
         row = await self._run(run_id)
-        request = dict(row["request"])
+        request = json.loads(row["request_json"])
         request["attachments"] = tuple(request["attachments"])
         ctx = row["context"]
         return AcceptedRunRequest(
@@ -517,7 +582,13 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
 
     async def _terminal(self, row, status, output, session):
         final = await self._update_run(
-            row, dict(status=status, output=output, finished_at_ms=now_ms()), session
+            row,
+            dict(
+                status=status,
+                output_json=canonical_json(output),
+                finished_at_ms=now_ms(),
+            ),
+            session,
         )
         if status == "success" and output is not None:
             await self._message(row, "assistant", self._agent(row), output, session)
@@ -599,7 +670,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
         async def admit(session):
             await self._fence(session)
             row = await self._run(run_id, session)
-            output = row.get("output")
+            output = json.loads(row.get("output_json") or "null")
             if (
                 row["status"] != "cancelled"
                 or row["digest"] != request_digest
@@ -619,7 +690,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
                 row,
                 dict(
                     status="queued",
-                    output=None,
+                    output_json="null",
                     finished_at_ms=None,
                     worker=self.worker,
                     ordinal=owner["ordinal"],
@@ -722,7 +793,9 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
             query.limit(limit)
         return tuple(
             [
-                RunEvent(row["cursor"], run_id, row["kind"], row["payload"])
+                RunEvent(
+                    row["cursor"], run_id, row["kind"], json.loads(row["payload_json"])
+                )
                 async for row in query
             ]
         )
@@ -740,12 +813,12 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
                 "agent": self.agent_id,
                 "run_id": run_id,
                 "kind": "run.stream",
-                "$or": [{"payload.kind": "done"}, {"payload.privacy_redacted": True}],
+                "$or": [{"is_final": True}, {"privacy_redacted": True}],
             },
             sort=[("cursor", -1)],
         )
-        if event is not None and not event["payload"].get("privacy_redacted"):
-            answer = event["payload"].get("final_answer")
+        if event is not None and not event["privacy_redacted"]:
+            answer = json.loads(event["payload_json"]).get("final_answer")
             if isinstance(answer, dict):
                 return answer
         return None
@@ -782,7 +855,10 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
                     session_id=row["session_id"],
                     tenant=row["tenant"],
                     members=row["members"],
-                    intent=intent,
+                    intent_json=canonical_json(intent),
+                    provider_call_id=binding.get("provider_call_id")
+                    if isinstance(binding.get("provider_call_id"), str)
+                    else None,
                     finished=False,
                     invocation_id=str(
                         uuid5(NAMESPACE_URL, canonical_json([run_id, call_id]))
@@ -811,14 +887,16 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
             {
                 "$set": {
                     "finished": True,
-                    "result": result,
-                    "error": error,
+                    "result_json": canonical_json(result),
+                    "error_json": canonical_json(error),
                 }
             },
             session=session,
         )
         failed = error is not None or isinstance(result, dict) and result.get("isError")
-        event = dict(call["intent"], status="error" if failed else "success")
+        event = dict(
+            json.loads(call["intent_json"]), status="error" if failed else "success"
+        )
         event["error" if error is not None else "result"] = (
             error if error is not None else result
         )
@@ -831,7 +909,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
             {
                 "$set": {
                     "status": "complete",
-                    "body": error if error is not None else result,
+                    **message_body(error if error is not None else result),
                 }
             },
             session=session,
@@ -839,16 +917,35 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
         await self._event(row["id"], "tool.completed", event, session)
 
     async def finish_tool(self, run_id, call_id, *, result=None, error=None):
-        async def finish(session):
+        async def finish(session, *, stored_result=result, stored_error=error):
             row = await self._owned(run_id, session)
             call = await self._calls.find_one(
                 {"_id": self._tool_key(run_id, call_id)}, session=session
             )
             if call is None:
                 raise LookupError(call_id)
-            await self._finish_tool(row, call, session, result=result, error=error)
+            await self._finish_tool(
+                row, call, session, result=stored_result, error=stored_error
+            )
 
-        await self.transact(finish)
+        try:
+            await self.transact(finish)
+        except (BSONError, DocumentTooLarge, OverflowError) as rejected:
+            # The tool may already have acted. Settle the exact existing
+            # intent before surfacing a definite rejection of its payload.
+            async def unknown(session):
+                await finish(
+                    session,
+                    stored_result=None,
+                    stored_error={
+                        "reason": "tool_receipt_rejected",
+                        "effects": "unknown",
+                        "retry_allowed": False,
+                    },
+                )
+
+            await self.transact(unknown)
+            raise rejected
 
     async def recover(self):
         expired = {

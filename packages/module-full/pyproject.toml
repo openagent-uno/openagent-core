@@ -9,7 +9,7 @@ description = "Dependency-only full OpenAgent module profile"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-  "openagent-module-sessions==1.1.0b5",
+  "openagent-module-sessions==1.1.0b6",
   "openagent-module-search==1.1.0b3",
   "openagent-module-vault==1.1.0b7",
   "openagent-module-mcp==1.1.0b2",

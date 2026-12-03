@@ -19,7 +19,7 @@ subscriptions = ["fastapi>=0.110,<1", "httpx>=0.24,<1", "curl_cffi>=0.7,<1", "py
 subscription-host = ["openagent-core[subscriptions]==1.2.0b1", "uvicorn>=0.30,<1"]
 audio = ["httpx>=0.24,<1", "litellm>=1.60,<2"]
 retrieval = ["numpy>=1.24", "pypdf>=5"]
-modules = ["openagent-modules==1.1.0b11"]
+modules = ["openagent-modules==1.1.0b12"]
 
 [tool.setuptools]
 include-package-data = false
