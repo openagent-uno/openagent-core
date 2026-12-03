@@ -58,6 +58,7 @@ _OPENAI_STYLE: dict[str, tuple[str, str]] = {
 
 _GOOGLE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 _OPENROUTER_CATALOG = "https://openrouter.ai/api/v1/models"
+_OPENROUTER_TIMEOUT_SECONDS = 10.0
 _ANTHROPIC_VERSION = "2023-06-01"
 
 # Bundled catalogs for audio-only vendors that don't expose a public
@@ -250,14 +251,18 @@ async def _fetch_openrouter_catalog() -> list[dict[str, Any]]:
     global _OPENROUTER_CACHE
     if _OPENROUTER_CACHE and time.time() - _OPENROUTER_CACHE[0] < _CACHE_TTL_SECONDS:
         return list(_OPENROUTER_CACHE[1])
-    import aiohttp
+    import asyncio
+    import httpx
 
-    timeout = aiohttp.ClientTimeout(total=10)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(_OPENROUTER_CATALOG) as resp:
-            if resp.status >= 400:
-                raise RuntimeError(f"openrouter catalog returned {resp.status}")
-            payload = await resp.json(content_type=None)
+    # Keep a single deadline across the request and any redirects.
+    async with asyncio.timeout(_OPENROUTER_TIMEOUT_SECONDS):
+        async with httpx.AsyncClient(
+            timeout=None, follow_redirects=True, max_redirects=10, trust_env=False,
+        ) as session:
+            response = await session.get(_OPENROUTER_CATALOG)
+            if response.status_code >= 400:
+                raise RuntimeError(f"openrouter catalog returned {response.status_code}")
+            payload = response.json()
     entries = payload.get("data") if isinstance(payload, dict) else payload
     entries = entries or []
     _OPENROUTER_CACHE = (time.time(), list(entries))
