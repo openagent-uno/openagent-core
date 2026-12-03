@@ -10,7 +10,12 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from bson.errors import BSONError
 from pymongo import ReturnDocument, timeout
-from pymongo.errors import ConnectionFailure, DocumentTooLarge, PyMongoError
+from pymongo.errors import (
+    ConnectionFailure,
+    DocumentTooLarge,
+    OperationFailure,
+    PyMongoError,
+)
 
 from openagent_core.contracts import (
     AcceptedRunRequest,
@@ -33,6 +38,7 @@ from .sessions import MongoSessions
 
 logger = logging.getLogger(__name__)
 ACTIVE = ("queued", "running")
+BSON_OBJECT_TOO_LARGE = 10334
 
 
 def _record(row):
@@ -930,7 +936,15 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
 
         try:
             await self.transact(finish)
-        except (BSONError, DocumentTooLarge, OverflowError) as rejected:
+        except (
+            BSONError,
+            DocumentTooLarge,
+            OperationFailure,
+            OverflowError,
+        ) as rejected:
+            if isinstance(rejected, OperationFailure) and rejected.code != BSON_OBJECT_TOO_LARGE:
+                raise
+
             # The tool may already have acted. Settle the exact existing
             # intent before surfacing a definite rejection of its payload.
             async def unknown(session):
@@ -945,7 +959,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
                 )
 
             await self.transact(unknown)
-            raise rejected
+            raise
 
     async def recover(self):
         expired = {

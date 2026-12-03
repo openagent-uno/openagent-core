@@ -691,6 +691,15 @@ async def test_unbounded_json_in_tool_intents_results_and_replay(databases):
             request.run_id, "saved", {"provider_call_id": "original"}, value
         )
         await store.finish_tool(request.run_id, "saved", result=value)
+        from pymongo.errors import DocumentTooLarge, WriteError
+
+        await store.begin_tool(request.run_id, "oversized", {"name": "fixture"}, {})
+        with pytest.raises((DocumentTooLarge, WriteError)):
+            await store.finish_tool(
+                request.run_id, "oversized", result="x" * (16 << 20)
+            )
+        missed = await store.read_tool_invocation(ref, "oversized", ctx)
+        assert missed["status"] == "error" and missed["error"]["effects"] == "unknown"
         await store.append_event(
             request.run_id, "run.stream", {"kind": "done", "final_answer": value}
         )
