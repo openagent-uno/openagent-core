@@ -1207,8 +1207,8 @@ class MemoryDB:
         for migration in self._module_migrations:
             await migration(self._conn)
         # Ordered content is independent from the provider's legacy message
-        # JSON and from the UI definition schema.  Install it last because its
-        # foreign keys target both operational v2 and Custom Views tables.
+        # JSON. Install it last so its optional view reference can be bound
+        # when the host has installed the catalog.
         from openagent_core.memory.message_parts_migration import ensure_message_parts_storage
 
         await ensure_message_parts_storage(

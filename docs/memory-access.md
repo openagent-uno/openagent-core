@@ -12,4 +12,13 @@ The tool response omits corpus-wide document totals, pending counts and index se
 
 The SQLite runtime writer appends search intents to the existing `search_outbox` in the same transaction as canonical session, message and tool changes. Acceptance retries create no duplicate message or intent. Starting a store restores missing intents for public runtime rows from early beta versions, without changing their authors or contents. The existing search consumer rebuilds its derived index from the retained latest intents after index loss.
 
+Core stores ordered text and attachment parts when the host omits the Custom
+Views module. It binds the view revision foreign key when the host installs
+that module's catalog. Core `1.1.0b15.post1` repairs a completed message-parts
+table referencing an absent catalog and preserves existing parts and other
+constraints. Startup replays pending compatibility changes through the bounded
+reconciler. Back up the database before upgrading and check projection coverage
+for pending and failed sessions after startup. The headless and module-enabled
+paths are covered by `tests/public/test_headless_message_parts.py`.
+
 Verification lives in `tests/public/test_memory_access.py` and `test_runtime_search_outbox.py`: real SQLite private/shared/multi-tenant history, pagination, canonical grant revocation, abstract-principal MCP invocation, read-only recall, unknown historical owners, atomic failure rollback, tool redaction, idempotent retry, startup repair and derived-index reconstruction. These deterministic checks do not constitute authenticated App or GlassPalace UI acceptance.
