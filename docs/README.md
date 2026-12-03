@@ -243,6 +243,11 @@ including custom providers with a configured base URL. A base URL ending in
 `/v1` resolves to `/v1/models` once. Core reports the provider contract;
 the standalone product or embedding host owns persistence and reconciliation.
 
+The optional OpenRouter catalog for discovery and pricing uses the engine's
+HTTPX dependency and a single ten-second deadline across redirects. It accepts
+both catalog response shapes and caches only successful responses. The catalog
+request sends no model prompt or credentials.
+
 The public product guide is at [openagent.uno](https://openagent.uno/); this
 repository remains the canonical source for Core contracts and evidence.
 
