@@ -263,6 +263,18 @@ async def _ui_link(
     return True
 
 
+async def _view_catalog_available(conn: Any, *, require_links: bool = False) -> bool:
+    tables = ("ui_views", "ui_view_revisions", "ui_message_links") if require_links else ("ui_views",)
+    placeholders = ",".join("?" for _ in tables)
+    row = await (
+        await conn.execute(
+            f"SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ({placeholders})",
+            tables,
+        )
+    ).fetchone()
+    return row is not None and row[0] == len(tables)
+
+
 async def persist_parts_for_latest_message(
     db: Any,
     session_id: str,
@@ -313,6 +325,11 @@ async def persist_parts_for_latest_message(
         rows: list[tuple[str, str | None, str | None, str | None, int | None]] = []
         attachment_ordinal = 0
         try:
+            views_enabled = (
+                role == "assistant"
+                and any((raw.get("kind") or raw.get("type")) == "ui_view" for raw in parts)
+                and await _view_catalog_available(conn, require_links=True)
+            )
             existing_rows = await (
                 await conn.execute(
                     "SELECT p.kind, p.text_content, l.artifact_id, "
@@ -351,7 +368,7 @@ async def persist_parts_for_latest_message(
                             requested.append(
                                 ("attachment", None, artifact_id, None, None)
                             )
-                    elif kind == "ui_view" and role == "assistant":
+                    elif kind == "ui_view" and views_enabled:
                         view_id = str(raw.get("view_id") or raw.get("viewId") or "")
                         try:
                             revision = int(raw.get("revision") or 0)
@@ -409,7 +426,7 @@ async def persist_parts_for_latest_message(
                     if link_id is not None:
                         rows.append(("attachment", None, link_id, None, None))
                     continue
-                if kind == "ui_view" and role == "assistant":
+                if kind == "ui_view" and views_enabled:
                     view_id = str(raw.get("view_id") or raw.get("viewId") or "")
                     try:
                         revision = int(raw.get("revision") or 0)
@@ -468,15 +485,15 @@ async def canonical_parts_for_messages_on_connection(
     from openagent_core.memory.artifacts import public_attachment_ref, safe_attachment_filename
     from openagent_core.memory.operational.access import resource_is_visible
 
-    # Hosts with their own session authorizer can request file/text parts
-    # without installing the optional Custom Views schema. View ACLs are never
-    # inferred from that session authority.
+    # View ACLs are never inferred from session authority. A missing optional
+    # catalog also must not prevent loading ordinary text and artifacts.
+    views_enabled = access is not None and await _view_catalog_available(conn)
     view_columns = (
         "v.owner_principal_id AS view_owner_principal_id, v.owner_handle_snapshot AS view_owner_handle_snapshot, "
         "v.visibility AS view_visibility, v.acl_version AS view_acl_version, v.title AS view_title, "
         "v.status AS view_status, v.frozen AS view_frozen, v.expires_at_ms AS view_expires_at "
-    ) if access is not None else "NULL AS view_title "
-    view_join = "LEFT JOIN ui_views v ON v.id=p.ui_view_id AND v.tenant_id=p.tenant_id " if access is not None else ""
+    ) if views_enabled else "NULL AS view_title "
+    view_join = "LEFT JOIN ui_views v ON v.id=p.ui_view_id AND v.tenant_id=p.tenant_id " if views_enabled else ""
     output: dict[str, list[dict[str, Any]]] = {}
     for start in range(0, len(identifiers), 300):
         chunk = identifiers[start : start + 300]
@@ -539,7 +556,7 @@ async def canonical_parts_for_messages_on_connection(
                     {"kind": "attachment", "attachment": ref}
                 )
                 continue
-            if kind == "ui_view" and row["view_title"] is not None and access is not None:
+            if kind == "ui_view" and views_enabled and row["view_title"] is not None:
                 acl_row = {
                     "tenant_id": row["tenant_id"],
                     "owner_principal_id": row["view_owner_principal_id"],

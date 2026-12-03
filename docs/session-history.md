@@ -68,6 +68,20 @@ identity, authorship, ACLs and transcript contents retain their existing owners.
 `tests/public/test_runtime_session_rename.py` exercises the real pending-change
 reconciler, readiness coverage, invalid/non-object metadata and explicit renames.
 
+## Headless ordered message storage
+
+Core stores ordered text and attachment parts even when the host omits the
+Custom Views module. It binds the view revision foreign key when the host
+installs that module's catalog. SQLite could previously block stale-message
+deletion and leave journaled compatibility changes unprojected when the
+completed message-parts migration referenced an absent view catalog.
+
+On open, Core repairs that table in a SQLite transaction, preserving existing
+parts and other constraints. The existing bounded startup reconciler replays
+pending compatibility changes. Back up the database before the upgrade and
+check the pending and failed session counts in projection coverage after
+startup. Additional pending pages can use the normal reconciliation worker.
+
 ## Resuming a conversation and recovering omitted details
 
 Durable history, the model's working context and curated Vault notes are distinct
