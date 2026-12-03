@@ -92,6 +92,9 @@ executor, then starts Runtime, submits a run, waits and closes it. The database
 lives in an owned temporary directory, which the example removes. It does not
 contact a model or represent a real identity provider.
 
+For independent cloud storage, including a MongoDB runtime and document
+vault, see the [embedding storage guide](mongodb-storage.md).
+
 ### Minimal SQLite dependency boundary
 
 SQLite imports and synchronous migration/privacy guards do not load the optional

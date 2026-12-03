@@ -44,6 +44,9 @@ def create_app(runtime, resolve_context, *, resolve_attachments=None, manage_lif
         except WorkerLeaseExpired:
             return web.json_response({"error": "worker_lease_expired"}, status=503,
                                      headers={"Retry-After": "1", "Cache-Control": "no-store"})
+        except ServingUnavailable:
+            return web.json_response({"error": "serving_unavailable"}, status=503,
+                                     headers={"Retry-After": "1", "Cache-Control": "no-store"})
         except AdmissionCapacityExceeded:
             return web.json_response({'error': 'capacity_exceeded'}, status=429, headers={'Retry-After': '1'})
         except IdempotencyConflict:

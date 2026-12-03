@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from aiohttp.test_utils import TestClient, TestServer
 from openagent_core import (
+    DocumentVault,
     ExecutionContext,
     ModuleCatalog,
     ModuleConfig,
@@ -110,18 +111,35 @@ class DreamEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.policy = Policy()
         self.agent = Agent()
         self.agent.case = self
-        self.engine = create_async_engine(
-            os.environ["OPENAGENT_TEST_POSTGRES_URL"]
-            if self.backend == "postgres"
-            else "sqlite+aiosqlite:///" + str(self.root / "vault.db")
-        )
-        self.addAsyncCleanup(self.engine.dispose)
-        self.queue = DocumentDreamQueue(self.engine, delay_seconds=3600)
-
         async def space(ctx):
             return ctx.initiator.subject_id
 
-        self.vault = SqlDocumentVault(self.engine, self.policy, space, dream_queue=self.queue)
+        self.vault_key = SqlDocumentVault
+        if self.backend == "mongo":
+            from pymongo import AsyncMongoClient
+            from openagent_storage_mongodb import MongoDocumentDreamQueue, MongoDocumentVault
+
+            self.client = AsyncMongoClient(os.environ["OPENAGENT_TEST_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+            self.addAsyncCleanup(self.client.close)
+            self.database = self.client["oa_dream_" + self.agent_id]
+            self.addAsyncCleanup(self.client.drop_database, self.database.name)
+
+            self.enrollment = True
+
+            async def enrolled(scope):
+                return self.enrollment and scope["space"] == "owner"
+
+            self.queue = MongoDocumentDreamQueue(self.database, enrolled=enrolled, delay_seconds=3600)
+            self.vault = MongoDocumentVault(self.database, self.policy, space, dream_queue=self.queue)
+            self.vault_key = DocumentVault
+        else:
+            self.engine = create_async_engine(
+                os.environ["OPENAGENT_TEST_POSTGRES_URL"] if self.backend == "postgres"
+                else "sqlite+aiosqlite:///" + str(self.root / "vault.db")
+            )
+            self.addAsyncCleanup(self.engine.dispose)
+            self.queue = DocumentDreamQueue(self.engine, delay_seconds=3600)
+            self.vault = SqlDocumentVault(self.engine, self.policy, space, dream_queue=self.queue)
         await self.vault.initialize()
 
         async def delegate(claim):
@@ -142,18 +160,22 @@ class DreamEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.evidence = DocumentDreamEvidence(sources)
         self.rt = await self.new_runtime()
 
-    async def new_runtime(self, *, enable=True):
+    def create_store(self):
+        if self.backend == "mongo":
+            from openagent_storage_mongodb import MongoRuntimeStore
+
+            return MongoRuntimeStore(self.database, agent_id=self.agent_id)
         if self.backend == "postgres":
             from openagent_storage_postgres import PostgresRuntimeStore
 
-            store = PostgresRuntimeStore(
-                os.environ["OPENAGENT_TEST_POSTGRES_DSN"],
-                agent_id=self.agent_id,
-                schema="test_" + self.agent_id,
+            return PostgresRuntimeStore(
+                os.environ["OPENAGENT_TEST_POSTGRES_DSN"], agent_id=self.agent_id, schema="test_" + self.agent_id,
             )
-        else:
-            store = SqliteRuntimeStore(self.root / "runtime.db")
-        services = {SqlDocumentVault: self.vault, DocumentDreamWorker: self.worker}
+        return SqliteRuntimeStore(self.root / "runtime.db")
+
+    async def new_runtime(self, *, enable=True):
+        store = self.create_store()
+        services = {self.vault_key: self.vault, DocumentDreamWorker: self.worker}
         if enable:
             services[DocumentDreamEvidence] = self.evidence
         runtime = Runtime(
@@ -269,7 +291,7 @@ class DreamEvidenceTests(unittest.IsolatedAsyncioTestCase):
             await check(403)
             self.policy.blocked_source = None
             # Additional unrelated turns keep the original sample valid.
-            if self.backend == "postgres":
+            if self.backend != "sqlite":
                 await self.turn(shared, "Additional work")
             await check(200)
             # Simulate a source redaction inside this disposable store. Replay
@@ -282,6 +304,11 @@ class DreamEvidenceTests(unittest.IsolatedAsyncioTestCase):
                         "WHERE agent=%s AND run_id=%s AND role='user'",
                         (self.agent_id, shared_record.run_id),
                     )
+            elif self.backend == "mongo":
+                await self.database["oa_runtime_messages"].update_one(
+                    {"agent": self.agent_id, "run_id": shared_record.run_id, "role": "user"},
+                    {"$set": {"body": "redacted"}},
+                )
             else:
                 store.connection.execute(
                     "UPDATE session_messages SET text='redacted' WHERE run_id=? AND role='user'",
@@ -379,7 +406,6 @@ class PostgresDreamEvidenceTests(DreamEvidenceTests):
         from openagent_core.engine import Agent as NativeAgent
         from openagent_core.engine import NativeProvider
         from openagent_core.mcp.pool import MCPPool
-        from openagent_storage_postgres import PostgresRuntimeStore
 
         await self.turn(replace(self.user, session_id=self.room.session_id), "Sample monthly inventory")
         await self.vault.write(self.user, "guide.md", "Inventory.", expected_revision=0)
@@ -494,17 +520,13 @@ class PostgresDreamEvidenceTests(DreamEvidenceTests):
             native = Runtime(
                 RuntimeSettings(self.agent_id),
                 RuntimeServices(
-                    PostgresRuntimeStore(
-                        os.environ["OPENAGENT_TEST_POSTGRES_DSN"],
-                        agent_id=self.agent_id,
-                        schema="test_" + self.agent_id,
-                    ),
+                    self.create_store(),
                     executor,
                     self.policy,
                     delegations=self.policy,
                     registry=ServiceRegistry(
                         {
-                            SqlDocumentVault: self.vault,
+                            self.vault_key: self.vault,
                             DocumentDreamEvidence: self.evidence,
                             DocumentDreamWorker: self.worker,
                         }
@@ -543,3 +565,32 @@ class PostgresDreamEvidenceTests(DreamEvidenceTests):
                 self.assertFalse(published)
             finally:
                 await native.close()
+
+
+@unittest.skipUnless(os.environ.get("OPENAGENT_TEST_MONGODB_URI"), "MongoDB qualification replica set required")
+class MongoDreamEvidenceTests(DreamEvidenceTests):
+    backend = "mongo"
+    test_native_provider_uses_catalog_and_both_missions = (
+        PostgresDreamEvidenceTests.test_native_provider_uses_catalog_and_both_missions
+    )
+
+    async def test_dream_revocation_fences_live_output_and_cold_replay(self):
+        await self.turn(replace(self.user, session_id=self.room.session_id), "Independent evidence")
+        run_id = await self.launch()
+        await asyncio.wait_for(self.agent.reviewed.wait(), 10)
+        self.enrollment = False
+        self.agent.finish.set()
+        async with asyncio.timeout(5):
+            while not (await self.rt.services.store.get(run_id)).terminal:
+                await asyncio.sleep(0.02)
+        with self.assertRaises(PermissionError):
+            await self.rt.events(run_id, 0, self.user)
+        events = await self.rt.services.store.events(run_id)
+        self.assertFalse(any(event.kind == "run.stream" and event.payload.get("kind") == "done" for event in events))
+        self.enrollment = True
+        final = await self.rt.get_run(run_id, self.user)
+        self.assertEqual(final.status, "failed")
+        self.enrollment = False
+        observer = await self.new_runtime()
+        with self.assertRaises(PermissionError):
+            await observer.events(run_id, 0, self.user)

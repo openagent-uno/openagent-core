@@ -38,6 +38,8 @@ the kernel without installing the engine. Do not copy the agent loop into a host
 | --- | --- |
 | Root `pyproject.toml`, `packages/runtime/` / `openagent-core` | Dependency-free public kernel; optional `engine`, `providers`, `audio`, `retrieval`, `modules` extras |
 | `packages/storage-sqlite/` / `openagent-storage-sqlite` | Operational run/session/event store; explicit path, lifecycle and writer ownership |
+| `packages/storage-postgres/` / `openagent-storage-postgres` | Multi-worker operational run/session/event store |
+| `packages/storage-mongodb/` / `openagent-storage-mongodb` | Independently selectable runtime ledger and document vault for MongoDB replica sets |
 | `packages/module-*/` / `openagent-module-*` | Optional Sessions, Search, Vault, MCP, Workflows, Scheduler, Events, Delegation, Skills, Models, Budget, Attachments, Logs, PTC and Tool Discovery |
 | `packages/module-full/` / `openagent-modules-full` | Dependency bundle; installation alone activates no module |
 | `packages/modules/` / `openagent-modules` | Compatibility implementations/resources during the modular transition |

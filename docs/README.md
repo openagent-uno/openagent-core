@@ -1,5 +1,6 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 1](releases/v1.2.0-beta.1.md) adds MongoDB storage for embedding hosts.
 [Core 1.1.0](releases/v1.1.0.md) is the stable embedding release.
 [Embedding beta 193](releases/v1.1.0-beta.193.md) qualifies the remote controller and private files on Windows.
 
@@ -62,6 +63,7 @@
 
 - [Beta153 embedding, document memory and scoped computers](releases/v1.1.0-beta.153.md).
 
+- [Independent embedding storage and MongoDB](mongodb-storage.md)
 - [PostgreSQL run and session storage for embedding hosts](postgres-runtime.md)
 - [External model catalog: forbidding the cross-vendor lookup](external-model-catalog.md)
 - [Model locality and unknown outcomes](locality.md)

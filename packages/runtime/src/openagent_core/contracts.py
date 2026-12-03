@@ -5,7 +5,7 @@ caller JSON. Credentials do not belong in contexts or persisted run snapshots.
 """
 from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Literal, Mapping, Protocol, Sequence
+from typing import Any, Iterable, Literal, Mapping, Protocol, Sequence
 import base64
 import binascii
 import hashlib
@@ -183,6 +183,23 @@ class CredentialResolver(Protocol):
 class ModelCatalog(Protocol):
     async def list_models(self, context: ExecutionContext) -> tuple[Mapping[str, Any], ...]: ...
     async def resolve(self, model_ref: str, context: ExecutionContext) -> Any: ...
+
+
+class ModelCatalogManagement(Protocol):
+    """Host-owned provider and model records for the embedded Models module.
+
+    Mutations must be scoped to the verified execution context. Provider fields
+    carry opaque credential references. Resolve the referenced secret through
+    CredentialResolver when constructing or admitting the live model request.
+    """
+
+    async def providers(self, context: ExecutionContext) -> Iterable[Mapping[str, Any]]: ...
+    async def create_provider(self, context: ExecutionContext, fields: Mapping[str, Any]) -> Mapping[str, Any]: ...
+    async def update_provider(self, context: ExecutionContext, provider_id: str, fields: Mapping[str, Any]) -> Mapping[str, Any]: ...
+    async def delete_provider(self, context: ExecutionContext, provider_id: str) -> None: ...
+    async def create_model(self, context: ExecutionContext, fields: Mapping[str, Any]) -> Mapping[str, Any]: ...
+    async def update_model(self, context: ExecutionContext, model_id: str, fields: Mapping[str, Any]) -> Mapping[str, Any]: ...
+    async def delete_model(self, context: ExecutionContext, model_id: str) -> None: ...
 
 
 class DelegationService(Protocol):

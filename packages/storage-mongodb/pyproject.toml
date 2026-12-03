@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openagent-storage-mongodb"
+version = "1.2.0b1"
+description = "MongoDB persistence for OpenAgent sessions and document memory"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = ["openagent-core==1.2.0b1", "pymongo>=4.13,<5"]
+
+[project.optional-dependencies]
+vault = ["PyYAML>=6"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

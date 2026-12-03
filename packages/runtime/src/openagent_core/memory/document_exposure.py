@@ -71,12 +71,12 @@ def _inherited_run_id(runtime, context, source_run_id):
 async def _verify(vault, runtime, context, tokens, *, source_run_id=None):
     if not tokens:
         return ()
-    from .vault.documents import SqlDocumentVault
+    from .vault.document_store import resolve_document_vault
 
     if (
         len(tokens) > _MAX_SOURCES
         or vault is None
-        or runtime.service(SqlDocumentVault) is not vault
+        or resolve_document_vault(runtime.service) is not vault
     ):
         raise PermissionError("Document history authorization is unavailable")
     space = await vault.resolve_space(context)
@@ -187,9 +187,9 @@ async def authorize_document_history(runtime, viewer, *, run_id=None, session_id
     tokens = await lookup(viewer, run_id=run_id, session_id=session_id)
     if not tokens:
         return
-    from .vault.documents import SqlDocumentVault
+    from .vault.document_store import resolve_document_vault
 
-    vault = runtime.service(SqlDocumentVault)
+    vault = resolve_document_vault(runtime.service)
     protected = (
         (run_id,)
         if run_id is not None

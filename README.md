@@ -13,6 +13,9 @@ Products supply authentication, system instructions, resources, tools, and polic
 An embedding host builds its own worker and sandbox from pinned Core packages; the
 standalone app/CLI/server are maintained in the `openagent` product monorepo.
 
+Embedding hosts can compose [MongoDB runtime and document storage](docs/mongodb-storage.md)
+with host-owned settings and catalogs in Core 1.2.0 beta 1.
+
 The stable `1.1.0` cohort aligns Core, the gateway, the SQLite and PostgreSQL
 stores, and the Python SDK. See [the release notes](docs/releases/v1.1.0.md)
 for the included runtime changes. Optional modules retain independent versions.

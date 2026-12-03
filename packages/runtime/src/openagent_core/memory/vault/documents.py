@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from pathlib import PurePosixPath
-import re
 from typing import Literal
 
 from uuid import uuid4
@@ -12,16 +10,13 @@ from uuid import uuid4
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from openagent_core.contracts import ExecutionContext, ResourceRef, require_authorized
+from openagent_core.contracts import ExecutionContext
 from openagent_core.memory.vault.parser import link_key, parse_note_text
 from openagent_core.memory.vault.privacy import require_unprotected_execution
-from openagent_core.runtime import current_run_id, current_runtime
+from openagent_core.runtime import current_run_id
 from ..document_exposure import saw_notes, note_sources
-from .document_dream import DocumentDreamQueue, check_dream_space, is_document_dream
-
-
-class RevisionConflict(ValueError):
-    """The writer's observed version is no longer current."""
+from .document_dream import DocumentDreamQueue, is_document_dream
+from .document_store import RevisionConflict, document_scope, dream_enrollment_check, note_path, recall_terms
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,16 +124,6 @@ async def refresh_indexes(con, key, note_id, parsed, content):
                               {"id": note_id, "content": content})
 
 
-def note_path(value: str, *, allow_generated=False) -> str:
-    if allow_generated and value == "llms.txt":
-        return value
-    if (not isinstance(value, str) or len(value.encode()) > 700 or "\\" in value
-            or ":" in value or "\0" in value or PurePosixPath(value).suffix.lower() != ".md"
-            or any(not part or part.startswith(".") for part in value.split("/"))):
-        raise ValueError("Expected a relative Markdown note path")
-    return value
-
-
 class SqlDocumentVault:
     """A space is one ACL domain. The host selects it from verified context.
 
@@ -186,22 +171,11 @@ class SqlDocumentVault:
                 """))
 
     async def _scope(self, context, action):
-        if not isinstance(context, ExecutionContext):
-            raise TypeError("A verified execution context is required")
-        space = await self.resolve_space(context)
-        fields = {"tenant": context.tenant_id, "agent": context.agent_id, "space": space}
-        check_dream_space(context, fields)
-        if any(not isinstance(v, str) or not v or len(v.encode()) > 200 for v in fields.values()):
-            raise ValueError("Invalid vault space identity")
-        target = ResourceRef("vault-space", context.tenant_id, space)
-        if is_document_dream(context):
-            runtime = current_runtime()
-            if runtime is None or not current_run_id() or not context.deferred or not context.delegation_id:
-                raise PermissionError("A live delegated dream run is required")
-            await runtime.authorize(context, "memory.dream", target, audience=context.audience)
-        await require_authorized(self.authorizer, context, action, target, audience=(context.initiator,))
-        await require_authorized(self.authorizer, context, "memory.publish", target, audience=context.audience)
-        return fields
+        scope = await document_scope(context, action, self.authorizer, self.resolve_space)
+        check = dream_enrollment_check(self)
+        if is_document_dream(context) and check is not None:
+            await check(scope)
+        return scope
 
     async def _recheck(self, context, action, scope):
         if await self._scope(context, action) != scope:
@@ -352,29 +326,7 @@ class SqlDocumentVault:
         if not isinstance(query, str) or type(limit) is not int or limit < 1:
             raise ValueError("Invalid document recall request")
         limit = min(limit, 8)
-        # Bound work even for an unstructured prompt. Questions on either end
-        # remain eligible when the host has no dedicated query selector.
-        sample = query if len(query) <= 8192 else query[:4096] + " " + query[-4096:]
-        words = re.findall(r"[^\W_]+", sample.casefold())
-        # Interrogatives and common conversational glue rarely identify notes.
-        # Single-character tokens still work through explicit vault search.
-        stop = {"the","and","that","this","which","where","when","what","how","you","your",
-                "are","can","could","have","with","for","from","would","please","tell","about",
-                "che","cosa","come","dove","quale","quali","quando","con","per","una","uno",
-                "dei","del","della","delle","degli","nel","nella","sono","puoi","sapere",
-                "vorrei","mio","mia","miei","mie","nostro","nostra","ho","alla","la","il","le",
-                "lo","gli","un","in","di","da","al","su","si","mi","perché","is","it","on","of",
-                "to","at","or","be","we","us","my","me","if","as","do","an","by","so","am"}
-        words = [w for w in words if 2 <= len(w) <= 64 and w not in stop]
-        # Alternate ends to keep both subject and trailing question in the term
-        # budget. Exact terms are always bound parameters, never FTS operators.
-        terms = []
-        for left, right in zip(words, reversed(words)):
-            for term in (left, right):
-                if term not in terms and len(terms) < 12:
-                    terms.append(term)
-            if len(terms) == 12:
-                break
+        terms = recall_terms(query)
         if not terms:
             return []
         postgres = self.engine.dialect.name == "postgresql"
