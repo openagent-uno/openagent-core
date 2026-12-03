@@ -20,5 +20,8 @@ constraints. Startup replays pending compatibility changes through the bounded
 reconciler. Back up the database before upgrading and check projection coverage
 for pending and failed sessions after startup. The headless and module-enabled
 paths are covered by `tests/public/test_headless_message_parts.py`.
+Hosts that use the Python SDK can install the matching `1.1.0b15.post1` SDK
+wheel, which pins this Core version. Optional feature modules retain their
+existing dependencies.
 
 Verification lives in `tests/public/test_memory_access.py` and `test_runtime_search_outbox.py`: real SQLite private/shared/multi-tenant history, pagination, canonical grant revocation, abstract-principal MCP invocation, read-only recall, unknown historical owners, atomic failure rollback, tool redaction, idempotent retry, startup repair and derived-index reconstruction. These deterministic checks do not constitute authenticated App or GlassPalace UI acceptance.
