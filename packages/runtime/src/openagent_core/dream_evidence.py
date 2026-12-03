@@ -88,13 +88,17 @@ class DocumentDreamEvidence:
                 raise ValueError("Invalid dream evidence budget")
 
     async def _selection(self, vault, context):
-        from .memory.vault.document_dream import check_dream_space
+        from .memory.vault.document_jobs import check_dream_space
+        from .memory.vault.document_store import dream_enrollment_check
 
         if not context.deferred or not context.delegation_id or not is_document_dream(context):
             raise PermissionError("A document dream delegation is required")
         space = await vault.resolve_space(context)
         scope = {"tenant": context.tenant_id, "agent": context.agent_id, "space": space}
         check_dream_space(context, scope)
+        check = dream_enrollment_check(vault)
+        if check is not None:
+            await check(scope)
         refs = await self.resolve_sessions(context, MappingProxyType(scope))
         if refs is None:
             return scope, None
@@ -207,7 +211,7 @@ class DocumentDreamEvidence:
         if refs is None:
             raise PermissionError("Dream evidence is disabled for this scope")
 
-        from .memory.vault.document_dream import DOCUMENT_DREAM_REVIEW_PROMPT
+        from .memory.vault.document_jobs import DOCUMENT_DREAM_REVIEW_PROMPT
 
         admitted = await store.accepted_request(run_id)
         if (
@@ -275,21 +279,18 @@ async def authorize_dream_history(runtime, viewer, session_id):
     if not callable(lookup):
         # A custom store can still serve the original notes-only mission.
         # A review written by another adapter requires receipt-aware reads.
-        from .memory.vault.document_dream import DOCUMENT_DREAM_PROMPT
+        from .memory.vault.document_jobs import DOCUMENT_DREAM_PROMPT
 
         admitted = await store.accepted_request(run_id)
         if admitted.request.session_id == session_id and admitted.request.input == DOCUMENT_DREAM_PROMPT:
             return
         raise PermissionError("Dream evidence history is unavailable")
     receipt = await lookup(run_id)
-    if receipt is None:
-        return
-    from .memory.vault.documents import SqlDocumentVault
+    from .memory.vault.document_store import dream_enrollment_check, require_dream_run_enrollment, resolve_document_vault
 
-    service = runtime.service(DocumentDreamEvidence)
-    vault = runtime.service(SqlDocumentVault)
-    if service is None or vault is None or not isinstance(store, DreamActivityStore):
-        raise PermissionError("Dream evidence authorization is unavailable")
+    vault = resolve_document_vault(runtime.service)
+    if receipt is None and dream_enrollment_check(vault) is None:
+        return
     accepted = await store.accepted_request(run_id)
     if accepted.request.session_id != session_id or not accepted.deferred or not accepted.delegation_id:
         raise PermissionError("Invalid dream evidence history")
@@ -306,4 +307,10 @@ async def authorize_dream_history(runtime, viewer, session_id):
         parent_run_id=accepted.parent_run_id,
         deferred=True,
     )
+    if receipt is None:
+        await require_dream_run_enrollment(runtime, original)
+        return
+    service = runtime.service(DocumentDreamEvidence)
+    if service is None or vault is None or not isinstance(store, DreamActivityStore):
+        raise PermissionError("Dream evidence authorization is unavailable")
     await service.authorize_sources(runtime, vault, original, viewer, receipt["binding"], receipt["samples"])

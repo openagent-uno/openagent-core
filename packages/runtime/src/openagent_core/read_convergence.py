@@ -66,7 +66,7 @@ async def decision_after_reads(request, *, schema_transport=False):
     from .dream_evidence import is_document_dream
     runtime, context, _ = state.identity
     if is_document_dream(context):
-        from .memory.vault.document_dream import ground_maintenance_decision
+        from .memory.vault.document_jobs import ground_maintenance_decision
         request = await ground_maintenance_decision(runtime, context, request)
     if len(state.calls) < 2 or request.get("tool_choice") not in (None, "auto"):
         return request, False

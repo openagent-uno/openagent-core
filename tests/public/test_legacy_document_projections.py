@@ -17,6 +17,7 @@ from openagent_core.workspace_administration import SessionInspection
 class LegacyDocumentProjections(unittest.IsolatedAsyncioTestCase):
     backend = "sqlite"
     asyncSetUp = lineage.DocumentRunLineageTests.asyncSetUp
+    create_store = lineage.DocumentRunLineageTests.create_store
     new_runtime = lineage.DocumentRunLineageTests.new_runtime
     turn = lineage.DocumentRunLineageTests.turn
 

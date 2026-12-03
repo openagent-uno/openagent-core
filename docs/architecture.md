@@ -131,7 +131,7 @@ to the full execution context so another user/device cannot receive those result
 
 The host allocates `run_id` and `idempotency_key` before sending. Acceptance,
 input author, terminal transitions, events, and invocation receipts use the
-existing operational SQLite tables. The same key with different input or author
+canonical runtime store. The same key with different input or author
 is a conflict. Disconnecting an observer does not cancel an accepted run.
 
 Within a runtime, turns and deferred provider-session release actions share a
@@ -175,18 +175,24 @@ memory never imposes an unauthorized write requirement.
 
 ### Host-owned document vault
 
+The host binds a `DocumentVault` independently of the `RuntimeStore`. The
+document tools, personal catalog and provenance checks share that binding.
+Hosts can supply the [MongoDB vault and runtime adapters](mongodb-storage.md)
+independently of each other and of the settings and model catalogs.
+
 A host can bind a database-backed vault to a workspace-free runtime. Install
 the engine dependencies and the vault module. Supply an async SQLAlchemy engine
 for SQLite (aiosqlite) or PostgreSQL (psycopg 3), a trusted space resolver, and
 the same authorizer used for the runtime.
 
 ```python
+from openagent_core import DocumentVault
 from openagent_core.memory.vault.documents import SqlDocumentVault
 from openagent_core.modules import ModuleConfig, ServiceRegistry
 
 vault = SqlDocumentVault(engine, authorizer, resolve_space)
 await vault.initialize()  # provisioning, before workers start
-registry = ServiceRegistry({SqlDocumentVault: vault})
+registry = ServiceRegistry({DocumentVault: vault})
 vault_config = ModuleConfig(frozenset({"service", "agent_tools", "host_api"}),
                             {"backend": "documents"})
 ```
@@ -233,10 +239,10 @@ route. Python and TypeScript export `PersonalClient`.
 With automatic recall enabled, the document backend searches for bounded lexical
 overlap in the caller’s authorized space before the provider request. Explicit
 `vault_search` keeps its exact all-term query and pagination. Automatic recall
-uses up to 12 literal terms. The database counts distinct matching terms across
-the authorized space before returning up to eight references. Equal scores are
-ordered by path. A lookup with one term reads results directly in path order.
-This lexical search requires at least one shared term.
+uses up to 12 literal terms and returns up to eight references with at least
+one shared term. The SQL adapters rank by the number of distinct matching
+terms and use path order for a single term. MongoDB uses its indexed text score.
+Each adapter breaks score ties by path.
 
 An embedded host can bind `openagent_core.memory_access.DocumentRecallQuery`
 in its service registry and implement `async select_query(context, raw_input)`.
@@ -254,12 +260,12 @@ loading Markdown or binding its contents to a read receipt.
 The optional document worker sends a memory-maintenance turn through the
 configured runtime executor. It reads and edits notes with the native vault
 tools. The files backend keeps its existing standalone maintenance and Git
-behavior. Document maintenance uses SQL for coordination and requires no
-filesystem, browser, editor, or connected personal device.
+behavior. Document maintenance uses the vault's durable queue and works
+without a filesystem, browser, editor, or connected personal device.
 
-Create a `DocumentDreamQueue` with the vault's SQLAlchemy async engine, pass
-it as `dream_queue=` to `SqlDocumentVault`, then call `vault.initialize()`
-at provisioning time. Construct `DocumentDreamWorker(queue, resolve_context,
+Use `DocumentDreamQueue` with the vault's SQLAlchemy async engine, or
+`MongoDocumentDreamQueue` with its MongoDB database. Pass the queue as
+`dream_queue=` and call `vault.initialize()` at provisioning time. Construct `DocumentDreamWorker(queue, resolve_context,
 vault.resolve_space)`, bind it under its type in the service registry and
 select the vault surfaces `service`, `agent_tools` and `workers`. Omit the
 worker surface on an API-only instance. A host-managed task pool can call
@@ -267,8 +273,8 @@ worker surface on an API-only instance. A host-managed task pool can call
 most one eligible space. Configure fleet capacity, model account and token
 budget through the host's normal admission policy.
 The model's document-maintenance decisions can include a bounded sample of
-current authorized notes from the last four commits. The native provider reads
-at most four excerpts of 768 characters using the indexed scope journal. Current
+current authorized notes. The native provider reads at most four excerpts of
+768 characters from indexed notes in the selected space. Current
 membership, vault grants and note provenance apply to publication. A populated
 sample starts a tool step on providers offering document reads or the tool
 catalog. The model can then inspect related notes, preserve text, add a supported
@@ -283,12 +289,13 @@ structured `revision_conflict` with `effects=none` after transaction rollback.
 Read the exact path and reconcile before a new conditional write. External
 executor and publication failures retain their usual uncertain-effect handling.
 
-Hosts that require individual opt-in can pass an asynchronous
-`enrolled(connection, scope)` callback to the queue. It checks a trusted consent
-record in the same transaction as the document mutation. Ineligible edits create
-no queue rows. Manual requests and scheduled occurrences recheck this consent
-even on retries. The worker's live delegation remains authoritative for already
-queued or in-flight work after consent changes.
+SQL hosts can supply an asynchronous `enrolled(connection, scope)` callback
+to read consent inside the note transaction. MongoDB hosts supply asynchronous
+`enrolled(scope)` to check live consent through their host service. In both
+cases the queue marker and document update commit together. Edits in spaces
+without consent leave the maintenance queue empty. Manual requests, scheduled
+occurrences, live work and historical evidence reads recheck current consent
+and the relevant host grants.
 
 Document changes mark their space dirty inside the same transaction. Writes
 in one maintenance pass share a generation. A foreground edit or deletion
@@ -352,10 +359,10 @@ turn. Workflow and schedule proposals are text for the authorized recipient.
 The runtime withholds intermediate model output after the review begins and
 publishes the authorized conclusion in the maintenance session.
 
-SQLite and PostgreSQL examine each selected session's last 16 admitted turns
+SQLite, PostgreSQL and MongoDB examine each selected session's last 16 admitted turns
 and return eligible terminal runs inside the lookback window. Each run
 contributes up to four recent user/assistant excerpts of 256 characters and
-eight recent lifecycle/tool event kinds with classified outcomes. Both stores
+eight recent lifecycle/tool event kinds with classified outcomes. The adapters
 enforce the session and original turn audience. SQLite skips legacy turns
 without admission identity. Provider diagnostics, tool arguments, tool result
 bodies and private reasoning fields are excluded from the projection. The
@@ -439,5 +446,5 @@ are independent identities.
 
 An existing host scheduler can drive the same queue with
 `DocumentDreamWorker.run_occurrence`. It supplies an already admitted scheduled
-context and its stable occurrence ID. Retries join the same SQL receipt and
+context and its stable occurrence ID. Retries join the same durable receipt and
 the caller observes the actual terminal status of the delegated vault turn.

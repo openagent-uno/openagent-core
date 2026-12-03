@@ -2,7 +2,7 @@ name: Build and release immutable embedding wheels
 on:
   push:
     branches: ['fix/private-path-platform-permissions']
-    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v1.1.0-beta.*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+']
   workflow_dispatch:
 permissions:
   contents: read
@@ -44,7 +44,7 @@ jobs:
           version=tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version']
           if os.environ['GITHUB_REF'].startswith('refs/tags/'):
            assert os.environ['GITHUB_REF_NAME']=='v'+version.replace('b','-beta.')
-          for name in ['openagent-core','openagent-storage-sqlite','openagent-storage-postgres','openagent-gateway','openagent-sdk']:
+          for name in ['openagent-core','openagent-storage-sqlite','openagent-storage-postgres','openagent-storage-mongodb','openagent-gateway','openagent-sdk']:
            row=next(r for r in m['wheels'] if r['name']==name)
            assert row['version']==version
           core=next(r for r in m['wheels'] if r['name']=='openagent-core')
@@ -67,7 +67,7 @@ jobs:
           OPENAGENT_TEST_POSTGRES_DSN: postgresql://postgres:qualification@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
           OPENAGENT_TEST_POSTGRES_URL: postgresql+psycopg://postgres:qualification@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
         run: |
-          bash packaging/qualify-with-s3.sh python packaging/qualify.py --wheels "$RUNNER_TEMP/release-wheels" \
+          bash packaging/qualify-with-mongodb.sh bash packaging/qualify-with-s3.sh python packaging/qualify.py --wheels "$RUNNER_TEMP/release-wheels" \
             --environment "$RUNNER_TEMP/qualified-engine" \
             --test-wheelhouse "$RUNNER_TEMP/qualified-test-wheels"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

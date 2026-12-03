@@ -4,21 +4,21 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openagent-modules-full"
-version = "1.1.0b11"
+version = "1.1.0b12"
 description = "Dependency-only full OpenAgent module profile"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-  "openagent-module-sessions==1.1.0b5",
+  "openagent-module-sessions==1.1.0b6",
   "openagent-module-search==1.1.0b3",
-  "openagent-module-vault==1.1.0b6",
+  "openagent-module-vault==1.1.0b7",
   "openagent-module-mcp==1.1.0b2",
   "openagent-module-workflows==1.1.0b2",
   "openagent-module-scheduler==1.1.0b2",
   "openagent-module-events==1.1.0b2",
   "openagent-module-delegation==1.1.0b1",
   "openagent-module-skills==1.1.0b1",
-  "openagent-module-models==1.1.0b1",
+  "openagent-module-models==1.1.0b2",
   "openagent-module-budget==1.1.0b1",
   "openagent-module-attachments==1.1.0b1",
   "openagent-module-logs==1.1.0b1",

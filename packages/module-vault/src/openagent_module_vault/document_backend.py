@@ -82,13 +82,13 @@ class DocumentSource(FunctionSource, DreamVaultSource):
 
 
     async def call_tool(self, name, arguments, context):
-        from openagent_core.memory.vault.documents import RevisionConflict
+        from openagent_core.memory.vault.document_store import RevisionConflict
         try:
             return await super().call_tool(name, arguments, context)
         except RevisionConflict as error:
             if name != "vault_write_note":
                 raise
-            # SqlDocumentVault returned through its transaction context manager.
+            # The document store returned through its transaction context manager.
             # This type denotes the failed conditional revision check.
             raise DocumentRevisionConflict() from error
 
@@ -114,9 +114,11 @@ class DocumentModule:
     domain = "vault"
 
     def __init__(self, context):
-        from openagent_core.memory.vault.documents import SqlDocumentVault
+        from openagent_core.memory.vault.document_store import DocumentVault, resolve_document_vault
         self.context = context
-        self.store = context.services.require(SqlDocumentVault)
+        self.store = resolve_document_vault(context.services.optional)
+        if self.store is None:
+            self.store = context.services.require(DocumentVault)
         self.contribution = ModuleContribution()
         path = {"type": "string", "pattern": r"^[^/\\]", "minLength": 1,
                 "description": "Exact vault-relative note path, such as topics/manual.md. "
@@ -177,7 +179,7 @@ class DocumentModule:
         tools = "agent_tools" in self.context.config.surfaces
         workers = ()
         if "workers" in self.context.config.surfaces:
-            from openagent_core.memory.vault.document_dream import DocumentDreamWorker
+            from openagent_core.memory.vault.document_jobs import DocumentDreamWorker
             worker = self.context.services.require(DocumentDreamWorker)
             if worker.queue is not self.store.dream_queue:
                 raise ValueError("The dream worker must use this vault's queue")

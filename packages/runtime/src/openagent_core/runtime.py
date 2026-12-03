@@ -39,6 +39,10 @@ def has_current_publication_guard() -> bool:
 
 
 async def check_current_publication() -> None:
+    context = current_execution_context()
+    if current_run_id() is not None and is_document_dream(context):
+        from .memory.vault.document_store import require_dream_run_enrollment
+        await require_dream_run_enrollment(current_runtime(), context)
     for recheck in _publication_checks.get() or ():
         await recheck()
 
@@ -735,6 +739,9 @@ class Runtime:
     async def authorize(self, context: ExecutionContext, action: str, resource: ResourceRef, *, audience=()) -> None:
         """Revalidate delegation and current host policy at every operation."""
         await self._authorize_policy(context, action, resource, audience=audience)
+        if resource.kind == "session" and action == "run.execute" and is_document_dream(context):
+            from .memory.vault.document_store import require_dream_run_enrollment
+            await require_dream_run_enrollment(self, context)
         if resource.kind == "session" and dream_run_id(resource.resource_id) and action in {
             "run.read", "run.replay", "session.read", "session.list", "session.search", "session.publish",
         }:

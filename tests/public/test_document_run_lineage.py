@@ -52,6 +52,7 @@ class Reader:
 
 class DocumentRunLineageTests(unittest.IsolatedAsyncioTestCase):
     backend = "sqlite"
+    create_store = fixtures.DreamEvidenceTests.create_store
     new_runtime = fixtures.DreamEvidenceTests.new_runtime
     turn = fixtures.DreamEvidenceTests.turn
 
@@ -109,7 +110,6 @@ class DocumentRunLineageTests(unittest.IsolatedAsyncioTestCase):
             RuntimeSettings,
         )
         from openagent_core.engine import Agent, AgentExecutor, NativeProvider
-        from openagent_core.memory.vault.documents import SqlDocumentVault
         from openagent_core.modules import ServiceRegistry
         from openagent_module_vault import descriptor
 
@@ -155,25 +155,14 @@ class DocumentRunLineageTests(unittest.IsolatedAsyncioTestCase):
                 name=self.agent_id, model=model, config={"skills": {"enabled": False}}
             )
             executor = AgentExecutor(agent)
-            if self.backend == "sqlite":
-                from openagent_storage_sqlite import SqliteRuntimeStore
-
-                store = SqliteRuntimeStore(self.root / "runtime.db")
-            else:
-                from openagent_storage_postgres import PostgresRuntimeStore
-
-                store = PostgresRuntimeStore(
-                    os.environ["OPENAGENT_TEST_POSTGRES_DSN"],
-                    agent_id=self.agent_id,
-                    schema="test_" + self.agent_id,
-                )
+            store = self.create_store()
             runtime = Runtime(
                 RuntimeSettings(self.agent_id, workspace=self.root),
                 RuntimeServices(
                     store,
                     executor,
                     self.policy,
-                    registry=ServiceRegistry({SqlDocumentVault: self.vault}),
+                    registry=ServiceRegistry({self.vault_key: self.vault}),
                 ),
                 profile=RuntimeProfile(
                     1,
@@ -271,9 +260,7 @@ class DocumentRunLineageTests(unittest.IsolatedAsyncioTestCase):
         async def fault(*args):
             raise RuntimeError("deliberate transaction rollback")
 
-        with patch(
-            "openagent_core.memory.vault.document_lineage.forget_derivations", fault
-        ), self.assertRaises(RuntimeError):
+        with patch.object(self.vault, "_recheck", fault), self.assertRaises(RuntimeError):
             await self.vault.forget(self.user, "source.md", expected_revision=1)
         await self.cold_runtime()
         self.assertEqual(
@@ -394,3 +381,8 @@ class DocumentRunLineageTests(unittest.IsolatedAsyncioTestCase):
 )
 class PostgresDocumentRunLineageTests(DocumentRunLineageTests):
     backend = "postgres"
+
+
+@unittest.skipUnless(os.environ.get("OPENAGENT_TEST_MONGODB_URI"), "MongoDB qualification replica set required")
+class MongoDocumentRunLineageTests(DocumentRunLineageTests):
+    backend = "mongo"

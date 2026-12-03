@@ -48,7 +48,7 @@ jobs:
           python - <<'PY_VERIFY'
           import os,re,subprocess,tomllib
           tag=os.environ['RELEASE_TAG']
-          assert re.fullmatch(r'v1\.1\.0-beta\.\d+',tag)
+          assert re.fullmatch(r'v\d+\.\d+\.\d+-beta\.\d+',tag)
           version=tomllib.load(open('pyproject.toml','rb'))['project']['version']
           assert tag=='v'+version.replace('b','-beta.')
           assert subprocess.check_output(['git','rev-parse','HEAD'],text=True)==subprocess.check_output(['git','rev-parse',tag+'^{commit}'],text=True)
@@ -95,7 +95,7 @@ jobs:
           assert not m['dirty_snapshot']
           assert m['repository_commit']==subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
           PY_VERIFY
-          bash packaging/qualify-with-s3.sh python packaging/qualify.py --wheels "$RUNNER_TEMP/release-wheels" --environment "$RUNNER_TEMP/qualified-engine"
+          bash packaging/qualify-with-mongodb.sh bash packaging/qualify-with-s3.sh python packaging/qualify.py --wheels "$RUNNER_TEMP/release-wheels" --environment "$RUNNER_TEMP/qualified-engine"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qualified-${{ inputs.release_tag }}
