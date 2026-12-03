@@ -12,6 +12,16 @@ from typing import Any
 MIGRATION_ID = "message-parts-v1"
 MIGRATION_DESCRIPTION = "add canonical ordered text, attachment, and Custom View message parts"
 REQUIRED_TABLE = "session_message_parts"
+_REPLACEMENT_TABLE = "session_message_parts_reconcile"
+_VIEW_REVISIONS = "ui_view_revisions"
+_VIEW_FOREIGN_KEY = (
+    "    FOREIGN KEY (ui_view_id, ui_revision)\n"
+    "        REFERENCES ui_view_revisions(view_id, revision) ON DELETE RESTRICT,\n"
+)
+_PART_COLUMNS = (
+    "id, tenant_id, session_id, message_id, ordinal, kind, text_content, "
+    "artifact_link_id, ui_view_id, ui_revision, created_at_ms"
+)
 
 
 class MessagePartsMigrationError(RuntimeError):
@@ -26,6 +36,73 @@ def migration_sql() -> str:
 
 def migration_checksum() -> str:
     return hashlib.sha256(migration_sql().encode("utf-8")).hexdigest()
+
+
+async def _view_catalog_binding(conn: Any) -> tuple[bool, bool]:
+    catalog = await (
+        await conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+            (_VIEW_REVISIONS,),
+        )
+    ).fetchone()
+    foreign_keys = await (
+        await conn.execute(f"PRAGMA foreign_key_list({REQUIRED_TABLE})")
+    ).fetchall()
+    return catalog is not None, any(row[2] == _VIEW_REVISIONS for row in foreign_keys)
+
+
+def _replacement_schema(*, bind_views: bool) -> tuple[str, list[str]]:
+    # Use the owned v1 DDL as the base for both forms without changing its
+    # shipped bytes/checksum. Only the optional catalog relationship varies.
+    marker = f"CREATE TABLE IF NOT EXISTS {REQUIRED_TABLE} ("
+    _, found, body = migration_sql().partition(marker)
+    definition, end, remainder = body.partition(") STRICT;")
+    if not found or not end or _VIEW_FOREIGN_KEY not in definition:
+        raise MessagePartsMigrationError("message-parts-v1 definition could not be reconciled")
+    if not bind_views:
+        definition = definition.replace(_VIEW_FOREIGN_KEY, "", 1)
+    indexes = [
+        statement.strip()
+        for statement in remainder.split(";")
+        if statement.lstrip().startswith("CREATE INDEX ")
+    ]
+    return f"CREATE TABLE {_REPLACEMENT_TABLE} ({definition}) STRICT", indexes
+
+
+async def _align_view_catalog(conn: Any) -> bool:
+    """Reconcile the foreign key with the installed optional catalog.
+
+    A SQLite cascade checks all child-table foreign keys, even when no
+    message part refers to a view. Without a parent table, stale-message
+    deletion can therefore stop otherwise unrelated transcript projection.
+    """
+    catalog, bound = await _view_catalog_binding(conn)
+    if catalog == bound:
+        await _verify(conn)
+        return False
+
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Another connection may have completed this swap while we waited
+        # for the writer lock, including a host installing the catalog.
+        catalog, bound = await _view_catalog_binding(conn)
+        if catalog != bound:
+            table, indexes = _replacement_schema(bind_views=catalog)
+            await conn.execute(table)
+            await conn.execute(
+                f"INSERT INTO {_REPLACEMENT_TABLE} ({_PART_COLUMNS}) "
+                f"SELECT {_PART_COLUMNS} FROM {REQUIRED_TABLE}"
+            )
+            await conn.execute(f"DROP TABLE {REQUIRED_TABLE}")
+            await conn.execute(f"ALTER TABLE {_REPLACEMENT_TABLE} RENAME TO {REQUIRED_TABLE}")
+            for statement in indexes:
+                await conn.execute(statement)
+        await _verify(conn)
+        await conn.commit()
+        return catalog != bound
+    except BaseException:
+        await conn.rollback()
+        raise
 
 
 async def _verify(conn: Any) -> None:
@@ -52,7 +129,7 @@ async def _verify(conn: Any) -> None:
 
 
 async def ensure_message_parts_storage(conn: Any, *, app_version: str) -> bool:
-    """Install or verify the immutable ``message-parts-v1`` ledger entry."""
+    """Install or verify message parts and reconcile the optional view catalog."""
 
     checksum = migration_checksum()
     existing = await (
@@ -66,8 +143,7 @@ async def ensure_message_parts_storage(conn: Any, *, app_version: str) -> bool:
             "message-parts-v1 checksum differs from the migration ledger"
         )
     if existing is not None and str(existing[1]) == "complete":
-        await _verify(conn)
-        return False
+        return await _align_view_catalog(conn)
 
     now_ms = int(time.time() * 1000)
     runner_id = f"pid:{os.getpid()}"
@@ -104,7 +180,7 @@ async def ensure_message_parts_storage(conn: Any, *, app_version: str) -> bool:
     await conn.commit()
     try:
         await conn.executescript(migration_sql())
-        await _verify(conn)
+        await _align_view_catalog(conn)
         done_ms = int(time.time() * 1000)
         await conn.execute(
             "UPDATE schema_migrations SET status='complete', completed_at_ms=MAX(?, started_at_ms), "
