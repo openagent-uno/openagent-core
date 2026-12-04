@@ -10,6 +10,7 @@ import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -20,6 +21,7 @@ from .mcp.scoped_http import ScopedHttpMcpSource
 
 
 _MAX_BYTES = 1024 * 1024
+_TOKEN_COUNTS = ("prompt_tokens", "completion_tokens", "total_tokens")
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -115,10 +117,33 @@ class EphemeralTurnRequest:
             raise ValueError("Timeout must be positive and at most 300 seconds")
 
 
+class EphemeralProviderReply(dict[str, Any]):
+    """An assistant message with out-of-band, provider-reported token counters."""
+
+    __slots__ = ("usage",)
+
+    def __init__(self, message: Mapping[str, Any], *, usage: Mapping[str, Any] | None = None):
+        super().__init__(message)
+        counts = {}
+        if isinstance(usage, Mapping):
+            for key in _TOKEN_COUNTS:
+                value = usage.get(key)
+                if type(value) is int and value >= 0:
+                    counts[key] = value
+        self.usage: Mapping[str, int] = MappingProxyType(counts)
+
+
 @dataclass(frozen=True, slots=True)
 class EphemeralTurnResult:
     text: str = field(repr=False)
     tool_calls: int
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+    @property
+    def usage(self) -> dict[str, int]:
+        return {key: value for key in _TOKEN_COUNTS if (value := getattr(self, key)) is not None}
 
 
 class EphemeralToolPort(Protocol):
@@ -191,7 +216,10 @@ class OpenAIChatTurnProvider:
         choices = data["choices"]
         if len(choices) != 1 or choices[0].get("finish_reason") not in {"stop", "tool_calls"}:
             raise EphemeralTurnError("incomplete_provider_response")
-        return choices[0]["message"]
+        message = choices[0]["message"]
+        if not isinstance(message, Mapping):
+            raise EphemeralTurnError("invalid_provider_message")
+        return EphemeralProviderReply(message, usage=data.get("usage"))
 
 
 def _prepare_calls(calls: list, definitions: dict[str, ToolDefinition], used_ids: set[str]):
@@ -272,9 +300,16 @@ class EphemeralToolTurn:
         _encode(_wire_tools(catalog))
         used_ids = set()
         consumed = 0
+        totals: dict[str, int] | None = None
         while True:
             step = await self.provider.reply(context, messages, catalog if consumed < request.max_tool_calls else ())
-            step = json.loads(_encode(step))
+            # Totals are authoritative only for counters supplied by every model request.
+            if not isinstance(step, Mapping):
+                raise EphemeralTurnError("invalid_provider_message")
+            counts = step.usage if isinstance(step, EphemeralProviderReply) else {}
+            totals = (dict(counts) if totals is None else
+                      {key: value + counts[key] for key, value in totals.items() if key in counts})
+            step = json.loads(_encode(dict(step)))
             if not isinstance(step, dict) or step.get("role") != "assistant":
                 raise EphemeralTurnError("invalid_provider_message")
             content, calls = step.get("content"), step.get("tool_calls", [])
@@ -283,7 +318,7 @@ class EphemeralToolTurn:
             if not calls:
                 if not content or not content.strip():
                     raise EphemeralTurnError("empty_provider_message")
-                return EphemeralTurnResult(content, consumed)
+                return EphemeralTurnResult(content, consumed, **totals)
             if len(calls) > request.max_tool_calls - consumed:
                 raise EphemeralTurnError("tool_budget_exhausted")
             pending = _prepare_calls(calls, definitions, used_ids)
