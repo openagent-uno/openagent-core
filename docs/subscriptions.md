@@ -71,13 +71,18 @@ admission path coordinates nonsecret pacing and leases across workers; choose
 one private path per actual account. Close each service after its calls drain.
 Management mutations are refused for grant services.
 
-The public `openagent_core.subscriptions.oauth.oauth` exchanges or refreshes
-credentials through the same provider implementation as native accounts. The
-host owns the authorize request, state verification, PKCE verifier, encrypted
-custody and access policy. Supply `redirect_uri` and `refresh_scope` explicitly
-when those differ from the native flow; this does not change native sign-in
-permissions. Returned credentials belong only in the host's private custody API.
-No browser, listener, token file or environment discovery is involved.
+`openagent_core.subscriptions.oauth.begin_oauth(provider)` creates the native
+PKCE request for a host. Return the authorize URL and state to the browser and
+keep the verifier server-side. After verifying the state, use
+`openagent_core.subscriptions.oauth.oauth` to exchange the code or rotate the
+credential. A trusted host with a registered client can supply matching client
+and redirect options. Return no credential material to the browser. The host
+owns encrypted custody and access policy. These operations open no listener
+and read no token file or environment configuration.
+
+Calling `models(account_id=...)` on a grant service discovers the authenticated
+provider's model catalog. `accounts()` includes usage windows observed on its
+calls when the provider reported them. Each grant starts with an empty reading.
 
 `openagent_core.subscriptions.errors.SubscriptionError` provides sanitized
 `public()` and `headers()` projections. The public error object includes a

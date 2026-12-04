@@ -120,18 +120,19 @@ def _post_token(endpoint: str, body: Dict[str, Any]) -> Dict[str, Any]:
     return post_token("claude", endpoint, body)
 
 
-def refresh_token(refresh_tok: str, scope: str = REFRESH_SCOPE) -> Dict[str, Any]:
+def refresh_token(refresh_tok: str, scope: str = REFRESH_SCOPE, *,
+                  client_id: str = OAUTH_CLIENT_ID, token_endpoint: str | None = None) -> Dict[str, Any]:
     """Exchange a refresh token for a fresh (rotated) credential."""
     if not refresh_tok:
         raise ValueError("refresh_token is required")
     body = {
         "grant_type": "refresh_token",
         "refresh_token": refresh_tok,
-        "client_id": OAUTH_CLIENT_ID,
+        "client_id": client_id,
         "scope": scope,
     }
     last_error: Optional[Exception] = None
-    for endpoint in TOKEN_ENDPOINTS:
+    for endpoint in (token_endpoint,) if token_endpoint else TOKEN_ENDPOINTS:
         try:
             res = _post_token(endpoint, body)
         except Exception as exc:  # try the next endpoint only for endpoint/transport failures
@@ -201,7 +202,8 @@ def begin_login() -> PendingLogin:
     )
 
 
-def exchange_code(code: str, verifier: str, state: str, *, redirect_uri: str = REDIRECT_URI) -> Dict[str, Any]:
+def exchange_code(code: str, verifier: str, state: str, *, redirect_uri: str = REDIRECT_URI,
+                  client_id: str = OAUTH_CLIENT_ID, token_endpoint: str | None = None) -> Dict[str, Any]:
     """Redeem an authorization code for a store credential.
 
     Both token endpoints are tried in order: the platform host is the current
@@ -214,14 +216,14 @@ def exchange_code(code: str, verifier: str, state: str, *, redirect_uri: str = R
         raise ValueError("code_verifier is required")
     body = {
         "grant_type": "authorization_code",
-        "client_id": OAUTH_CLIENT_ID,
+        "client_id": client_id,
         "code": code,
         "state": state,
         "redirect_uri": redirect_uri,
         "code_verifier": verifier,
     }
     last_error: Optional[Exception] = None
-    for endpoint in TOKEN_ENDPOINTS:
+    for endpoint in (token_endpoint,) if token_endpoint else TOKEN_ENDPOINTS:
         try:
             res = _post_token(endpoint, body)
         except Exception as exc:  # noqa: BLE001 — try the next endpoint

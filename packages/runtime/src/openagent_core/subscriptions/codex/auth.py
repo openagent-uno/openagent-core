@@ -127,7 +127,11 @@ def credential_from_tokens(
     file, and is still right if a caller hands us a token out of band.
     """
     claims = jwt_claims(access_token)
+    if not isinstance(claims, dict):
+        claims = {}
     auth = claims.get(AUTH_CLAIM) or {}
+    if not isinstance(auth, dict):
+        auth = {}
     exp = _safe_int(claims.get("exp"), 0)
     return {
         "access_token": access_token,
@@ -144,16 +148,17 @@ def _post_form(url: str, body: Dict[str, Any]) -> Dict[str, Any]:
     return post_token("codex", url, body)
 
 
-def refresh_token(refresh_tok: str, scope: str = REFRESH_SCOPE) -> Dict[str, Any]:
+def refresh_token(refresh_tok: str, scope: str = REFRESH_SCOPE, *,
+                  client_id: str = OAUTH_CLIENT_ID, token_endpoint: str = TOKEN_URL) -> Dict[str, Any]:
     """Exchange a refresh token for a fresh (rotated) credential."""
     if not refresh_tok:
         raise ValueError("refresh_token is required")
     res = _post_form(
-        TOKEN_URL,
+        token_endpoint,
         {
             "grant_type": "refresh_token",
             "refresh_token": refresh_tok,
-            "client_id": OAUTH_CLIENT_ID,
+            "client_id": client_id,
             "scope": scope,
         },
     )
@@ -223,17 +228,18 @@ def begin_login() -> PendingLogin:
     )
 
 
-def exchange_code(code: str, verifier: str, *, redirect_uri: str = REDIRECT_URI) -> Dict[str, Any]:
+def exchange_code(code: str, verifier: str, *, redirect_uri: str = REDIRECT_URI,
+                  client_id: str = OAUTH_CLIENT_ID, token_endpoint: str = TOKEN_URL) -> Dict[str, Any]:
     """Redeem an authorization code for a store credential."""
     if not code:
         raise ValueError("code is required")
     if not verifier:
         raise ValueError("code_verifier is required")
     res = _post_form(
-        TOKEN_URL,
+        token_endpoint,
         {
             "grant_type": "authorization_code",
-            "client_id": OAUTH_CLIENT_ID,
+            "client_id": client_id,
             "code": code,
             "redirect_uri": redirect_uri,
             "code_verifier": verifier,

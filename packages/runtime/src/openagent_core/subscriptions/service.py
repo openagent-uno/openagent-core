@@ -44,7 +44,7 @@ class SubscriptionService:
         self.provider, self.settings = provider, settings
         self._inference_clients = {}
         self._inference_apps = {}
-        self._catalog_client = httpx.AsyncClient(timeout=10)
+        self._catalog_client = httpx.AsyncClient(timeout=10, trust_env=False)
         self._chat_catalog = {}
         self._chat_catalog_lock = asyncio.Lock()
         self._adapter = adapter
@@ -83,7 +83,12 @@ class SubscriptionService:
             raise ValueError('The admission path must match the protocol settings')
         options.rate_limit_retries = 0
         options.require_completed = True
-        if provider == 'codex': options.usage_enabled = False
+        if provider == 'codex':
+            from .codex.auth import credential_from_tokens
+            identity = credential_from_tokens(access_token)
+            vendor_account_id = vendor_account_id or identity['account_id']
+            plan = plan or identity['plan']
+            options.usage_enabled = False
         return cls(provider, admission_path, settings=options, _access_grant={
             'access_token':access_token, 'identifier':account_id,
             'vendor_account_id':vendor_account_id, 'plan':plan})
@@ -299,15 +304,34 @@ class SubscriptionService:
             # Preserve cancellation and never expose token exchange/upstream bodies.
             raise ValueError("Subscription model discovery failed; retry or reconnect the account") from None
 
+    async def _codex_catalog(self, account):
+        """Read the authenticated Codex catalog for the selected account."""
+        from openagent_core.persistence import run_sync
+        from openagent_core.models.chat_options import codex_catalog
+        from .codex.codex_backend import catalog_client_version, codex_headers
+
+        token = await run_sync(self.manager.get_account_token, account["id"])
+        version = await catalog_client_version(self._catalog_client)
+        headers = codex_headers(token, account.get("account_id") or "")
+        headers["accept"] = "application/json"
+        payload = bytearray()
+        async with asyncio.timeout(12):
+            async with self._catalog_client.stream(
+                "GET", "https://chatgpt.com/backend-api/codex/models",
+                headers=headers, params={"client_version": version},
+            ) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    payload.extend(chunk)
+                    if len(payload) > 2 << 20:
+                        raise ValueError("Catalog exceeds limit")
+        return codex_catalog(json.loads(payload), default_effort=self.settings.default_reasoning_effort)
+
     async def chat_capabilities(self, *, account_id=None):
         """Short-lived capability cache scoped to the credential used for inference."""
         import httpx
-        from openagent_core.models.chat_options import codex_catalog
         from openagent_core.persistence import run_sync
-        from .codex.codex_backend import catalog_client_version, codex_headers
 
-        if self._access_grant:
-            return {}
         async with self._chat_catalog_lock:
             identity = None
             try:
@@ -326,22 +350,7 @@ class SubscriptionService:
                     models = await self._claude_models(account_id=account["id"], chat_options=True)
                     result = {model["id"]: model["chat_options"] for model in models}
                 else:
-                    token = await run_sync(self.manager.get_account_token, account["id"])
-                    version = await catalog_client_version(self._catalog_client)
-                    headers = codex_headers(token, account.get("account_id") or "")
-                    headers["accept"] = "application/json"
-                    payload = bytearray()
-                    async with asyncio.timeout(12):
-                        async with self._catalog_client.stream(
-                            "GET", "https://chatgpt.com/backend-api/codex/models",
-                            headers=headers, params={"client_version": version},
-                        ) as response:
-                            response.raise_for_status()
-                            async for chunk in response.aiter_bytes():
-                                payload.extend(chunk)
-                                if len(payload) > 2 << 20:
-                                    raise ValueError("Catalog exceeds limit")
-                    result = codex_catalog(json.loads(payload), default_effort=self.settings.default_reasoning_effort)
+                    result = await self._codex_catalog(account)
             except (httpx.HTTPError, TimeoutError, ValueError, KeyError, RuntimeError, OSError):
                 result = {}
             if identity is not None:
@@ -351,6 +360,13 @@ class SubscriptionService:
     async def models(self, *, account_id=None):
         # Before sign-in, the declared catalog is a credential-free preview.
         # Signed-in Claude connections use the actual account's live catalog.
+        if self._access_grant and self.provider == "codex":
+            models = await self.chat_capabilities(account_id=account_id)
+            if not models:
+                raise ValueError("Subscription model discovery failed; retry or reconnect the account")
+            return [{"id": identifier, "display_name": options.title or identifier,
+                     "kind": "llm", "catalog_source": "provider", "input_modalities": list(options.inputs)}
+                    for identifier, options in models.items()]
         if self.provider == "claude":
             from openagent_core.persistence import run_sync
             if await run_sync(self.manager.list_accounts):

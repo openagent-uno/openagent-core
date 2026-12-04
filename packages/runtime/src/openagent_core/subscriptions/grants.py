@@ -56,4 +56,8 @@ class AccessGrantManager:
 
     def record_quota(self, account_id, quota):
         if account_id != self._account['id']: raise KeyError('Unknown account')
-        with self._lock: self._account['quota'] = dict(quota)
+        if quota:
+            reading = dict(quota)
+            reading.setdefault('observed_at_ms', int(time.time() * 1000))
+            with self._lock:
+                self._account['quota'] = reading

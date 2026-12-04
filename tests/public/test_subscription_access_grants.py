@@ -1,15 +1,65 @@
 """Host custody, exact ephemeral grants, stream integrity and OAuth ownership."""
 import asyncio
+import base64
+import hashlib
 import importlib
 import json
 import threading
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
 from openagent_core.subscriptions.service import SubscriptionService
 from openagent_core.subscriptions.errors import SubscriptionError, validated_events, upstream_failure
-from openagent_core.subscriptions.oauth import oauth, TokenEndpointError
+from openagent_core.subscriptions.oauth import begin_oauth, oauth, TokenEndpointError
+
+
+@pytest.mark.parametrize("vendor, host", [("claude", "claude.ai"), ("codex", "auth.openai.com")])
+def test_host_authorization_uses_native_pkce(vendor, host):
+    login = begin_oauth(vendor)
+    url = urlsplit(login["authorize_url"])
+    query = parse_qs(url.query)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(login["verifier"].encode()).digest()).decode().rstrip("=")
+    assert url.hostname == host
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["code_challenge"] == [challenge]
+    assert query["state"] == [login["state"]]
+    assert query["redirect_uri"] == [login["redirect_uri"]]
+    assert begin_oauth(vendor)["state"] != login["state"]
+
+
+@pytest.mark.asyncio
+async def test_codex_grant_models_come_from_exact_authenticated_catalog(tmp_path):
+    with patch("openagent_core.subscriptions.codex.codex_backend.catalog_client_version",
+               new=AsyncMock(return_value="0.149.0")):
+        service = SubscriptionService.from_access_token(
+            "codex", "fixture-token", account_id="exact", vendor_account_id="fixture-workspace",
+            admission_path=tmp_path / "admission",
+        )
+        await service._catalog_client.aclose()
+        requests = []
+
+        def catalog(request):
+            requests.append(request)
+            return httpx.Response(200, json={"models": [
+                {"slug": "gpt-fixture", "display_name": "Account model", "visibility": "list"},
+                {"slug": "hidden", "visibility": "hide"},
+            ]})
+
+        service._catalog_client = httpx.AsyncClient(transport=httpx.MockTransport(catalog))
+        try:
+            models = await service.models(account_id="exact")
+            assert [(model["id"], model["display_name"]) for model in models] == [("gpt-fixture", "Account model")]
+            with pytest.raises(ValueError):
+                await service.models(account_id="other")
+            assert len(requests) == 1
+            assert requests[0].url.host == "chatgpt.com"
+            assert requests[0].headers["authorization"] == "Bearer fixture-token"
+            assert requests[0].headers["chatgpt-account-id"] == "fixture-workspace"
+        finally:
+            await service.close()
 
 
 @pytest.mark.asyncio
