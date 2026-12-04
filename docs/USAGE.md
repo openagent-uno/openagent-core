@@ -194,6 +194,10 @@ its header callback may be asynchronous. See [Python source](../sdk/python/src/o
 [authenticated gateway fixture](../tests/public/test_gateway_sdk.py).
 SDK use is separate from installing OpenAgent App or CLI and from model-provider SDKs.
 
+## Ephemeral tool-enabled inference
+
+A trusted host can supply conversation context and an authorized set of tools for one in-memory turn. See [ephemeral tool turns](ephemeral-tool-turns.md) for the API, provider requirements and handling uncertain effects.
+
 ## Tools without a reasoning runtime
 
 `openagent-capability-host` is an optional, engine-free host for explicit tool
