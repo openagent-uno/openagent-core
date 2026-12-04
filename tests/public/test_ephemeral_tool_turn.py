@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import MappingProxyType
 import tempfile
 import time
 import unittest
@@ -15,7 +16,7 @@ from aiohttp.test_utils import TestServer
 from openagent_core.capabilities import ToolDefinition
 from openagent_core.contracts import PrincipalRef
 from openagent_core.ephemeral import (
-    EphemeralToolTurn, EphemeralTurnContext, EphemeralTurnError, EphemeralTurnRequest,
+    EphemeralProviderReply, EphemeralToolTurn, EphemeralTurnContext, EphemeralTurnError, EphemeralTurnRequest,
     OpenAIChatTurnProvider, ScopedMcpTurnTools,
 )
 from openagent_core.mcp.scoped_http import McpHttpGrant, ScopedHttpMcpSource
@@ -117,7 +118,9 @@ class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["model"], "example")
             self.assertFalse({"conversation", "previous_response_id", "metadata"} & body.keys())
             message = answer(call()) if body["messages"][-1]["role"] == "user" else answer()
-            return web.json_response({"choices": [{"finish_reason": "tool_calls" if "tool_calls" in message else "stop",
+            usage = {"prompt_tokens": 7 if len(models) == 1 else 11, "completion_tokens": 3,
+                     "total_tokens": 10 if len(models) == 1 else 14, "extra": "usage-only-detail"}
+            return web.json_response({"usage": usage, "choices": [{"finish_reason": "tool_calls" if "tool_calls" in message else "stop",
                                                    "message": message}]}, headers={"Set-Cookie": "state=bad"})
 
         app = web.Application()
@@ -135,6 +138,9 @@ class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("do-not-forward", str(records.output))
         self.assertEqual(result.text, "done")
         self.assertEqual(result.tool_calls, 1)
+        self.assertEqual(result.usage, {"prompt_tokens": 18, "completion_tokens": 6, "total_tokens": 24})
+        self.assertNotIn("usage-only-detail", str(models))
+        self.assertNotIn("usage-only-detail", str(records.output))
         self.assertEqual(len(operations), 1)
         self.assertEqual(operations[0]["_meta"]["idempotencyKey"], principal.call_key(1))
         self.assertEqual(operations[0]["arguments"], {"item": "x"})
@@ -143,6 +149,24 @@ class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
         self.assertIn(SECRET, models[1]["messages"][-1]["content"])
         self.assertNotIn("do-not-forward", str(models))
         self.assertNotIn(SECRET, repr(request()))
+
+    async def test_only_complete_integer_counters_enter_the_result(self):
+        first = EphemeralProviderReply(answer(call()), usage={"prompt_tokens": 12, "total_tokens": 15,
+                                                              "completion_tokens": False, "nested": SECRET})
+        second = EphemeralProviderReply(answer(), usage={"prompt_tokens": 0, "completion_tokens": 4,
+                                                         "total_tokens": "16"})
+        result = await EphemeralToolTurn(Script(first, second), Tools()).run(request(), context())
+        self.assertEqual(result.usage, {"prompt_tokens": 12})
+        self.assertNotIn("usage", first)
+        self.assertNotIn(SECRET, repr(result))
+
+        # Unmetered providers can return any Mapping. Never guess missing tokens
+        # from text or from a similarly named field inside a model message.
+        first = MappingProxyType({**answer(call()), "usage": {"completion_tokens": 99}})
+        result = await EphemeralToolTurn(Script(first, second), Tools()).run(request(), context())
+        self.assertEqual(result.usage, {})
+        self.assertEqual(result.text, "done")
+        self.assertEqual(EphemeralProviderReply(answer(), usage={"prompt_tokens": -1}).usage, {})
 
     async def test_rejects_entire_malformed_batch_before_any_dispatch(self):
         for invalid in (call("c2", "unlisted"), call("c2", args={"key": "unknown"}), call("c1")):
