@@ -7,11 +7,12 @@ import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Generic, Protocol, TypeVar
 from urllib.parse import urlsplit
 
 from openagent_core.capabilities import CapabilityUnavailable, ToolDefinition, TransientToolTransportError
-from openagent_core.contracts import ExecutionContext
+
+GrantContext = TypeVar("GrantContext", contravariant=True)
 
 _TOOL = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
@@ -25,12 +26,12 @@ class McpHttpGrant:
     bearer: str = field(repr=False)
 
 
-class McpGrantResolver(Protocol):
-    async def issue(self, context: ExecutionContext, tool: str | None) -> McpHttpGrant:
+class McpGrantResolver(Protocol[GrantContext]):
+    async def issue(self, context: GrantContext, tool: str | None) -> McpHttpGrant:
         """Issue discovery authority for None or invocation authority for one remote name."""
         ...
 
-    async def valid(self, context: ExecutionContext, tool: str | None, binding: str) -> bool:
+    async def valid(self, context: GrantContext, tool: str | None, binding: str) -> bool:
         """Check the same authorization generation, including revocation."""
         ...
 
@@ -48,10 +49,10 @@ def _transient_transport(error):
                               anyio.EndOfStream, anyio.ClosedResourceError, anyio.BrokenResourceError))
 
 
-class ScopedHttpMcpSource:
+class ScopedHttpMcpSource(Generic[GrantContext]):
     """Use the host's trusted endpoint and resolve authority from the current caller."""
 
-    def __init__(self, endpoint: str, grants: McpGrantResolver, *, name_prefix: str = "", timeout: float = 30):
+    def __init__(self, endpoint: str, grants: McpGrantResolver[GrantContext], *, name_prefix: str = "", timeout: float = 30):
         remote = urlsplit(endpoint)
         if (remote.scheme not in {"https", "http"} or not remote.hostname or remote.username
                 or remote.password or remote.query or remote.fragment):
@@ -121,10 +122,13 @@ class ScopedHttpMcpSource:
                 raise CapabilityUnavailable("Scoped MCP catalog exceeds its page budget")
         return tuple(definitions)
 
-    async def call_tool(self, name, arguments, context):
+    async def call_tool(self, name, arguments, context, *, idempotency_key: str | None = None):
         if not name.startswith(self.prefix) or not _TOOL.fullmatch(name.removeprefix(self.prefix)):
             raise PermissionError("Invalid scoped MCP tool")
         tool = name.removeprefix(self.prefix)
         async with self._session(context, tool) as session:
-            result = await session.call_tool(tool, dict(arguments))
+            if idempotency_key is None:
+                result = await session.call_tool(tool, dict(arguments))
+            else:
+                result = await session.call_tool(tool, dict(arguments), meta={"idempotencyKey": idempotency_key})
         return result.model_dump(by_alias=True, exclude_none=True, mode="json")
