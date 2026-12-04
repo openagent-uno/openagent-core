@@ -8,16 +8,16 @@ import math
 from contextvars import ContextVar
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 from .capabilities import ToolDefinition
 from .contracts import PrincipalRef, canonical_json
 from .inference import InferenceRequest
 from .mcp.scoped_http import ScopedHttpMcpSource
+from .provider_catalog import AuthScheme, provider_headers, trusted_http_url
 
 
 _MAX_BYTES = 1024 * 1024
@@ -184,35 +184,20 @@ def _wire_tools(tools: tuple[ToolDefinition, ...]) -> list[dict]:
 class OpenAIChatTurnProvider:
     """An explicit chat-completions endpoint. Sends store=false with no continuity handles."""
 
-    def __init__(self, endpoint: str, model: str, *, bearer: str = ""):
-        url = urlsplit(endpoint)
-        if url.scheme not in {"https", "http"} or not url.hostname or url.username or url.password or url.query or url.fragment:
-            raise ValueError("A trusted chat completions endpoint is required")
+    def __init__(self, endpoint: str, model: str, *, bearer: str = "", auth_scheme: AuthScheme = "bearer",
+                 on_quota: Callable[[Mapping[str, str]], None] | None = None):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("A model is required")
-        self.endpoint, self.model, self._bearer = endpoint, model, bearer
+        self.endpoint, self.model = trusted_http_url(endpoint), model
+        self._headers = provider_headers(bearer, auth_scheme)
+        self._on_quota = on_quota
 
     async def reply(self, context: EphemeralTurnContext, messages: list[dict],
                     tools: tuple[ToolDefinition, ...]) -> Mapping[str, Any]:
-        import httpx
-
         body = {"model": self.model, "messages": messages, "store": False, "stream": False}
         if tools:
             body["tools"] = _wire_tools(tools)
-        headers = {"Accept-Encoding": "identity"}
-        if self._bearer:
-            headers["Authorization"] = "Bearer " + self._bearer
-        # A fresh client sends no cookie from another step, tenant or turn.
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None) as client:
-            async with client.stream("POST", self.endpoint, headers=headers, json=body) as response:
-                if response.status_code != 200:
-                    raise EphemeralTurnError("provider_request_failed")
-                encoded = bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=65536):
-                    if len(encoded) + len(chunk) > _MAX_BYTES:
-                        raise EphemeralTurnError("provider_response_too_large")
-                    encoded.extend(chunk)
-        data = json.loads(encoded)
+        data = await _request_json(self.endpoint, self._headers, body, self._on_quota)
         choices = data["choices"]
         if len(choices) != 1 or choices[0].get("finish_reason") not in {"stop", "tool_calls"}:
             raise EphemeralTurnError("incomplete_provider_response")
@@ -220,6 +205,92 @@ class OpenAIChatTurnProvider:
         if not isinstance(message, Mapping):
             raise EphemeralTurnError("invalid_provider_message")
         return EphemeralProviderReply(message, usage=data.get("usage"))
+
+
+class AnthropicMessagesTurnProvider:
+    """Stateless native Messages API access with client-side tools."""
+
+    def __init__(self, endpoint: str, model: str, *, api_key: str,
+                 on_quota: Callable[[Mapping[str, str]], None] | None = None):
+        self.endpoint, self.model = trusted_http_url(endpoint), model
+        if not model.strip() or not api_key.strip():
+            raise ValueError("A model and API key are required")
+        self._headers = provider_headers(api_key, "anthropic")
+        self._on_quota = on_quota
+
+    async def reply(self, context: EphemeralTurnContext, messages: list[dict],
+                    tools: tuple[ToolDefinition, ...]) -> EphemeralProviderReply:
+        system: list[str] = []
+        turns: list[dict] = []
+        for item in messages:
+            role, content = item["role"], item.get("content")
+            if role == "system":
+                system.append(content)
+                continue
+            blocks = [{"type": "text", "text": content}] if content else []
+            if role == "assistant":
+                for call in item.get("tool_calls", []):
+                    function = call["function"]
+                    blocks.append({"type": "tool_use", "id": call["id"], "name": function["name"],
+                                   "input": json.loads(function["arguments"])})
+            if role == "tool":
+                role = "user"
+                blocks = [{"type": "tool_result", "tool_use_id": item["tool_call_id"], "content": content}]
+            if turns and turns[-1]["role"] == role:
+                turns[-1]["content"].extend(blocks)
+            else:
+                turns.append({"role": role, "content": blocks})
+        body = {"model": self.model, "messages": turns, "max_tokens": 4096, "stream": False}
+        if system:
+            body["system"] = "\n\n".join(system)
+        if tools:
+            body["tools"] = [{"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
+                             for tool in tools]
+        data = await _request_json(self.endpoint, self._headers, body, self._on_quota)
+        if data.get("stop_reason") not in {"end_turn", "tool_use", "stop_sequence"}:
+            raise EphemeralTurnError("incomplete_provider_response")
+        blocks = data["content"]
+        text = "".join(block["text"] for block in blocks if block["type"] == "text")
+        calls = [{"id": block["id"], "type": "function",
+                  "function": {"name": block["name"], "arguments": json.dumps(block["input"])}}
+                 for block in blocks if block["type"] == "tool_use"]
+        message = {"role": "assistant", "content": text or None}
+        if calls:
+            message["tool_calls"] = calls
+        usage = data.get("usage") or {}
+        counts = {key: usage[value] for key, value in
+                  (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"))
+                  if type(usage.get(value)) is int and usage[value] >= 0}
+        if "prompt_tokens" in counts:
+            counts["prompt_tokens"] += sum(
+                usage[key] for key in ("cache_creation_input_tokens", "cache_read_input_tokens")
+                if type(usage.get(key)) is int and usage[key] >= 0
+            )
+        if len(counts) == 2:
+            counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+        return EphemeralProviderReply(message, usage=counts)
+
+
+async def _request_json(endpoint, headers, body, on_quota):
+    import httpx
+
+    # A fresh client sends no cookie from another step, tenant or turn.
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None) as client:
+        async with client.stream("POST", endpoint, headers={"Accept-Encoding": "identity", **headers},
+                                 json=body) as response:
+            if on_quota:
+                quota = {name: value for name, value in response.headers.items()
+                         if name.startswith(("anthropic-ratelimit-unified-", "x-codex-"))}
+                if quota:
+                    on_quota(MappingProxyType(quota))
+            if response.status_code != 200:
+                raise EphemeralTurnError("provider_request_failed")
+            encoded = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                if len(encoded) + len(chunk) > _MAX_BYTES:
+                    raise EphemeralTurnError("provider_response_too_large")
+                encoded.extend(chunk)
+    return json.loads(encoded)
 
 
 def _prepare_calls(calls: list, definitions: dict[str, ToolDefinition], used_ids: set[str]):
