@@ -31,6 +31,12 @@ The model sees the supplied transcript, allowed definitions and model-visible to
 
 No agent instance, session ID, database, journal, filesystem cache, summary or vault participates in this API. Both HTTP providers start each step without cookies, remote conversation IDs or previous-response handles. `OpenAIChatTurnProvider` uses Chat Completions and sends `store:false`. `AnthropicMessagesTurnProvider` uses the native Messages API and translates tool calls and results inside the turn. The host selects an endpoint with the retention and logging policy it requires. Effect receipts may live in the authorized tool owner's system.
 
+`SubscriptionTurnProvider(service, account_id, model)` uses an exact account
+from an embedded Claude or Codex [subscription service](subscriptions.md).
+The host can supply a one-turn access grant from its own credential store.
+Close the service after the turn. A grant holds no persisted agent history
+or credential copy. Its optional files only coordinate pacing and concurrency.
+
 `EphemeralTurnProvider.reply(context, messages, tools)` returns one assistant chat message. `EphemeralToolPort.discover(context)` returns authorized `ToolDefinition` objects, and `invoke(context, name, arguments, call_key)` returns a JSON-serializable result after verifying current authority. The caller receives final text, the number of dispatched tool calls and `result.usage`. The standard HTTP adapter reports `prompt_tokens`, `completion_tokens` and `total_tokens` from the provider's response. Each result counter is the sum over all model requests in the completed turn. A counter is present only if every response reported a non-negative integer for it. A reported zero is preserved. Custom ports may return their existing assistant message mapping or attach official counters with `EphemeralProviderReply(message, usage=usage)`. Usage stays out of the model transcript and transport logs. There is no run listing or replay API.
 
 The provider adapters accept an optional synchronous `on_quota` observer for quota headers reported on a response. It receives only the provider's quota-header families, including on rate-limit responses. The host owns normalization, storage and admission policy.

@@ -499,6 +499,7 @@ def create_app(settings, *, token_manager=None, metrics_state=None, usage_ledger
     ) -> None:
         """Decide whether ``exc`` is retryable, and how. Re-raises if it is not."""
         if settings.require_completed:
+            _headers_recorder(account)(exc.headers)
             if isinstance(exc, CodexStreamError):
                 raise stream_failure("codex", {"type": "error", "error": exc.body}) from None
             raise upstream_failure("codex", exc.status, json.dumps(exc.body).encode(), exc.headers) from None

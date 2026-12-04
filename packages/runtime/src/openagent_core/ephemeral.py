@@ -11,13 +11,16 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .capabilities import ToolDefinition
 from .contracts import PrincipalRef, canonical_json
 from .inference import InferenceRequest
 from .mcp.scoped_http import ScopedHttpMcpSource
 from .provider_catalog import AuthScheme, provider_headers, trusted_http_url
+
+if TYPE_CHECKING:
+    from .subscriptions.service import SubscriptionService
 
 
 _MAX_BYTES = 1024 * 1024
@@ -181,6 +184,37 @@ def _wire_tools(tools: tuple[ToolDefinition, ...]) -> list[dict]:
     }} for t in tools]
 
 
+def _chat_body(model: str, messages: list[dict], tools: tuple[ToolDefinition, ...]) -> dict:
+    body = {"model": model, "messages": messages, "store": False, "stream": False}
+    if tools:
+        body["tools"] = _wire_tools(tools)
+    return body
+
+
+def _chat_reply(data: dict) -> EphemeralProviderReply:
+    choices = data["choices"]
+    if len(choices) != 1 or choices[0].get("finish_reason") not in {"stop", "tool_calls"}:
+        raise EphemeralTurnError("incomplete_provider_response")
+    message = choices[0]["message"]
+    if not isinstance(message, Mapping):
+        raise EphemeralTurnError("invalid_provider_message")
+    return EphemeralProviderReply(message, usage=data.get("usage"))
+
+
+class SubscriptionTurnProvider:
+    """Run an ephemeral tool round on an exact account of a host-owned service."""
+
+    def __init__(self, service: SubscriptionService, account_id: str, model: str):
+        if not model.strip() or not account_id.strip():
+            raise ValueError("A model and exact subscription account are required")
+        self.service, self.account_id, self.model = service, account_id, model
+
+    async def reply(self, context: EphemeralTurnContext, messages: list[dict],
+                    tools: tuple[ToolDefinition, ...]) -> Mapping[str, Any]:
+        data = await self.service.complete(_chat_body(self.model, messages, tools), account_id=self.account_id)
+        return _chat_reply(data)
+
+
 class OpenAIChatTurnProvider:
     """An explicit chat-completions endpoint. Sends store=false with no continuity handles."""
 
@@ -194,17 +228,9 @@ class OpenAIChatTurnProvider:
 
     async def reply(self, context: EphemeralTurnContext, messages: list[dict],
                     tools: tuple[ToolDefinition, ...]) -> Mapping[str, Any]:
-        body = {"model": self.model, "messages": messages, "store": False, "stream": False}
-        if tools:
-            body["tools"] = _wire_tools(tools)
+        body = _chat_body(self.model, messages, tools)
         data = await _request_json(self.endpoint, self._headers, body, self._on_quota)
-        choices = data["choices"]
-        if len(choices) != 1 or choices[0].get("finish_reason") not in {"stop", "tool_calls"}:
-            raise EphemeralTurnError("incomplete_provider_response")
-        message = choices[0]["message"]
-        if not isinstance(message, Mapping):
-            raise EphemeralTurnError("invalid_provider_message")
-        return EphemeralProviderReply(message, usage=data.get("usage"))
+        return _chat_reply(data)
 
 
 class AnthropicMessagesTurnProvider:

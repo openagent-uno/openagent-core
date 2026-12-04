@@ -6,7 +6,7 @@ Hosts verify state, keep the PKCE verifier private, and authorize each use.
 from __future__ import annotations
 import importlib
 import json
-import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .errors import ERROR_BODY_LIMIT, SubscriptionError, upstream_failure
 
 
@@ -25,7 +25,7 @@ class TokenEndpointError(RuntimeError):
 
 
 def post_token(vendor, endpoint, body):
-    """Shared bounded token transport; only provider-owned URLs reach here."""
+    """Shared bounded token transport for the vendor or an explicit host OAuth client."""
     agent = ('claude-cli/' + importlib.import_module(
         'openagent_core.subscriptions.claude.cc_anthropic').CC_VERSION + ' (external, sdk-cli)'
         if vendor == 'claude' else 'codex_cli_rs/0.149.0')
@@ -61,7 +61,36 @@ def post_token(vendor, endpoint, body):
     return data
 
 
-async def oauth(provider, operation, fields, *, redirect_uri=None, refresh_scope=None):
+def begin_oauth(provider, *, client_id=None, authorize_url=None, redirect_uri=None, scopes=None):
+    """Make a PKCE request for a host that will authorize and consume the state."""
+    if provider not in {'claude', 'codex'}:
+        raise ValueError('Unknown subscription provider')
+    auth = importlib.import_module(f'openagent_core.subscriptions.{provider}.auth')
+    login = auth.begin_login()
+    native = urlsplit(login.authorize_url)
+    params = dict(parse_qsl(native.query))
+    params.update({key: value for key, value in (
+        ('client_id', client_id), ('redirect_uri', redirect_uri), ('scope', scopes),
+    ) if value})
+    endpoint = _https_endpoint(authorize_url) if authorize_url else native
+    return {
+        'state': login.state,
+        'verifier': login.verifier,
+        'authorize_url': urlunsplit(endpoint._replace(query=urlencode(params))),
+        'redirect_uri': params['redirect_uri'],
+    }
+
+
+def _https_endpoint(endpoint):
+    target = urlsplit(endpoint)
+    if (target.scheme != 'https' or not target.hostname or target.username is not None
+            or target.password is not None or target.query or target.fragment):
+        raise ValueError('An HTTPS OAuth endpoint without credentials, query or fragment is required')
+    return target
+
+
+async def oauth(provider, operation, fields, *, redirect_uri=None, refresh_scope=None,
+                client_id=None, token_endpoint=None):
     """Exchange or refresh through the same protocol used by native accounts.
 
     Explicit redirect/scope must match the host's issued authorization request.
@@ -77,13 +106,21 @@ async def oauth(provider, operation, fields, *, redirect_uri=None, refresh_scope
         raise ValueError('Invalid subscription OAuth operation or fields')
     auth = importlib.import_module(f'openagent_core.subscriptions.{provider}.auth')
     from openagent_core.persistence import run_sync
+    options = {}
+    if token_endpoint is not None:
+        _https_endpoint(token_endpoint)
+        options['token_endpoint'] = token_endpoint
+    if client_id is not None:
+        options['client_id'] = client_id
+
     def perform():
         if operation == 'refresh':
-            return auth.refresh_token(fields['refresh_token'], **({'scope': refresh_scope} if refresh_scope is not None else {}))
-        kwargs = {'redirect_uri': redirect_uri} if redirect_uri is not None else {}
+            scope = {'scope': refresh_scope} if refresh_scope is not None else {}
+            return auth.refresh_token(fields['refresh_token'], **options, **scope)
+        redirect = {'redirect_uri': redirect_uri} if redirect_uri is not None else {}
         if provider == 'claude':
-            return auth.exchange_code(fields['code'], fields['verifier'], fields['state'], **kwargs)
-        return auth.exchange_code(fields['code'], fields['verifier'], **kwargs)
+            return auth.exchange_code(fields['code'], fields['verifier'], fields['state'], **options, **redirect)
+        return auth.exchange_code(fields['code'], fields['verifier'], **options, **redirect)
     try:
         result = await run_sync(perform)
         if provider == 'codex' and operation == 'exchange' and not result.get('account_id'):
