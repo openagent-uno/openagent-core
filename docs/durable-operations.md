@@ -62,8 +62,9 @@ the segment's ordinary run acceptance. Segment IDs and keys are deterministic.
 An interrupted initial segment that had not started its first checkpoint can
 recover under the same logical origin. The existing staged-operation checks
 protect completed steps and uncertain external effects. Only a read or a tool
-declared idempotent may replay its uncompleted intent. A failed segment ends
-the operation. An uncertain non-idempotent effect requires reconciliation.
+declared idempotent may replay its uncompleted intent. A failed segment stops automatic continuation. From Core 1.1.2, an explicit
+authenticated recovery can admit one safe next segment under the same logical
+origin; it does not silently retry a failed operation. An uncertain non-idempotent effect requires reconciliation.
 
 The lifetime is bounded to two days, each segment to six hours, and the chain
 to eight segments. Receipt waits retain their own step deadline and poll limit.
@@ -225,3 +226,49 @@ behavior. See the unreleased qualification in
 [the durable admission evidence](evidence/durable-admission-2026-12-06.md).
 
 At expiry, POST `/api/v1/runs/{id}/cancel-unadmitted` with `{"session_id":"..."}`. Its transaction returns either a reservation blocking future execution or the run that already won admission, including running and successful results. To withdraw an active or future run, use the regular cancellation endpoint with the verified session. Reconcile ambiguous responses under the same UUID. A terminal executor failure after readiness becomes unavailable is still a result of the original admitted run. Automatic retries of that executor could repeat model charges or tools. Services that need to accept work while offline must provide durable admission and scheduling themselves or select a versioned staged operation with its own replay semantics.
+
+## Explicit recovery of a failed durable operation (1.1.2)
+
+Use `await runner.resume(origin_run_id, interactive_context, idempotency_key=key)`
+or `POST /api/v1/runs/{origin_run_id}/resume` with exactly
+`{"session_id":"session-a","idempotency_key":"recovery-a"}`. The host context
+resolver receives action `operation.continue`, the exact origin and session.
+HTTP 202 returns the ordinary logical `DurableRunRecord`, with the same
+`run_id` and `origin_run_id`, `Location` pointing to that same status resource,
+and `Cache-Control: no-store`. The Python SDK exposes
+`await client.resume(run_id, session_id, idempotency_key)`; TypeScript exposes
+`await client.resume(runId, sessionId, idempotencyKey, signal?)`.
+
+The caller must be interactive and match the original author, initiator,
+authority, agent, session, audience, scopes and parent. Both current interactive
+policy and the original captured delegation must still authorize
+`operation.continue`. The runner reconstructs the canonical accepted checkpoint
+and requires its next stage to match the recorded intent and existing safe-replay
+rules. An unconfirmed non-idempotent effect remains forbidden. A complete
+checkpoint can finish without replaying completed stages. The original definition
+version, input, attachments, model, delegation, expiry, segment duration and
+maximum segment count are unchanged. Recovery uses the next deterministic
+physical segment, consumes that original segment allowance, and captures no grant.
+
+SQLite and PostgreSQL atomically persist one immutable recovery ticket per failed
+source segment. A retry under the same key and identity returns that accepted
+logical operation; another key cannot fork it. Cancellation, revocation, expiry,
+segment exhaustion and admission of the next segment are checked transactionally.
+A cancelled logical operation cannot be rearmed, including cancellation requested
+after failure but before any recovery ticket exists. The failed physical receipt
+and its events remain intact. A fresh cancelled or revoked state wins over a
+pending ticket; continuation rechecks the original delegation before execution.
+
+On a lost response, network failure or 5xx, the SDK raises
+`AcceptanceUncertain` for the **same** origin. Reconcile its GET status or retry
+the identical recovery key. There is no automatic SDK replay and no replacement
+chat request. Validation errors are 400, unauthorized or unsafe recovery is 403,
+and conflicting keys or atomic segment claims are 409. This endpoint is separate
+from `OperationHandoff`; it does not relax the legacy handoff contract.
+
+Upgrade SQLite or explicitly migrate PostgreSQL before switching the runtime
+cohort. Drain the old writer when activating recovery. An older runner does not
+understand pending recovery tickets: do not mix old and new writers for the same
+agent after first use, or roll back while a ticket exists. Rollback qualification
+before use must verify that the recovery-ticket table is empty. This is separate
+from read compatibility of historical runs and unchanged failed receipts.

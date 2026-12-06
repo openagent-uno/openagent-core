@@ -1,10 +1,94 @@
 """Transactional origin and segment bookkeeping for OpenAgent's durable runner."""
 
+import math
+from uuid import NAMESPACE_URL, uuid5
+
 from openagent_core.contracts import IdempotencyConflict, RunEvent, canonical_json
 from openagent_core.operations import CHECKPOINT_EVENTS, STARTED
 
+RESUME_FIELDS = ("origin_run_id", "source_run_id", "idempotency_key", "fingerprint",
+                 "next_run_id", "segment", "state", "created_at")
+
+
+def _resume_snapshot(row):
+    return {key: row[key] for key in RESUME_FIELDS} if row is not None else None
+
 
 class Operations:
+    async def operation_resume(self, origin_run_id, key):
+        async with self._db() as db:
+            row = await (await db.execute("""SELECT * FROM operation_resumes
+                WHERE agent=%s AND origin_run_id=%s AND idempotency_key=%s""",
+                (self.agent_id, origin_run_id, key))).fetchone()
+        return _resume_snapshot(row)
+
+    async def _pending_operation_resume(self, db, origin_run_id, source_run_id):
+        return await (await db.execute("""SELECT t.* FROM operation_resumes t
+            JOIN operations d ON d.agent=t.agent AND d.origin_run_id=t.origin_run_id
+            JOIN runs r ON r.agent=t.agent AND r.id=t.source_run_id AND r.tenant=t.tenant
+            WHERE t.agent=%s AND t.origin_run_id=%s AND t.source_run_id=%s AND t.state='pending'
+            AND d.state='active' AND d.current_run_id=t.source_run_id AND d.segment=t.segment-1
+            AND r.status='failed' AND NOT r.cancel_requested""",
+            (self.agent_id, origin_run_id, source_run_id))).fetchone()
+
+    async def pending_operation_resume(self, origin_run_id, source_run_id):
+        async with self._db() as db:
+            row = await self._pending_operation_resume(db, origin_run_id, source_run_id)
+        return _resume_snapshot(row)
+
+    async def request_operation_resume(self, origin_run_id, source_run_id, key, fingerprint, *, now):
+        if (any(not isinstance(v, str) or not v for v in (origin_run_id, source_run_id, key, fingerprint))
+                or isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now)):
+            raise ValueError("Invalid operation recovery request")
+        async with self._db() as db:
+            await self._fence(db)
+            # Share initial-admission capacity serialization, then lock this origin.
+            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,3))",
+                             (str((self.schema, self.agent_id)),))
+            existing = await (await db.execute("""SELECT * FROM operation_resumes
+                WHERE agent=%s AND origin_run_id=%s AND idempotency_key=%s""",
+                (self.agent_id, origin_run_id, key))).fetchone()
+            if existing is not None:
+                if existing["fingerprint"] != fingerprint:
+                    raise IdempotencyConflict("Operation recovery request changed")
+                return _resume_snapshot(existing)
+            op = await (await db.execute("""SELECT * FROM operations
+                WHERE agent=%s AND origin_run_id=%s FOR UPDATE""",
+                (self.agent_id, origin_run_id))).fetchone()
+            source = await self._run(db, source_run_id)
+            origin = await self._run(db, origin_run_id)
+            descriptor = source["request"].get("continuation") or {}
+            competing = await (await db.execute("""SELECT 1 FROM operation_resumes
+                WHERE agent=%s AND origin_run_id=%s AND source_run_id=%s""",
+                (self.agent_id, origin_run_id, source_run_id))).fetchone()
+            if (op is None or op["current_run_id"] != source_run_id
+                    or op["state"] not in {"failed", "active"} or source["status"] != "failed"
+                    or source["cancel_requested"] or source["tenant"] != origin["tenant"]
+                    or descriptor.get("origin_run_id") != origin_run_id
+                    or descriptor.get("segment") != op["segment"]
+                    or descriptor.get("expires_at", 0) <= now
+                    or op["segment"] + 1 >= descriptor.get("max_segments", 0) or competing):
+                raise IdempotencyConflict("Operation segment is not recoverable")
+            if op["state"] != "active":
+                count = await (await db.execute("SELECT count(*) AS n FROM operations WHERE agent=%s AND state='active'",
+                                               (self.agent_id,))).fetchone()
+                if count["n"] >= 100:
+                    raise ValueError("Durable operation admission limit exceeded")
+            segment = op["segment"] + 1
+            next_run_id = str(uuid5(NAMESPACE_URL, f"openagent-operation:{origin_run_id}:{segment}"))
+            row = await (await db.execute("""INSERT INTO operation_resumes
+                (agent,tenant,origin_run_id,source_run_id,idempotency_key,fingerprint,next_run_id,segment,state,created_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'pending',%s) RETURNING *""",
+                (self.agent_id, source["tenant"], origin_run_id, source_run_id, key, fingerprint,
+                 next_run_id, segment, float(now)))).fetchone()
+            await db.execute("UPDATE operations SET state='active',due_at=0 WHERE agent=%s AND origin_run_id=%s",
+                             (self.agent_id, origin_run_id))
+            await self._event(db, origin_run_id, "run.operation.resume_requested",
+                              {"source_run_id": source_run_id, "next_run_id": next_run_id, "segment": segment})
+            await self._notices.publish(db, "operations", self.agent_id)
+            await self._notices.publish(db, "run", origin_run_id)
+            return _resume_snapshot(row)
+
     async def _admit_segment(self, db, request, context, snapshot, reserved):
         descriptor = request.continuation
         if not context.deferred or not context.delegation_id:
@@ -80,8 +164,11 @@ class Operations:
             "checkpoint_origin_run_id",
         )
         prior = old.get("continuation") or {}
+        ticket = await self._pending_operation_resume(db, origin, descriptor.previous_run_id)
+        recovering = bool(previous["status"] == "failed" and ticket is not None
+                          and ticket["next_run_id"] == request.run_id and ticket["segment"] == descriptor.segment)
         if (
-            previous["status"] not in {"timed_out", "interrupted"}
+            previous["status"] not in {"timed_out", "interrupted"} and not recovering
             or previous["session_id"] != request.session_id
             or prior.get("segment") != descriptor.segment - 1
             or old["input"] != request.input
@@ -105,6 +192,13 @@ class Operations:
         )
         if not cur.rowcount:
             raise IdempotencyConflict("Operation continuation is no longer active")
+        if recovering:
+            consumed = await db.execute("""UPDATE operation_resumes SET state='admitted'
+                WHERE agent=%s AND origin_run_id=%s AND source_run_id=%s AND next_run_id=%s
+                AND segment=%s AND state='pending'""",
+                (self.agent_id, origin, descriptor.previous_run_id, request.run_id, descriptor.segment))
+            if not consumed.rowcount:
+                raise IdempotencyConflict("Operation recovery request is no longer pending")
 
     async def _guard_checkpoint(self, db, ident):
         await db.execute(
@@ -210,9 +304,18 @@ class Operations:
         }:
             raise ValueError("Unsupported operation outcome")
         async with self._db() as db:
+            current = await (await db.execute("""SELECT current_run_id,state FROM operations
+                WHERE agent=%s AND origin_run_id=%s FOR UPDATE""", (self.agent_id, ident))).fetchone()
+            if current is None:
+                return
+            if state == "failed" and await self._pending_operation_resume(db, ident, current["current_run_id"]) is not None:
+                return
+            eligible = {"active", "failed"} if state in {"cancelled", "expired", "exhausted", "revoked"} else {"active"}
+            if current["state"] not in eligible:
+                return
             cur = await db.execute(
                 """UPDATE operations SET state=%s WHERE agent=%s AND origin_run_id=%s
-                AND state='active' RETURNING current_run_id""",
+                RETURNING current_run_id""",
                 (state, self.agent_id, ident),
             )
             op = await cur.fetchone()

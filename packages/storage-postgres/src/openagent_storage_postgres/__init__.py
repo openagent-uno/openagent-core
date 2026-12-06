@@ -113,6 +113,8 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                     ("openagent:" + self.schema,),
                 )
+                from .operation_resume_migration import require_operation_resume_migration
+                await require_operation_resume_migration(db, self.schema)
                 await db.execute(
                     sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema))
                 )

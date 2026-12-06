@@ -364,6 +364,22 @@ class RuntimeCandidate(unittest.IsolatedAsyncioTestCase):
             self.build()
         self.assertIsNone(self.pg.execute("SELECT to_regnamespace(%s)", (self.schema,)).fetchone()[0])
 
+    async def test_recovery_ticket_is_archived_but_rejected_before_candidate_writes(self):
+        from openagent_core.durable_operations import OperationContinuation, OperationRunRequest
+        descriptor = OperationContinuation("op", "inspect", 1, 2000000000, 10, 2)
+        await self.store.accept(OperationRunRequest("op", "thread", "op", "task", continuation=descriptor),
+                                replace(self.ctx, deferred=True, delegation_id="captured"))
+        await self.store.transition("op", "failed")
+        await self.store.stop_durable_operation("op", "failed")
+        await self.store.request_operation_resume("op", "op", "resume", "caller", now=1900000000)
+        await self.seal()
+        report = self.stage.transfer_history(self.snapshot, "state.sqlite", "notes", expected_tenant="tenant",
+            dsn=self.dsn, schema=self.stage_schema, verify_only=True, require_git_history=False)
+        self.assertEqual(report["verified_rows"]["durable_operation_resumes"], 1)
+        with self.assertRaisesRegex(self.stage.StageMismatch, "Recovery tickets"):
+            self.build()
+        self.assertIsNone(self.pg.execute("SELECT to_regnamespace(%s)", (self.schema,)).fetchone()[0])
+
     async def test_rejects_modified_request_without_partial_candidate(self):
         with sqlite3.connect(self.path) as db:
             db.execute("UPDATE session_runs SET input_json='\"another question\"'")

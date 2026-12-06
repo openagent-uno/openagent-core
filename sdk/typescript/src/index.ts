@@ -138,6 +138,16 @@ export class RunClient extends HttpClient {
       throw new AcceptanceUncertain(snapshot.run_id, {cause});
     }
   }
+  /** Recover the same logical operation; retain this key on an uncertain response. */
+  async resume(runId: string, sessionId: string, idempotencyKey: string, signal?: AbortSignal): Promise<RunRecord> {
+    try {
+      return await this.request("POST", "/" + encodeURIComponent(runId) + "/resume",
+        {session_id: sessionId, idempotency_key: idempotencyKey}, signal);
+    } catch (cause) {
+      if (cause instanceof RunHTTPError && cause.status < 500) throw cause;
+      throw new AcceptanceUncertain(runId, {cause});
+    }
+  }
   cancelUnadmitted(runId: string, sessionId: string, signal?: AbortSignal): Promise<RunRecord> {
     return this.request("POST", "/" + encodeURIComponent(runId) + "/cancel-unadmitted", {session_id: sessionId}, signal);
   }

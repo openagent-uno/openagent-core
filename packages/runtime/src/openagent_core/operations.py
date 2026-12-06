@@ -354,6 +354,7 @@ async def _execute_step(runtime, inference, step):
 
 
 async def _execute_step_once(runtime, inference, step):
+    from .capabilities import TransientToolTransportError, _repeatable_read_probe
     async with asyncio.timeout(step.timeout_seconds):
         if isinstance(step, ToolStep):
             return await _call(runtime, step)
@@ -361,7 +362,17 @@ async def _execute_step_once(runtime, inference, step):
             return await _complete(runtime, inference, step)
         poll_limit = _MAX_EXTENDED_POLLS if step.timeout_seconds > _MAX_STEP_SECONDS else _MAX_POLLS
         for _ in range(poll_limit):
-            result = await _call(runtime, step)
+            token = _repeatable_read_probe.set(True)
+            try:
+                try:
+                    result = await _call(runtime, step)
+                except TransientToolTransportError:
+                    # The registered wait is a repeatable read; neither this
+                    # retry nor a new connection extends its original deadline.
+                    await asyncio.sleep(step.interval_seconds)
+                    continue
+            finally:
+                _repeatable_read_probe.reset(token)
             decision = step.until(copy.deepcopy(result))
             if type(decision) is not bool:
                 raise OperationError('A wait predicate must return a boolean')

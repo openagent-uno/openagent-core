@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.1.2 source candidate](releases/v1.1.2.md) adds [explicit failed-operation recovery](durable-operations.md#explicit-recovery-of-a-failed-durable-operation-112) and [bounded transient wait transport recovery](staged-operations.md#transient-failures-of-a-read-only-wait-112). Publication and installed-cohort qualification are separate release gates.
+
 [Core 1.1.0](releases/v1.1.0.md) is the stable embedding release.
 [Embedding beta 193](releases/v1.1.0-beta.193.md) qualifies the remote controller and private files on Windows.
 

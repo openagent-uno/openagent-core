@@ -6,11 +6,12 @@ from dataclasses import dataclass, replace
 import math
 import logging
 import time
-from typing import Protocol
+from types import MappingProxyType
+from typing import Any, Mapping, Protocol
 from uuid import NAMESPACE_URL, uuid5
 
 from .contracts import ExecutionContext, ResourceRef, RunEvent, RunEventPage, RunFinalAnswer, RunRecord, RunRequest
-from .operations import STARTED, OperationError, OperationInvocation, StagedOperation, _digest, _resume, resolve_operation, run_operation
+from .operations import STARTED, OperationError, OperationInvocation, StagedOperation, OperationState, CompleteOperation, ToolStep, WaitStep, CompletionStep, _digest, _resume, _safe_to_retry, _step_digest, resolve_operation, run_operation
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +98,25 @@ class OperationDelegation(Protocol):
                       operation_version: int, input_digest: str, expires_at: float,
                       handoff_run_id: str | None = None) -> OperationGrant:
         """Capture an idempotent durable grant under the current interactive authority."""
+        ...
+
+
+class DurableOperationResumeStore(Protocol):
+    """Optional atomic recovery port; records contain IDs, state and a digest only."""
+
+    async def operation_resume(self, origin_run_id: str, idempotency_key: str) -> Mapping[str, Any] | None: ...
+
+    async def pending_operation_resume(self, origin_run_id: str, source_run_id: str) -> Mapping[str, Any] | None: ...
+
+    async def request_operation_resume(self, origin_run_id: str, source_run_id: str,
+                                       idempotency_key: str, fingerprint: str, *, now: float) -> Mapping[str, Any]:
+        """Rearm exactly one failed segment, within its unchanged original budget.
+
+        Exact origin/key/fingerprint replay returns its immutable ticket. A
+        competing key for the same source, cancellation, revocation, expiry or
+        exhausted segment limit cannot admit a new segment. Admission consumes
+        a pending ticket in the same transaction as the original segment CAS.
+        """
         ...
 
 
@@ -294,6 +314,98 @@ class DurableOperationRunner:
                                           request.model_ref, continuation=descriptor)
             return await self.runtime.execute_operation(segment, delegated, self._executor)
 
+    async def resume(self, run_id, context, *, idempotency_key):
+        """Authorize one new segment of the same failed logical operation.
+
+        This never grants a new lifetime or delegation and never rewrites a
+        failed physical receipt. Reconcile an uncertain response with the exact
+        same key; a competing key cannot claim the same source checkpoint.
+        """
+        if (context.deferred or context.delegation_id or not isinstance(idempotency_key, str)
+                or not idempotency_key or len(idempotency_key) > 300):
+            raise PermissionError('Failed operation recovery requires its interactive authority')
+        store = self.runtime.services.store
+        if any(not callable(getattr(store, name, None)) for name in (
+                'operation_resume', 'pending_operation_resume', 'request_operation_resume')):
+            raise ValueError('This store does not support failed operation recovery')
+        async with self._lock:
+            row = await store.durable_operation(run_id)
+            if row is None or row['origin_run_id'] != run_id:
+                raise PermissionError('Recovery requires the exact logical operation origin')
+            accepted = await self.runtime.accepted_request(run_id, context)
+            restored = self._context(accepted, self.runtime.settings.agent_id)
+            fields = ('author', 'initiator', 'authority', 'session_id', 'agent_id', 'audience', 'scopes', 'parent_run_id')
+            if any(getattr(context, key) != getattr(restored, key) for key in fields):
+                raise PermissionError('The operation belongs to another interactive authority')
+            session = ResourceRef('session', context.tenant_id, context.session_id)
+            await self.runtime.authorize(context, 'operation.continue', session, audience=context.audience)
+            await self._authorize_recovery_delegation(run_id, restored, session)
+            fingerprint = _digest(['failed-operation-resume', run_id, idempotency_key,
+                                   {key: context.snapshot()[key] for key in fields}])
+            previous = await store.operation_resume(run_id, idempotency_key)
+            if previous is not None:
+                from .contracts import IdempotencyConflict
+                if previous['fingerprint'] != fingerprint:
+                    raise IdempotencyConflict('Recovery key belongs to another authority')
+                return await self.get_run(run_id, context)
+            current = await self.runtime.get_run(row['current_run_id'], context)
+            if row['state'] not in {'active', 'failed'} or current.status != 'failed' or current.cancel_requested:
+                raise PermissionError('Only a non-cancelled failed operation can be recovered')
+            source = await self.runtime.accepted_request(current.run_id, context)
+            descriptor = source.request.continuation
+            remaining = descriptor.expires_at - self.now()
+            if remaining <= 0 or row['segment'] + 1 >= descriptor.max_segments:
+                raise PermissionError('The original operation continuation budget expired')
+            operation = self.definition(descriptor)
+            delegated = self._context(source, self.runtime.settings.agent_id)
+            await self._authorize_recovery_delegation(run_id, delegated, session)
+            selected = await resolve_operation(self.resolve_operation, source.request, delegated)
+            if selected is None or selected.name != operation.name or selected.resume_run_id != descriptor.handoff_run_id:
+                raise PermissionError('The original operation selection changed')
+            next_request = self._next_request(row, source, remaining)
+            origin, inputs, started, results, result_ids = await _resume(
+                self.runtime, store, next_request, delegated, operation,
+                OperationInvocation(operation.name, inputs=selected.inputs, resume_run_id=current.run_id),
+                self.resolve_operation)
+            state = OperationState(origin, next_request.run_id, next_request.session_id,
+                                   MappingProxyType(inputs), MappingProxyType(results), MappingProxyType(result_ids))
+            step = operation.next_step(state)
+            unfinished = set(started) - set(results)
+            if isinstance(step, CompleteOperation):
+                if unfinished:
+                    raise PermissionError('A failed intent cannot be skipped to declare completion')
+            elif not isinstance(step, (ToolStep, WaitStep, CompletionStep)) or step.key in results:
+                raise PermissionError('The failed checkpoint no longer selects a valid next stage')
+            elif unfinished and (unfinished != {step.key} or not _safe_to_retry(step)
+                                or _step_digest(step) != started[step.key]):
+                raise PermissionError('The failed checkpoint contains an unconfirmed non-repeatable effect')
+            # Authorization is checked again after definition/checkpoint reads;
+            # the store atomically fences cancel, competing requests and limits.
+            await self.runtime.authorize(context, 'operation.continue', session, audience=context.audience)
+            await self._authorize_recovery_delegation(run_id, delegated, session)
+            await store.request_operation_resume(run_id, current.run_id, idempotency_key, fingerprint, now=self.now())
+            return await self.get_run(run_id, context)
+
+    async def _authorize_recovery_delegation(self, origin, context, session):
+        try:
+            await self.runtime.authorize(context, 'operation.continue', session, audience=context.audience)
+        except PermissionError:
+            # Like automatic continuation, a confirmed rejection of the
+            # original delegated authority permanently closes this operation.
+            # Interactive caller denial alone must never revoke another run.
+            await self.runtime.services.store.stop_durable_operation(origin, 'revoked')
+            raise
+
+    @staticmethod
+    def _next_request(row, accepted, remaining):
+        descriptor = accepted.request.continuation
+        segment = row['segment'] + 1
+        next_id = str(uuid5(NAMESPACE_URL, f'openagent-operation:{row["origin_run_id"]}:{segment}'))
+        return replace(accepted.request, run_id=next_id,
+                       idempotency_key=f'operation:{row["origin_run_id"]}:{segment}',
+                       deadline_seconds=min(descriptor.segment_seconds, remaining),
+                       continuation=replace(descriptor, segment=segment, previous_run_id=row['current_run_id']))
+
     async def get_run(self, run_id, context):
         original = await self.runtime.get_run(run_id, context)
         row = await self.runtime.services.store.durable_operation(run_id)
@@ -301,6 +413,18 @@ class DurableOperationRunner:
             return original
         current = await self.runtime.get_run(row['current_run_id'], context)
         state = current.status
+        pending = getattr(self.runtime.services.store, 'pending_operation_resume', None)
+        if row['state'] == 'active' and state == 'failed' and pending is not None:
+            recovery = await pending(row['origin_run_id'], current.run_id)
+            if recovery is None:
+                # A different writer may have consumed the ticket between the
+                # row and receipt reads. Never expose the old terminal segment
+                # as the logical result after that atomic continuation.
+                latest = await self.runtime.services.store.durable_operation(run_id)
+                if latest != row:
+                    return await self.get_run(run_id, context)
+            elif recovery:
+                state = 'running'
         if row['state'] == 'active' and state in {'timed_out', 'interrupted'}:
             state = 'running'
         elif row['state'] == 'cancelled':
@@ -332,7 +456,7 @@ class DurableOperationRunner:
         async with self._lock:
             row = await self.runtime.services.store.durable_operation(run_id)
             current = await self.runtime.get_run(row['current_run_id'], context)
-            if current.terminal and current.status not in {'timed_out', 'interrupted'}:
+            if current.terminal and current.status not in {'timed_out', 'interrupted', 'failed'}:
                 return await self.get_run(row['origin_run_id'], context)
             await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], 'cancelled')
             await self.runtime.cancel(row['current_run_id'], context)
@@ -396,7 +520,10 @@ class DurableOperationRunner:
                 current = await self.runtime.services.store.get(row['current_run_id'])
                 if current is None or not current.terminal:
                     continue
-                if current.status not in {'timed_out', 'interrupted'}:
+                pending = getattr(store, 'pending_operation_resume', None)
+                resumed_failure = (current.status == 'failed' and pending is not None
+                                   and await pending(row['origin_run_id'], current.run_id))
+                if current.status not in {'timed_out', 'interrupted'} and not resumed_failure:
                     await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], current.status)
                     continue
                 accepted = await self.runtime.services.store.accepted_request(current.run_id)
@@ -409,15 +536,13 @@ class DurableOperationRunner:
                 if (isinstance(current.output, dict) and current.output.get('reason') == 'operation_pending'
                         and self.now() < row['segment_finished_at_ms'] / 1000 + current.output['retry_after_seconds']):
                     continue
-                segment = row['segment'] + 1
-                next_id = str(uuid5(NAMESPACE_URL, f'openagent-operation:{row["origin_run_id"]}:{segment}'))
-                request = replace(accepted.request, run_id=next_id,
-                                  idempotency_key=f'operation:{row["origin_run_id"]}:{segment}',
-                                  deadline_seconds=min(descriptor.segment_seconds, remaining),
-                                  continuation=replace(descriptor, segment=segment, previous_run_id=current.run_id))
+                request = self._next_request(row, accepted, remaining)
                 context = self._context(accepted, self.runtime.settings.agent_id)
                 try:
                     self.definition(descriptor)
+                    if resumed_failure:
+                        await self.runtime.authorize(context, 'operation.continue',
+                            ResourceRef('session', context.tenant_id, context.session_id), audience=context.audience)
                     await self.runtime.execute_operation(request, context, self._executor)
                 except PermissionError:
                     await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], 'revoked')

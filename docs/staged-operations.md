@@ -123,3 +123,24 @@ continuation automatically or restore expired execution authority. A host that
 needs unattended continuation after restart can opt into the
 [durable operation runner](durable-operations.md), which captures and revalidates
 an explicit delegation before continuing execution.
+
+## Transient failures of a read-only wait (1.1.2)
+
+A registered `WaitStep` asserts that its exact tool and fixed arguments are a
+repeatable read. Core retries `TransientToolTransportError` inside the existing
+wait loop, poll bound and `asyncio.timeout`; a network retry does not reset that
+timeout. Segment continuation retains its existing independent policy and total
+operation lifetime. No new cross-segment wait deadline is introduced.
+
+`ScopedHttpMcpSource` emits that sanitized type only for known transient network
+exceptions or HTTP 408, 429, 502, 503 and 504. Exception groups qualify only when
+every leaf is a known transient transport error. Authorization, cancellation,
+permanent HTTP/protocol errors and mixed groups are not retried. Every poll
+performs normal current authorization, grant resolution and exact binding checks.
+A tool with declared trusted effects cannot be invoked as a wait probe.
+
+An empty effects list alone grants no retry permission: only the trusted wait
+execution scope can record a transient tool failure as `effects: none` and
+`retry_allowed: true`. Outside that scope, including an ordinary write, a lost
+transport response retains `effects: unknown` and `retry_allowed: false`.
+The runtime never automatically retries an uncertain write.

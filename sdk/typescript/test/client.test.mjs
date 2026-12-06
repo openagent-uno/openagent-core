@@ -55,3 +55,30 @@ test('a matching deferred-admission receipt exposes the retry interval; other 50
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+
+test('failed-operation resume keeps the logical origin and key; uncertain acceptance is not replayed', async () => {
+  const bodies = [];
+  const record = {run_id:'origin-a',origin_run_id:'origin-a',segment_run_id:'segment-a',segment:1,
+    session_id:'session-a',tenant_id:'tenant-a',status:'running',request_digest:'digest-a',output:null,cancel_requested:false};
+  const server = createServer(async (request, response) => {
+    assert.equal(request.method, 'POST');
+    assert.equal(request.url, '/api/v1/runs/origin-a/resume');
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    bodies.push(JSON.parse(body));
+    if (bodies.length === 1) { request.socket.destroy(); return; }
+    response.setHeader('Content-Type','application/json');
+    response.end(JSON.stringify(record));
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  try {
+    const client = new RunClient(`http://127.0.0.1:${server.address().port}`, () => ({}));
+    await assert.rejects(() => client.resume('origin-a','session-a','recovery-a'),
+      error => error instanceof AcceptanceUncertain && error.runId === 'origin-a');
+    assert.equal(bodies.length,1);
+    assert.deepEqual(await client.resume('origin-a','session-a','recovery-a'), record);
+    assert.deepEqual(bodies,[{session_id:'session-a',idempotency_key:'recovery-a'},
+      {session_id:'session-a',idempotency_key:'recovery-a'}]);
+  } finally { await new Promise(resolve=>server.close(resolve)); }
+});

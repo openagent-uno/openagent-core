@@ -98,6 +98,22 @@ def create_app(runtime, resolve_context, *, resolve_attachments=None, manage_lif
             return web.json_response(asdict(await runs.final_answer(run_id,context)),
                                      headers={'Cache-Control':'no-store'})
 
+    async def resume(request):
+        run_id = _id(request.match_info['run_id'])
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {'session_id', 'idempotency_key'}:
+            raise ValueError('Recovery requires a session and stable idempotency key')
+        session, key = _id(body['session_id']), _id(body['idempotency_key'])
+        recover = getattr(durable_operations, 'resume', None)
+        if not callable(recover):
+            raise ValueError('This host does not expose durable operation recovery')
+        async with resolve_context(request, 'operation.continue', run_id, session) as context:
+            if context.session_id != session:
+                raise PermissionError('Session mismatch')
+            record = await recover(run_id, context, idempotency_key=key)
+            return web.json_response(asdict(record), status=202, headers={'Cache-Control': 'no-store',
+                                      'Location': prefix + '/' + run_id})
+
     async def cancel(request):
         run_id=_id(request.match_info['run_id'])
         body = await request.json() if request.can_read_body else {}
@@ -132,6 +148,7 @@ def create_app(runtime, resolve_context, *, resolve_attachments=None, manage_lif
     app.add_routes([web.post(prefix,submit),web.get(prefix+'/{run_id}',read),
         web.get(prefix+'/{run_id}/events',events),web.get(prefix+'/{run_id}/final-answer',final_answer),
         web.post(prefix+'/{run_id}/cancel',cancel),
+        web.post(prefix+'/{run_id}/resume',resume),
         web.post(prefix+'/{run_id}/cancel-unadmitted',cancel_unadmitted),
         web.get(prefix+'/{run_id}/children',children)])
     if resolve_artifact_context is not None:

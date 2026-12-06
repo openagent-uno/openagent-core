@@ -56,6 +56,15 @@ UPDATE operations d SET due_at=0 FROM runs r WHERE d.agent=r.agent AND d.current
 CREATE TABLE IF NOT EXISTS handoffs (
     agent text NOT NULL, source_id text NOT NULL, origin_run_id text NOT NULL, PRIMARY KEY(agent,source_id),
     FOREIGN KEY(agent,origin_run_id) REFERENCES operations(agent,origin_run_id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS operation_resumes (
+    agent text NOT NULL, tenant text NOT NULL, origin_run_id text NOT NULL,
+    source_run_id text NOT NULL, idempotency_key text NOT NULL, fingerprint text NOT NULL,
+    next_run_id text NOT NULL, segment integer NOT NULL,
+    state text NOT NULL CHECK(state IN ('pending','admitted')), created_at double precision NOT NULL,
+    PRIMARY KEY(agent,origin_run_id,idempotency_key), UNIQUE(agent,origin_run_id,source_run_id),
+    UNIQUE(agent,next_run_id),
+    FOREIGN KEY(agent,origin_run_id) REFERENCES operations(agent,origin_run_id) ON DELETE CASCADE,
+    FOREIGN KEY(agent,source_run_id) REFERENCES runs(agent,id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS operation_segments ON runs(agent,((request->'continuation')->>'origin_run_id'))
     WHERE request ? 'continuation';
 CREATE UNIQUE INDEX IF NOT EXISTS checkpoint_starts ON events(agent,run_id) WHERE kind='run.operation.started';

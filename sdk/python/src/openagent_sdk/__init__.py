@@ -143,6 +143,19 @@ class RunClient(_HTTPClient):
     async def final_answer(self,run_id: str) -> RunFinalAnswer:
         return RunFinalAnswer(**await self._request('GET','/'+quote(run_id,safe='')+'/final-answer'))
 
+    async def resume(self, run_id: str, session_id: str, idempotency_key: str) -> RunRecord:
+        """Recover the same logical operation. Reconcile using the same key on uncertainty."""
+        try:
+            result = await self._request('POST', '/' + quote(run_id, safe='') + '/resume',
+                                         {'session_id': session_id, 'idempotency_key': idempotency_key})
+        except RunHTTPError as exc:
+            if exc.status >= 500:
+                raise AcceptanceUncertain(run_id) from exc
+            raise
+        except (URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError) as exc:
+            raise AcceptanceUncertain(run_id) from exc
+        return _record(result)
+
     async def cancel(self,run_id: str, *, session_id: str | None = None) -> RunRecord:
         body = {"session_id": session_id} if session_id is not None else None
         return _record(await self._request('POST','/'+quote(run_id,safe='')+'/cancel',body))
