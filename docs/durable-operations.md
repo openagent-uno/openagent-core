@@ -76,6 +76,13 @@ to belong to the runtime run ledger. Session deletion cascades to its cursor.
 the runtime leaves work interrupted for authorized recovery. It does not mark
 it cancelled. An operation cancellation is persisted before stopping the current
 segment, and prevents a later restart from creating another segment.
+
+The interactive request's `deadline_seconds` is retained as
+`OperationContinuation.requested_deadline_seconds` for exact request comparison.
+It does not replace the host's `DurableOperationPolicy`: the initial physical
+segment, like later segments, uses the bounded segment duration and captured
+grant expiry. Hosts must choose that policy explicitly when its defaults
+(a six-hour segment and one-day lifetime) exceed their intended execution budget.
 From beta125, the logical stop and the current segment's cancellation intent
 are persisted in the same transaction. Once authorized cancellation begins,
 Core drains that critical section and stops the local segment even if the
@@ -187,5 +194,34 @@ production acceptance.
 A service with a durable request queue can call `Runtime.submit(request, context, defer_unready=True)` or send `admission_policy: "defer-unready"` with its authenticated HTTP submission. Bind a `RunAdmissionReadiness` in the runtime's service registry. Its asynchronous `retry_after(request, context)` returns `None` or an integer delay in seconds from 1 through 3600. It must only check a prerequisite, perform bounded I/O and avoid model calls, tools and user content publication. Core checks submit authority first, limits concurrent probes separately from execution and durable writes, and bounds each probe to ten seconds. A missing binding delays new opted-in work. The executor can call `deferred_admission_requested(request.run_id)` to select its already-checked route. Requests without the option follow the existing execution path.
 
 HTTP 503 with the exact error `run_admission_pending`, integer `retry_after_seconds` and matching `Retry-After` indicates that this attempt stopped before admitting a run. The SDK exposes `RunAdmissionPending`. Other network or 5xx failures may follow acceptance. Reconcile the same UUID, immutable request, session and idempotency key on every retry. An authorized existing receipt wins over readiness and has the same digest whether the option was present or absent. The ordinary run deadline starts at admission. The calling service owns its durable waiting state, absolute admission deadline, poll schedule, cancellation and user-visible status.
+
+### Waiting before a new durable operation
+
+The same `defer_unready=True` option and gateway `admission_policy` also apply
+when the host selector chooses a new durable operation. The runner checks the
+authorized existing logical receipt first, then calls
+`Runtime.admission_readiness_delay(request, context)` before capturing its
+delegation. A cold or missing prerequisite therefore leaves no new run,
+operation cursor, delegation capture or provider inference. Authority is checked
+again after the bounded probe. A concurrent cancellation reservation wins before
+capture, including when the probe has just become ready.
+
+`admission_readiness_delay` returns `None` when ready or an integer retry delay.
+The runner reconciles its canonical original request and authority again after
+the probe, so an operation admitted by another runner wins even when this probe
+is still cold. It returns an existing or cancelled receipt, or raises
+`RunAdmissionPending` without capturing a grant. Trusted callers of the probe
+must likewise reconcile their canonical receipt before and after it. The probe
+reserves no execution capacity and provides a point-in-time check,
+not a lease guaranteeing that a provider remains ready during execution.
+
+Replaying an accepted operation and automatically continuing one do not renew
+the interactive prerequisite or capture a second grant. They retain the
+operation's original authority, policy and checkpoint semantics. Hosts may still
+check an execution prerequisite before a particular completion, using its
+existing bounded pending/recovery contract. Such an execution check is separate
+from pre-admission waiting. Requests without the opt-in preserve their existing
+behavior. See the unreleased qualification in
+[the durable admission evidence](evidence/durable-admission-2026-12-06.md).
 
 At expiry, POST `/api/v1/runs/{id}/cancel-unadmitted` with `{"session_id":"..."}`. Its transaction returns either a reservation blocking future execution or the run that already won admission, including running and successful results. To withdraw an active or future run, use the regular cancellation endpoint with the verified session. Reconcile ambiguous responses under the same UUID. A terminal executor failure after readiness becomes unavailable is still a result of the original admitted run. Automatic retries of that executor could repeat model charges or tools. Services that need to accept work while offline must provide durable admission and scheduling themselves or select a versioned staged operation with its own replay semantics.

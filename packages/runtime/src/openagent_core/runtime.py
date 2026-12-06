@@ -830,13 +830,10 @@ class Runtime:
             await self._authorize(context,'run.submit',request.session_id,context.tenant_id)
             if request.steer_run_id is not None:
                 await self._steering_target(request,context)
-        readiness = self.service(RunAdmissionReadiness)
         if deferred_admission_requested(request.run_id) and executor is self.services.executor:
-            async with self._credentials(context):
-                previous = await self._check_admission_readiness(readiness, request, context)
-                if previous is not None and previous.request_digest:
-                    return previous
-                await self._authorize(context, "run.submit", request.session_id, context.tenant_id)
+            previous = await self._check_admission_readiness(request, context)
+            if previous is not None and previous.request_digest:
+                return previous
         # A simultaneous retry must see the first admission's durable outcome
         # even when that admission reserved the final slot.
         while pending := self._accepting.get(request.run_id):
@@ -872,28 +869,49 @@ class Runtime:
             raise IdempotencyConflict("Different request or authority already admitted")
         return record
 
-    async def _check_admission_readiness(self, readiness, request, context):
-        previous = await self._existing_admission(request, context)
-        if previous is not None:
+    async def admission_readiness_delay(self, request: RunRequest, context: ExecutionContext) -> int | None:
+        """Check a new interactive admission before capturing reusable authority.
+
+        A ready result reserves no execution slot. Callers must reconcile their
+        canonical receipt before and after this probe; it can race admission or
+        cancellation. Trusted runners use this same bounded prerequisite before
+        capturing a delegation; automatic continuations retain their grant.
+        """
+        self._admission()
+        if request.session_id != context.session_id:
+            raise ValueError('Request and verified context must identify the same session')
+        async with self._credentials(context):
+            await self._authorize(context, 'run.submit', request.session_id, context.tenant_id)
+            readiness = self.service(RunAdmissionReadiness)
+            if readiness is not None and self._readiness_io.locked():
+                raise AdmissionCapacityExceeded('Admission probe capacity reached')
+            delay = 15
+            if readiness is not None:
+                async with self._readiness_io:
+                    try:
+                        async with asyncio.timeout(10):
+                            delay = await readiness.retry_after(request, context)
+                    except TimeoutError:
+                        delay = 1
+            await self._authorize(context, 'run.submit', request.session_id, context.tenant_id)
+            return delay
+
+    async def _check_admission_readiness(self, request, context):
+        """Reconcile ordinary admission around its bounded prerequisite."""
+        async with self._credentials(context):
+            await self._authorize(context, 'run.submit', request.session_id, context.tenant_id)
+            previous = await self._existing_admission(request, context)
+            if previous is not None:
+                return previous
+        delay = await self.admission_readiness_delay(request, context)
+        async with self._credentials(context):
+            await self._authorize(context, 'run.submit', request.session_id, context.tenant_id)
+            previous = await self._existing_admission(request, context)
+            if delay is None:
+                return previous
+            if previous is None:
+                raise RunAdmissionPending(delay)
             return previous
-        if readiness is None:
-            raise RunAdmissionPending(15)
-        # A slow prerequisite has its own bounded I/O budget; model execution and
-        # durable writes retain all their slots. Reject excess probes without queuing them.
-        if self._readiness_io.locked():
-            raise AdmissionCapacityExceeded("Admission probe capacity reached")
-        async with self._readiness_io:
-            try:
-                async with asyncio.timeout(10):
-                    delay = await readiness.retry_after(request, context)
-            except TimeoutError:
-                delay = 1
-        if delay is None:
-            return None
-        previous = await self._existing_admission(request, context)
-        if previous is None:
-            raise RunAdmissionPending(delay)
-        return previous
 
     async def _register_admission(self, request: RunRequest, context: ExecutionContext,
                                   executor: AgentExecutor, graph: _ActiveGraph) -> RunRecord:
