@@ -196,6 +196,29 @@ class DurableOperationRunner:
                                 accepted.request.session_id, agent_id, accepted.audience, accepted.scopes,
                                 accepted.delegation_id, (), None, accepted.parent_run_id, accepted.deferred)
 
+    async def _existing_origin(self, request, context, *, include_cancelled=False):
+        existing = await self.runtime.services.store.durable_operation(request.run_id)
+        if existing is None:
+            if not include_cancelled:
+                return None
+            record = await self.runtime.services.store.get(request.run_id)
+            if (record is not None and record.cancel_requested and record.status == 'cancelled'
+                    and not record.request_digest and record.tenant_id == context.tenant_id
+                    and record.session_id == context.session_id):
+                return await self.runtime.get_run(request.run_id, context)
+            return None
+        accepted = await self.runtime.accepted_request(request.run_id, context)
+        # An origin is stored as its delegated segment. Compare its original
+        # request and interactive authority, never an ordinary-run fingerprint.
+        original = RunRequest(**{field: getattr(accepted.request, field) for field in RunRequest.__dataclass_fields__})
+        original = replace(original, deadline_seconds=accepted.request.continuation.requested_deadline_seconds)
+        fields = ('author', 'initiator', 'authority', 'session_id', 'agent_id', 'audience', 'scopes', 'parent_run_id')
+        restored = self._context(accepted, self.runtime.settings.agent_id)
+        if original != request or any(getattr(context, field) != getattr(restored, field) for field in fields):
+            from .contracts import IdempotencyConflict
+            raise IdempotencyConflict('The operation origin belongs to another request or authority')
+        return await self.get_run(request.run_id, context)
+
     async def submit(self, request, context, *, policy=None, defer_unready=False):
         if isinstance(request, OperationRunRequest):
             raise ValueError('Continuation descriptors are created by the operation runner')
@@ -210,18 +233,9 @@ class DurableOperationRunner:
                                      ResourceRef('session', context.tenant_id, context.session_id), audience=context.audience)
         chosen = policy or self.policy
         async with self._lock:
-            existing = await self.runtime.services.store.durable_operation(request.run_id)
+            existing = await self._existing_origin(request, context, include_cancelled=defer_unready)
             if existing is not None:
-                accepted = await self.runtime.accepted_request(request.run_id, context)
-                # Compare the caller's complete request and authority without replaying grant capture.
-                original = RunRequest(**{field: getattr(accepted.request, field) for field in RunRequest.__dataclass_fields__})
-                original = replace(original, deadline_seconds=accepted.request.continuation.requested_deadline_seconds)
-                fields = ('author', 'initiator', 'authority', 'session_id', 'agent_id', 'audience', 'scopes', 'parent_run_id')
-                restored = self._context(accepted, self.runtime.settings.agent_id)
-                if original != request or any(getattr(context, field) != getattr(restored, field) for field in fields):
-                    from .contracts import IdempotencyConflict
-                    raise IdempotencyConflict('The operation origin belongs to another request or authority')
-                return await self.get_run(request.run_id, context)
+                return existing
             checkpoint_origin = None
             if handoff:
                 await self.runtime.authorize(context, 'operation.handoff',
@@ -248,6 +262,19 @@ class DurableOperationRunner:
                 except OperationError:
                     raise PermissionError('The handoff checkpoint does not match its canonical operation inputs') from None
                 selected = replace(selected, inputs=inputs)
+            if defer_unready:
+                delay = await self.runtime.admission_readiness_delay(request, context)
+                previous = await self._existing_origin(request, context, include_cancelled=True)
+                if previous is not None:
+                    return previous
+                if delay is not None:
+                    from .contracts import RunAdmissionPending
+                    raise RunAdmissionPending(delay)
+                await self.runtime.authorize(context, 'operation.continue',
+                                             ResourceRef('session', context.tenant_id, context.session_id), audience=context.audience)
+                if handoff:
+                    await self.runtime.authorize(context, 'operation.handoff',
+                                                 ResourceRef('session', context.tenant_id, context.session_id), audience=context.audience)
             expires = self.now() + chosen.lifetime_seconds
             binding = {'operation_name': operation.name, 'operation_version': operation.version,
                        'input_digest': _digest(selected.inputs), 'expires_at': expires}
