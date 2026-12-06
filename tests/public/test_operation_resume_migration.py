@@ -54,9 +54,11 @@ class OperationResumeMigration(unittest.IsolatedAsyncioTestCase):
         self.dsn = os.environ["OPENAGENT_TEST_POSTGRES_DSN"]
         self.schema = "oa_resume_migration_" + uuid4().hex
         self.role = "oa_resume_app_" + uuid4().hex
+        self.runtime_password = uuid4().hex
         self.admin = await psycopg.AsyncConnection.connect(self.dsn, autocommit=True, row_factory=dict_row)
         self.addAsyncCleanup(self.admin.close)
-        await self.admin.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(self.role)))
+        await self.admin.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+            sql.Identifier(self.role), sql.Literal(self.runtime_password)))
         database = (await (await self.admin.execute("SELECT current_database() AS name")).fetchone())["name"]
         await self.admin.execute(sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
             sql.Identifier(database), sql.Identifier(self.role)))
@@ -76,7 +78,7 @@ class OperationResumeMigration(unittest.IsolatedAsyncioTestCase):
             await self.admin.execute("CREATE TABLE host_metadata_b (value text)")
             await self.admin.execute("INSERT INTO host_metadata_a VALUES ('preserve-a')")
             await self.admin.execute("INSERT INTO host_metadata_b VALUES ('preserve-b')")
-        self.runtime_dsn = make_conninfo(self.dsn, user=self.role)
+        self.runtime_dsn = make_conninfo(self.dsn, user=self.role, password=self.runtime_password)
 
     async def cleanup_owned_fixture(self):
         await self.admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(self.schema)))
