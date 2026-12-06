@@ -4,45 +4,93 @@ import math
 from uuid import NAMESPACE_URL, uuid5
 
 from openagent_core.contracts import IdempotencyConflict, RunEvent, canonical_json
-from openagent_core.operations import CHECKPOINT_EVENTS, STARTED
+from openagent_core.operations import CHECKPOINT_EVENTS, STARTED, _digest
+from openagent_core.operation_requirements import (
+    REQUIREMENT_IDENTITY_FIELDS, REQUIREMENTS_EVENT, requirements_fingerprint, validate_requirements_proof,
+)
 
 RESUME_FIELDS = ("origin_run_id", "source_run_id", "idempotency_key", "fingerprint",
                  "next_run_id", "segment", "state", "created_at")
 
 
-def _resume_snapshot(row):
-    return {key: row[key] for key in RESUME_FIELDS} if row is not None else None
-
-
 class Operations:
+    async def _requirements_source_proof(self, db, source, proof):
+        starts = await (await db.execute("""SELECT payload FROM events WHERE agent=%s
+            AND run_id=%s AND kind=%s""", (self.agent_id, source["id"], STARTED))).fetchall()
+        context = source["context"]
+        if (len(starts) != 1 or starts[0]["payload"].get("input_digest") != proof["input_digest"]
+                or _digest(source["output"]) != proof["source_output_digest"]
+                or any(field not in context for field in REQUIREMENT_IDENTITY_FIELDS)
+                or _digest({field: context[field] for field in REQUIREMENT_IDENTITY_FIELDS}) != proof["authority_digest"]):
+            raise IdempotencyConflict("Requirements proof does not match its immutable source")
+
+    async def _resume_snapshot(self, db, row):
+        if row is None:
+            return None
+        result = {key: row[key] for key in RESUME_FIELDS}
+        source = await self._run(db, row["source_run_id"])
+        events = await (await db.execute("""SELECT payload FROM events WHERE agent=%s
+            AND run_id=%s AND kind=%s AND payload->>'source_run_id'=%s""",
+            (self.agent_id, row["origin_run_id"], REQUIREMENTS_EVENT, row["source_run_id"]))).fetchall()
+        if source["status"] != "success":
+            if events:
+                raise IdempotencyConflict("Requirements recovery source changed")
+            return result
+        if len(events) != 1:
+            raise IdempotencyConflict("Requirements recovery evidence is unavailable")
+        try:
+            event = events[0]["payload"]
+            proof = validate_requirements_proof(event["requirements"])
+            expected = requirements_fingerprint(row["origin_run_id"], row["source_run_id"],
+                                                row["idempotency_key"], proof)
+            if (event.get("source_run_id") != row["source_run_id"]
+                    or event.get("next_run_id") != row["next_run_id"] or event.get("segment") != row["segment"]
+                    or event.get("fingerprint") != row["fingerprint"] or expected != row["fingerprint"]):
+                raise ValueError("Unbound requirements evidence")
+            await self._requirements_source_proof(db, source, proof)
+        except (KeyError, TypeError, ValueError) as error:
+            raise IdempotencyConflict("Requirements recovery evidence is corrupt") from error
+        result["requirements"] = proof
+        return result
+
     async def operation_resume(self, origin_run_id, key):
         async with self._db() as db:
             row = await (await db.execute("""SELECT * FROM operation_resumes
                 WHERE agent=%s AND origin_run_id=%s AND idempotency_key=%s""",
                 (self.agent_id, origin_run_id, key))).fetchone()
-        return _resume_snapshot(row)
+            return await self._resume_snapshot(db, row)
+
+    async def operation_resume_for_source(self, origin_run_id, source_run_id):
+        async with self._db() as db:
+            row = await (await db.execute("""SELECT * FROM operation_resumes
+                WHERE agent=%s AND origin_run_id=%s AND source_run_id=%s""",
+                (self.agent_id, origin_run_id, source_run_id))).fetchone()
+            return await self._resume_snapshot(db, row)
 
     async def _pending_operation_resume(self, db, origin_run_id, source_run_id):
-        return await (await db.execute("""SELECT t.* FROM operation_resumes t
+        row = await (await db.execute("""SELECT t.* FROM operation_resumes t
             JOIN operations d ON d.agent=t.agent AND d.origin_run_id=t.origin_run_id
             JOIN runs r ON r.agent=t.agent AND r.id=t.source_run_id AND r.tenant=t.tenant
             WHERE t.agent=%s AND t.origin_run_id=%s AND t.source_run_id=%s AND t.state='pending'
             AND d.state='active' AND d.current_run_id=t.source_run_id AND d.segment=t.segment-1
-            AND r.status='failed' AND NOT r.cancel_requested""",
+            AND r.status IN ('failed','success') AND NOT r.cancel_requested""",
             (self.agent_id, origin_run_id, source_run_id))).fetchone()
+        return await self._resume_snapshot(db, row)
 
     async def pending_operation_resume(self, origin_run_id, source_run_id):
         async with self._db() as db:
-            row = await self._pending_operation_resume(db, origin_run_id, source_run_id)
-        return _resume_snapshot(row)
+            return await self._pending_operation_resume(db, origin_run_id, source_run_id)
 
-    async def request_operation_resume(self, origin_run_id, source_run_id, key, fingerprint, *, now):
+    async def request_operation_resume(self, origin_run_id, source_run_id, key, fingerprint, *, now, requirements=None):
         if (any(not isinstance(v, str) or not v for v in (origin_run_id, source_run_id, key, fingerprint))
                 or isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now)):
             raise ValueError("Invalid operation recovery request")
+        if requirements is not None:
+            requirements = validate_requirements_proof(requirements)
+            if requirements_fingerprint(origin_run_id, source_run_id, key, requirements) != fingerprint:
+                raise IdempotencyConflict("Requirements recovery fingerprint changed")
         async with self._db() as db:
             await self._fence(db)
-            # Share initial-admission capacity serialization, then lock this origin.
             await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,3))",
                              (str((self.schema, self.agent_id)),))
             existing = await (await db.execute("""SELECT * FROM operation_resumes
@@ -51,7 +99,10 @@ class Operations:
             if existing is not None:
                 if existing["fingerprint"] != fingerprint:
                     raise IdempotencyConflict("Operation recovery request changed")
-                return _resume_snapshot(existing)
+                result = await self._resume_snapshot(db, existing)
+                if result.get("requirements") != requirements:
+                    raise IdempotencyConflict("Operation recovery type changed")
+                return result
             op = await (await db.execute("""SELECT * FROM operations
                 WHERE agent=%s AND origin_run_id=%s FOR UPDATE""",
                 (self.agent_id, origin_run_id))).fetchone()
@@ -61,14 +112,18 @@ class Operations:
             competing = await (await db.execute("""SELECT 1 FROM operation_resumes
                 WHERE agent=%s AND origin_run_id=%s AND source_run_id=%s""",
                 (self.agent_id, origin_run_id, source_run_id))).fetchone()
+            allowed = {"failed", "active"} if requirements is None else {"success", "active"}
+            status = "failed" if requirements is None else "success"
             if (op is None or op["current_run_id"] != source_run_id
-                    or op["state"] not in {"failed", "active"} or source["status"] != "failed"
+                    or op["state"] not in allowed or source["status"] != status
                     or source["cancel_requested"] or source["tenant"] != origin["tenant"]
                     or descriptor.get("origin_run_id") != origin_run_id
                     or descriptor.get("segment") != op["segment"]
                     or descriptor.get("expires_at", 0) <= now
                     or op["segment"] + 1 >= descriptor.get("max_segments", 0) or competing):
                 raise IdempotencyConflict("Operation segment is not recoverable")
+            if requirements is not None:
+                await self._requirements_source_proof(db, source, requirements)
             if op["state"] != "active":
                 count = await (await db.execute("SELECT count(*) AS n FROM operations WHERE agent=%s AND state='active'",
                                                (self.agent_id,))).fetchone()
@@ -83,11 +138,14 @@ class Operations:
                  next_run_id, segment, float(now)))).fetchone()
             await db.execute("UPDATE operations SET state='active',due_at=0 WHERE agent=%s AND origin_run_id=%s",
                              (self.agent_id, origin_run_id))
-            await self._event(db, origin_run_id, "run.operation.resume_requested",
-                              {"source_run_id": source_run_id, "next_run_id": next_run_id, "segment": segment})
+            payload = {"source_run_id": source_run_id, "next_run_id": next_run_id, "segment": segment}
+            if requirements is not None:
+                payload.update(fingerprint=fingerprint, requirements=requirements)
+            await self._event(db, origin_run_id, REQUIREMENTS_EVENT if requirements is not None else
+                              "run.operation.resume_requested", payload)
             await self._notices.publish(db, "operations", self.agent_id)
             await self._notices.publish(db, "run", origin_run_id)
-            return _resume_snapshot(row)
+            return await self._resume_snapshot(db, row)
 
     async def _admit_segment(self, db, request, context, snapshot, reserved):
         descriptor = request.continuation
@@ -165,7 +223,7 @@ class Operations:
         )
         prior = old.get("continuation") or {}
         ticket = await self._pending_operation_resume(db, origin, descriptor.previous_run_id)
-        recovering = bool(previous["status"] == "failed" and ticket is not None
+        recovering = bool(previous["status"] in {"failed", "success"} and ticket is not None
                           and ticket["next_run_id"] == request.run_id and ticket["segment"] == descriptor.segment)
         if (
             previous["status"] not in {"timed_out", "interrupted"} and not recovering
@@ -291,7 +349,9 @@ class Operations:
                 for row in rows
             )
 
-    async def stop_durable_operation(self, ident, state):
+    async def stop_durable_operation(self, ident, state, *, completed_requirements=False):
+        if type(completed_requirements) is not bool:
+            raise ValueError("Invalid completed requirements cancellation mode")
         if state not in {
             "success",
             "failed",
@@ -308,9 +368,11 @@ class Operations:
                 WHERE agent=%s AND origin_run_id=%s FOR UPDATE""", (self.agent_id, ident))).fetchone()
             if current is None:
                 return
-            if state == "failed" and await self._pending_operation_resume(db, ident, current["current_run_id"]) is not None:
-                return
-            eligible = {"active", "failed"} if state in {"cancelled", "expired", "exhausted", "revoked"} else {"active"}
+            if state in {"failed", "success"}:
+                ticket = await self._pending_operation_resume(db, ident, current["current_run_id"])
+                if ticket is not None and (state == "failed" or ticket.get("requirements") is not None):
+                    return
+            eligible = ({"active", "failed"} | ({"success"} if completed_requirements else set())) if state in {"cancelled", "expired", "exhausted", "revoked"} else {"active"}
             if current["state"] not in eligible:
                 return
             cur = await db.execute(

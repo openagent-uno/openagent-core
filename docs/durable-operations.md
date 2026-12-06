@@ -120,7 +120,8 @@ the extra provenance fields.
 
 `runner.cancel(origin_or_segment, context)` authorizes cancellation and stops
 the entire logical operation. Cancelling a completed operation preserves its
-terminal result. Hosts using another transport should use these same public
+physical terminal result; an explicitly opted-in requirements continuation can
+also be irreversibly withdrawn, as described below. Hosts using another transport should use these same public
 submit, get, events and cancel methods.
 
 ## Explicit handoff of an existing checkpoint
@@ -272,3 +273,86 @@ understand pending recovery tickets: do not mix old and new writers for the same
 agent after first use, or roll back while a ticket exists. Rollback qualification
 before use must verify that the recovery-ticket table is empty. This is separate
 from read compatibility of historical runs and unchanged failed receipts.
+
+## Explicit completed-requirements continuation (1.1.4 candidate)
+
+Completion is the registered operation's answer, not a framework judgment of
+business success. A definition may explicitly permit later requirements to evolve:
+
+```python
+StagedOperation('process-record', 1, next_requirement,
+                completed_resume_revision='review-b')
+```
+
+The default is `None`: successful operations cannot be reopened. A revision is
+a bounded owner-controlled compatibility token, not a new operation version.
+The same pure `next_requirement(OperationState)` selects the next requirement.
+It must perform no I/O, model calls or tools. Explicit continuation is eligible
+only when that selector returns a new, uncached declared stage and the retained
+checkpoint contains no unfinished intent. An unchanged `CompleteOperation` is
+ineligible; Core never interprets final-answer text to infer a business block.
+
+Read `GET /api/v1/runs/{origin}/resume?session_id=session-a` or call
+`runner.resume_options(origin, interactive_context)`. Authentication and both
+interactive and original delegated `operation.continue` authorization precede
+the selector. This read-only endpoint writes no tickets, events or revocations;
+the framework dispatches no tools, models or stages. As in the existing durable
+contract, both the host's invocation resolver and its requirements selector must
+be pure. Canonical legacy inputs are reconstructed through that trusted resolver
+and verified against their stored digest; the framework does not sandbox arbitrary
+host callbacks that violate this contract. `OperationResumeOptions` contains `origin_run_id`,
+`segment_run_id`, `tenant_id`, `session_id`, canonical logical `status`,
+`eligible`, `intent`, `requirements_revision` and `reason`. Failed recovery has
+intent `failed` and a null revision. Eligible completed recovery has intent
+`requirements` and the registered revision. The
+[OpenAPI contract](api/operation-resume.openapi.json) describes both endpoints.
+
+Explicitly accept that offered source and revision:
+
+```json
+{"session_id":"session-a","idempotency_key":"revision-request",
+ "intent":"requirements","expected_segment_run_id":"segment-a",
+ "requirements_revision":"review-b"}
+```
+
+The Python SDK exposes `resume_options(run_id, session_id)` and
+`resume_requirements(run_id, session_id, idempotency_key,
+expected_segment_run_id=..., requirements_revision=...)`. TypeScript exposes
+`resumeOptions` and `resumeRequirements` with the corresponding arguments.
+The existing failed-recovery body and SDK `resume` methods remain unchanged.
+A stale source/revision or competing request returns 409. A 202 means an
+immutable ticket is accepted; the logical status is `running` even while its
+physical `segment_run_id` still identifies the original successful receipt.
+Discovery then returns `eligible=false`, `reason=resume_pending` and the
+ticket's intent/revision. A lost response is reconciled using that same origin
+and key, never a replacement user turn. SDKs never replay automatically.
+
+The stores atomically bind the existing ticket, operation reactivation and
+`run.operation.requirements_resume_requested` event. Its proof hashes the
+source output, original inputs, execution identity, revision and exact next
+stage. Missing, duplicated or corrupt proof fails closed. No schema change is
+needed beyond the 1.1.2 recovery-ticket table. The physical successful source,
+its output, captured grant, input, lifetime, segment duration and segment limit
+remain immutable. An accepted continuation consumes the next original segment
+and does not reset any domain counter in checkpoint results.
+
+Before dispatching the new stage, Core reauthorizes the original grant and
+checks the current registered revision and exact selected stage again. Drift,
+opt-out or revocation after reservation cannot execute the first effect. The
+next physical segment may instead fail observably (for example with
+`OperationRequirementsChanged`), consuming its original segment allowance;
+it cannot leave a permanently pending ticket. Cancellation of an opted-in
+completed operation persists a logical tombstone without rewriting the
+successful physical receipt, including when no ticket exists yet.
+If a new segment failed before satisfying its bound requirement, failed-mode
+discovery and admission retain that proof too. A changed revision or stage is
+ineligible before reserving another segment; restoring the approved definition
+can make ordinary safe failed recovery eligible again. A new revision never
+silently supersedes an unfulfilled accepted proof.
+
+Use one new-cohort writer for this ledger after enabling the contract. The
+qualified 1.1.3 **reader** can still read immutable historical runs, but its
+runner does not understand successful-source requirements tickets. That does
+not qualify a writer rollback with pending or admitted 1.1.4 continuations.
+Release publication, installed-wheel qualification and live model/domain
+acceptance remain separate from source CPU tests.

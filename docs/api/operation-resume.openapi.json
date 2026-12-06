@@ -1,0 +1,323 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OpenAgent operation recovery",
+    "version": "1.1.4"
+  },
+  "paths": {
+    "/api/v1/runs/{origin}/resume": {
+      "parameters": [
+        {
+          "name": "origin",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "resumeOptions",
+        "description": "Host authentication and original session authority are required before the pure selector. No writes or stage execution. Cache-Control: no-store.",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 300,
+              "pattern": "^[^/\\\\?#\\u0000]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized current recovery eligibility",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResumeOptions"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query"
+          },
+          "403": {
+            "description": "Unauthorized or revoked"
+          },
+          "404": {
+            "description": "Unknown run"
+          },
+          "409": {
+            "description": "Corrupt or conflicting canonical recovery evidence"
+          }
+        }
+      },
+      "post": {
+        "operationId": "resumeOperation",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/FailedResumeRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RequirementsResumeRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Same logical origin; pending ticket projects running until the next physical admission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DurableRunRecord"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "403": {
+            "description": "Unauthorized or unsafe recovery"
+          },
+          "404": {
+            "description": "Unknown run"
+          },
+          "409": {
+            "description": "Stale source/revision or conflicting request"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "OperationResumeOptions": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "origin_run_id",
+          "segment_run_id",
+          "tenant_id",
+          "session_id",
+          "status",
+          "eligible",
+          "intent",
+          "requirements_revision",
+          "reason"
+        ],
+        "properties": {
+          "origin_run_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "segment_run_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "tenant_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "status": {
+            "type": "string"
+          },
+          "eligible": {
+            "type": "boolean"
+          },
+          "intent": {
+            "enum": [
+              null,
+              "failed",
+              "requirements"
+            ]
+          },
+          "requirements_revision": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "FailedResumeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session_id",
+          "idempotency_key"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "intent": {
+            "const": "failed"
+          },
+          "expected_segment_run_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          }
+        }
+      },
+      "RequirementsResumeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session_id",
+          "idempotency_key",
+          "intent",
+          "expected_segment_run_id",
+          "requirements_revision"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "intent": {
+            "const": "requirements"
+          },
+          "expected_segment_run_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "requirements_revision": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,120}$"
+          }
+        }
+      },
+      "DurableRunRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id",
+          "session_id",
+          "tenant_id",
+          "status",
+          "request_digest",
+          "output",
+          "cancel_requested",
+          "parent_run_id",
+          "origin_run_id",
+          "segment_run_id",
+          "segment"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "tenant_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "origin_run_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "segment_run_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^/\\\\?#\\u0000]+$"
+          },
+          "status": {
+            "type": "string"
+          },
+          "request_digest": {
+            "type": "string"
+          },
+          "output": {},
+          "cancel_requested": {
+            "type": "boolean"
+          },
+          "parent_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "segment": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 7
+          }
+        }
+      }
+    }
+  }
+}

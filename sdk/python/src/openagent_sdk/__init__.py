@@ -12,7 +12,7 @@ from typing import Callable, Mapping, Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
-from openagent_core import RunAdmissionPending, RunRequest, RunRecord, RunEvent, RunEventPage, RunFinalAnswer
+from openagent_core import RunAdmissionPending, RunRequest, RunRecord, RunEvent, RunEventPage, RunFinalAnswer, OperationResumeOptions
 
 
 class RunHTTPError(RuntimeError):
@@ -145,9 +145,23 @@ class RunClient(_HTTPClient):
 
     async def resume(self, run_id: str, session_id: str, idempotency_key: str) -> RunRecord:
         """Recover the same logical operation. Reconcile using the same key on uncertainty."""
+        return await self._resume_request(run_id, {'session_id': session_id, 'idempotency_key': idempotency_key})
+
+    async def resume_options(self, run_id: str, session_id: str) -> OperationResumeOptions:
+        return OperationResumeOptions(**await self._request('GET', '/' + quote(run_id, safe='') +
+            '/resume?' + urlencode({'session_id': session_id})))
+
+    async def resume_requirements(self, run_id: str, session_id: str, idempotency_key: str, *,
+                                  expected_segment_run_id: str, requirements_revision: str) -> RunRecord:
+        """Explicitly accept a discovered revision; never create a new operation lifetime."""
+        return await self._resume_request(run_id, dict(session_id=session_id, idempotency_key=idempotency_key,
+            intent='requirements', expected_segment_run_id=expected_segment_run_id,
+            requirements_revision=requirements_revision))
+
+    async def _resume_request(self, run_id, body):
         try:
             result = await self._request('POST', '/' + quote(run_id, safe='') + '/resume',
-                                         {'session_id': session_id, 'idempotency_key': idempotency_key})
+                                         body)
         except RunHTTPError as exc:
             if exc.status >= 500:
                 raise AcceptanceUncertain(run_id) from exc

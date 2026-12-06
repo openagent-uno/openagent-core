@@ -27,6 +27,17 @@ export interface RunEvent {
   kind: string;
   payload: Record<string, unknown>;
 }
+export interface OperationResumeOptions {
+  origin_run_id: string;
+  segment_run_id: string;
+  tenant_id: string;
+  session_id: string;
+  status: string;
+  eligible: boolean;
+  intent: "failed" | "requirements" | null;
+  requirements_revision: string | null;
+  reason: string | null;
+}
 export interface RunEventPage {
   events: RunEvent[];
   cursor: number;
@@ -140,9 +151,21 @@ export class RunClient extends HttpClient {
   }
   /** Recover the same logical operation; retain this key on an uncertain response. */
   async resume(runId: string, sessionId: string, idempotencyKey: string, signal?: AbortSignal): Promise<RunRecord> {
+    return this.resumeRequest(runId, {session_id: sessionId, idempotency_key: idempotencyKey}, signal);
+  }
+  resumeOptions(runId: string, sessionId: string, signal?: AbortSignal): Promise<OperationResumeOptions> {
+    return this.request("GET", "/" + encodeURIComponent(runId) + "/resume?session_id=" + encodeURIComponent(sessionId), undefined, signal);
+  }
+  resumeRequirements(runId: string, sessionId: string, idempotencyKey: string, expectedSegmentRunId: string,
+                     requirementsRevision: string, signal?: AbortSignal): Promise<RunRecord> {
+    return this.resumeRequest(runId, {session_id: sessionId, idempotency_key: idempotencyKey,
+      intent: "requirements", expected_segment_run_id: expectedSegmentRunId,
+      requirements_revision: requirementsRevision}, signal);
+  }
+  private async resumeRequest(runId: string, body: Record<string, string>, signal?: AbortSignal): Promise<RunRecord> {
     try {
       return await this.request("POST", "/" + encodeURIComponent(runId) + "/resume",
-        {session_id: sessionId, idempotency_key: idempotencyKey}, signal);
+        body, signal);
     } catch (cause) {
       if (cause instanceof RunHTTPError && cause.status < 500) throw cause;
       throw new AcceptanceUncertain(runId, {cause});

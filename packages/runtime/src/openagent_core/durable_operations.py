@@ -11,7 +11,13 @@ from typing import Any, Mapping, Protocol
 from uuid import NAMESPACE_URL, uuid5
 
 from .contracts import ExecutionContext, ResourceRef, RunEvent, RunEventPage, RunFinalAnswer, RunRecord, RunRequest
-from .operations import STARTED, OperationError, OperationInvocation, StagedOperation, OperationState, CompleteOperation, ToolStep, WaitStep, CompletionStep, _digest, _resume, _safe_to_retry, _step_digest, resolve_operation, run_operation
+from .operations import STARTED, OperationError, OperationInvocation, StagedOperation, OperationState, CompleteOperation, ToolStep, WaitStep, CompletionStep, _check_requirements, _digest, _resume, _safe_to_retry, _step_digest, resolve_operation, run_operation
+from .operation_requirements import OperationResumeOptions, REQUIREMENT_IDENTITY_FIELDS, requirements_fingerprint
+
+
+class _RecoveryUnavailable(Exception):
+    def __init__(self, reason):
+        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,9 +114,12 @@ class DurableOperationResumeStore(Protocol):
 
     async def pending_operation_resume(self, origin_run_id: str, source_run_id: str) -> Mapping[str, Any] | None: ...
 
+    async def operation_resume_for_source(self, origin_run_id: str, source_run_id: str) -> Mapping[str, Any] | None: ...
+
     async def request_operation_resume(self, origin_run_id: str, source_run_id: str,
-                                       idempotency_key: str, fingerprint: str, *, now: float) -> Mapping[str, Any]:
-        """Rearm exactly one failed segment, within its unchanged original budget.
+                                       idempotency_key: str, fingerprint: str, *, now: float,
+                                       requirements: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        """Rearm one failed or proof-qualified completed segment, within its original budget.
 
         Exact origin/key/fingerprint replay returns its immutable ticket. A
         competing key for the same source, cancellation, revocation, expiry or
@@ -135,7 +144,8 @@ class _SegmentExecutor:
         invocation = (OperationInvocation(operation.name, inputs=selected.inputs, resume_run_id=previous)
                       if previous else selected)
         return await run_operation(runtime, request, context, operation, invocation,
-                                   self.runner.resolve_operation, self.runner.operation_inference)
+                                   self.runner.resolve_operation, self.runner.operation_inference,
+                                   definition_provider=lambda: self.runner.definition(descriptor))
 
 
 class DurableOperationRunner:
@@ -314,7 +324,151 @@ class DurableOperationRunner:
                                           request.model_ref, continuation=descriptor)
             return await self.runtime.execute_operation(segment, delegated, self._executor)
 
-    async def resume(self, run_id, context, *, idempotency_key):
+    async def _recovery_authority(self, run_id, context, *, invalidate=False):
+        if context.deferred or context.delegation_id:
+            raise PermissionError('Recovery requires the original interactive authority')
+        row = await self.runtime.services.store.durable_operation(run_id)
+        if row is None or row['origin_run_id'] != run_id:
+            raise PermissionError('Recovery requires the exact logical operation origin')
+        accepted = await self.runtime.accepted_request(run_id, context)
+        restored = self._context(accepted, self.runtime.settings.agent_id)
+        if any(getattr(context, key) != getattr(restored, key) for key in REQUIREMENT_IDENTITY_FIELDS):
+            raise PermissionError('The operation belongs to another interactive authority')
+        session = ResourceRef('session', context.tenant_id, context.session_id)
+        await self.runtime.authorize(context, 'operation.continue', session, audience=context.audience)
+        # This read-only check deliberately never writes a revocation tombstone.
+        try:
+            await self.runtime.authorize(restored, 'operation.continue', session, audience=restored.audience)
+        except PermissionError:
+            if invalidate:
+                source = await self.runtime.services.store.accepted_request(row['current_run_id'])
+                definition = self.operations.get(source.request.continuation.name)
+                pending = await self.runtime.services.store.pending_operation_resume(run_id, row['current_run_id'])
+                completed = bool(definition and definition.completed_resume_revision is not None
+                                 or pending and pending.get('requirements'))
+                await self.runtime.services.store.stop_durable_operation(run_id, 'revoked',
+                    **({'completed_requirements': True} if completed else {}))
+            raise
+        return row, session
+
+    async def _recovery_plan(self, row, context, session, *, requirements):
+        current = await self.runtime.get_run(row['current_run_id'], context)
+        allowed = {'active', 'success'} if requirements else {'active', 'failed'}
+        if row['state'] not in allowed or current.cancel_requested:
+            raise _RecoveryUnavailable('not_terminal')
+        if current.status != ('success' if requirements else 'failed'):
+            raise _RecoveryUnavailable('not_terminal')
+        source = await self.runtime.accepted_request(current.run_id, context)
+        descriptor = source.request.continuation
+        remaining = descriptor.expires_at - self.now()
+        if remaining <= 0:
+            raise _RecoveryUnavailable('expired')
+        if row['segment'] + 1 >= descriptor.max_segments:
+            raise _RecoveryUnavailable('segment_limit')
+        operation = self.definition(descriptor)
+        if requirements and operation.completed_resume_revision is None:
+            raise _RecoveryUnavailable('not_opted_in')
+        delegated = self._context(source, self.runtime.settings.agent_id)
+        await self.runtime.authorize(delegated, 'operation.continue', session, audience=delegated.audience)
+        selected = await resolve_operation(self.resolve_operation, source.request, delegated)
+        if selected is None or selected.name != operation.name or selected.resume_run_id != descriptor.handoff_run_id:
+            raise _RecoveryUnavailable('definition_unavailable')
+        next_request = self._next_request(row, source, remaining)
+        requirement_plans = []
+        try:
+            origin, inputs, started, results, result_ids = await _resume(
+                self.runtime, self.runtime.services.store, next_request, delegated, operation,
+                OperationInvocation(operation.name, inputs=selected.inputs, resume_run_id=current.run_id),
+                self.resolve_operation, completed_source=current.run_id if requirements else None,
+                requirement_plans=requirement_plans)
+        except OperationError:
+            raise _RecoveryUnavailable('unsafe_checkpoint') from None
+        state = OperationState(origin, next_request.run_id, next_request.session_id,
+                               MappingProxyType(inputs), MappingProxyType(results), MappingProxyType(result_ids))
+        step = operation.next_step(state)
+        try:
+            _check_requirements(operation, step, started, results, requirement_plans)
+        except OperationError:
+            raise _RecoveryUnavailable('requirements_changed') from None
+        unfinished = set(started) - set(results)
+        if requirements:
+            if unfinished:
+                raise _RecoveryUnavailable('unsafe_checkpoint')
+            if isinstance(step, CompleteOperation) or getattr(step, 'key', None) in results:
+                raise _RecoveryUnavailable('requirements_unchanged')
+            if not isinstance(step, (ToolStep, WaitStep, CompletionStep)):
+                raise _RecoveryUnavailable('unsafe_checkpoint')
+        elif isinstance(step, CompleteOperation):
+            if unfinished:
+                raise _RecoveryUnavailable('unsafe_checkpoint')
+        elif (not isinstance(step, (ToolStep, WaitStep, CompletionStep)) or step.key in results
+                or unfinished and (unfinished != {step.key} or not _safe_to_retry(step)
+                                   or _step_digest(step) != started[step.key])):
+            raise _RecoveryUnavailable('unsafe_checkpoint')
+        return current, source, delegated, operation, inputs, step
+
+    async def resume_options(self, run_id, context):
+        if any(not callable(getattr(self.runtime.services.store, name, None)) for name in (
+                'operation_resume', 'pending_operation_resume', 'operation_resume_for_source', 'request_operation_resume')):
+            raise ValueError('This store does not support requirements recovery discovery')
+        row, session = await self._recovery_authority(run_id, context)
+        logical = await self.get_run(run_id, context)
+        base = dict(origin_run_id=run_id, segment_run_id=logical.segment_run_id,
+                    tenant_id=logical.tenant_id, session_id=logical.session_id, status=logical.status)
+        pending = await self.runtime.services.store.pending_operation_resume(run_id, row['current_run_id'])
+        if pending:
+            proof = pending.get('requirements')
+            return OperationResumeOptions(**base, eligible=False, intent='requirements' if proof else 'failed',
+                                          requirements_revision=proof['revision'] if proof else None,
+                                          reason='resume_pending')
+        if logical.status not in {'success', 'failed'}:
+            return OperationResumeOptions(**base, eligible=False, reason='not_terminal')
+        intent = 'requirements' if logical.status == 'success' else 'failed'
+        try:
+            plan = await self._recovery_plan(row, context, session, requirements=intent == 'requirements')
+        except _RecoveryUnavailable as error:
+            return OperationResumeOptions(**base, eligible=False, reason=error.reason)
+        return OperationResumeOptions(**base, eligible=True, intent=intent,
+            requirements_revision=plan[3].completed_resume_revision if intent == 'requirements' else None)
+
+    async def _resume_requirements(self, run_id, context, *, idempotency_key,
+                                   expected_segment_run_id, requirements_revision):
+        from .contracts import IdempotencyConflict
+        store = self.runtime.services.store
+        async with self._lock:
+            row, session = await self._recovery_authority(run_id, context, invalidate=True)
+            previous = await store.operation_resume(run_id, idempotency_key)
+            if previous is not None:
+                proof = previous.get('requirements')
+                if (not proof or previous['source_run_id'] != expected_segment_run_id
+                        or proof['revision'] != requirements_revision
+                        or previous['fingerprint'] != requirements_fingerprint(
+                            run_id, expected_segment_run_id, idempotency_key, proof)):
+                    raise IdempotencyConflict('Recovery key belongs to another requirements request')
+                if row['state'] in {'cancelled', 'revoked', 'expired', 'exhausted'}:
+                    raise PermissionError('The original continuation authority is closed')
+                return await self.get_run(run_id, context)
+            if row['current_run_id'] != expected_segment_run_id:
+                raise IdempotencyConflict('The requirements source changed')
+            try:
+                current, source, delegated, operation, inputs, step = await self._recovery_plan(
+                    row, context, session, requirements=True)
+            except _RecoveryUnavailable as error:
+                raise IdempotencyConflict(error.reason) from None
+            if operation.completed_resume_revision != requirements_revision:
+                raise IdempotencyConflict('The requirements revision changed')
+            proof = dict(version=1, revision=requirements_revision, source_output_digest=_digest(current.output),
+                         input_digest=_digest(inputs), next_step_key=step.key, next_step_digest=_step_digest(step),
+                         authority_digest=_digest({key: delegated.snapshot()[key] for key in REQUIREMENT_IDENTITY_FIELDS}))
+            fingerprint = requirements_fingerprint(run_id, current.run_id, idempotency_key, proof)
+            await self.runtime.authorize(context, 'operation.continue', session, audience=context.audience)
+            await self._authorize_recovery_delegation(run_id, delegated, session, completed_requirements=True)
+            await store.request_operation_resume(run_id, current.run_id, idempotency_key, fingerprint,
+                                                 now=self.now(), requirements=proof)
+            return await self.get_run(run_id, context)
+
+    async def resume(self, run_id, context, *, idempotency_key, intent=None,
+                     expected_segment_run_id=None, requirements_revision=None):
         """Authorize one new segment of the same failed logical operation.
 
         This never grants a new lifetime or delegation and never rewrites a
@@ -325,9 +479,18 @@ class DurableOperationRunner:
                 or not idempotency_key or len(idempotency_key) > 300):
             raise PermissionError('Failed operation recovery requires its interactive authority')
         store = self.runtime.services.store
-        if any(not callable(getattr(store, name, None)) for name in (
-                'operation_resume', 'pending_operation_resume', 'request_operation_resume')):
-            raise ValueError('This store does not support failed operation recovery')
+        required = ('operation_resume', 'pending_operation_resume', 'request_operation_resume')
+        if intent == 'requirements':
+            required += ('operation_resume_for_source',)
+        if any(not callable(getattr(store, name, None)) for name in required):
+            raise ValueError('This store does not support operation recovery')
+        if intent == 'requirements':
+            if not expected_segment_run_id or not requirements_revision:
+                raise ValueError('Requirements recovery needs its source and revision')
+            return await self._resume_requirements(run_id, context, idempotency_key=idempotency_key,
+                expected_segment_run_id=expected_segment_run_id, requirements_revision=requirements_revision)
+        if intent not in {None, 'failed'} or requirements_revision is not None:
+            raise ValueError('Invalid recovery intent')
         async with self._lock:
             row = await store.durable_operation(run_id)
             if row is None or row['origin_run_id'] != run_id:
@@ -345,10 +508,14 @@ class DurableOperationRunner:
             previous = await store.operation_resume(run_id, idempotency_key)
             if previous is not None:
                 from .contracts import IdempotencyConflict
-                if previous['fingerprint'] != fingerprint:
+                if (previous['fingerprint'] != fingerprint
+                        or expected_segment_run_id is not None and previous['source_run_id'] != expected_segment_run_id):
                     raise IdempotencyConflict('Recovery key belongs to another authority')
                 return await self.get_run(run_id, context)
             current = await self.runtime.get_run(row['current_run_id'], context)
+            if expected_segment_run_id is not None and current.run_id != expected_segment_run_id:
+                from .contracts import IdempotencyConflict
+                raise IdempotencyConflict('The failed source changed')
             if row['state'] not in {'active', 'failed'} or current.status != 'failed' or current.cancel_requested:
                 raise PermissionError('Only a non-cancelled failed operation can be recovered')
             source = await self.runtime.accepted_request(current.run_id, context)
@@ -363,13 +530,19 @@ class DurableOperationRunner:
             if selected is None or selected.name != operation.name or selected.resume_run_id != descriptor.handoff_run_id:
                 raise PermissionError('The original operation selection changed')
             next_request = self._next_request(row, source, remaining)
+            requirement_plans = []
             origin, inputs, started, results, result_ids = await _resume(
                 self.runtime, store, next_request, delegated, operation,
                 OperationInvocation(operation.name, inputs=selected.inputs, resume_run_id=current.run_id),
-                self.resolve_operation)
+                self.resolve_operation, requirement_plans=requirement_plans)
             state = OperationState(origin, next_request.run_id, next_request.session_id,
                                    MappingProxyType(inputs), MappingProxyType(results), MappingProxyType(result_ids))
             step = operation.next_step(state)
+            try:
+                _check_requirements(operation, step, started, results, requirement_plans)
+            except OperationError:
+                from .contracts import IdempotencyConflict
+                raise IdempotencyConflict('Reserved requirements changed') from None
             unfinished = set(started) - set(results)
             if isinstance(step, CompleteOperation):
                 if unfinished:
@@ -386,14 +559,15 @@ class DurableOperationRunner:
             await store.request_operation_resume(run_id, current.run_id, idempotency_key, fingerprint, now=self.now())
             return await self.get_run(run_id, context)
 
-    async def _authorize_recovery_delegation(self, origin, context, session):
+    async def _authorize_recovery_delegation(self, origin, context, session, *, completed_requirements=False):
         try:
             await self.runtime.authorize(context, 'operation.continue', session, audience=context.audience)
         except PermissionError:
             # Like automatic continuation, a confirmed rejection of the
             # original delegated authority permanently closes this operation.
             # Interactive caller denial alone must never revoke another run.
-            await self.runtime.services.store.stop_durable_operation(origin, 'revoked')
+            options = {'completed_requirements': True} if completed_requirements else {}
+            await self.runtime.services.store.stop_durable_operation(origin, 'revoked', **options)
             raise
 
     @staticmethod
@@ -414,7 +588,7 @@ class DurableOperationRunner:
         current = await self.runtime.get_run(row['current_run_id'], context)
         state = current.status
         pending = getattr(self.runtime.services.store, 'pending_operation_resume', None)
-        if row['state'] == 'active' and state == 'failed' and pending is not None:
+        if row['state'] == 'active' and state in {'failed', 'success'} and pending is not None:
             recovery = await pending(row['origin_run_id'], current.run_id)
             if recovery is None:
                 # A different writer may have consumed the ticket between the
@@ -456,10 +630,22 @@ class DurableOperationRunner:
         async with self._lock:
             row = await self.runtime.services.store.durable_operation(run_id)
             current = await self.runtime.get_run(row['current_run_id'], context)
-            if current.terminal and current.status not in {'timed_out', 'interrupted', 'failed'}:
+            completed = False
+            if current.status == 'success':
+                source = await self.runtime.services.store.accepted_request(current.run_id)
+                try:
+                    completed = self.definition(source.request.continuation).completed_resume_revision is not None
+                except PermissionError:
+                    pass
+                lookup = getattr(self.runtime.services.store, 'pending_operation_resume', None)
+                pending = await lookup(row['origin_run_id'], current.run_id) if callable(lookup) else None
+                completed = completed or bool(pending and pending.get('requirements'))
+            if current.terminal and current.status not in {'timed_out', 'interrupted', 'failed'} and not completed:
                 return await self.get_run(row['origin_run_id'], context)
-            await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], 'cancelled')
-            await self.runtime.cancel(row['current_run_id'], context)
+            options = {'completed_requirements': True} if completed else {}
+            await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], 'cancelled', **options)
+            if current.status != 'success':
+                await self.runtime.cancel(row['current_run_id'], context)
         return await self.get_run(row['origin_run_id'], context)
 
     async def events(self, run_id, after, context):
@@ -521,7 +707,7 @@ class DurableOperationRunner:
                 if current is None or not current.terminal:
                     continue
                 pending = getattr(store, 'pending_operation_resume', None)
-                resumed_failure = (current.status == 'failed' and pending is not None
+                resumed_failure = (current.status in {'failed', 'success'} and pending is not None
                                    and await pending(row['origin_run_id'], current.run_id))
                 if current.status not in {'timed_out', 'interrupted'} and not resumed_failure:
                     await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], current.status)

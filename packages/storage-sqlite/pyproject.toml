@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "openagent-storage-sqlite"
-version = "1.1.3"
+version = "1.1.4"
 requires-python = ">=3.11"
-dependencies = ["openagent-core==1.1.3"]
+dependencies = ["openagent-core==1.1.4"]
 [project.optional-dependencies]
 postgres-migration = ["psycopg>=3.2,<4"]
 

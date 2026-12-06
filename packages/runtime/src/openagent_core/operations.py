@@ -37,6 +37,10 @@ class OperationError(RuntimeError):
     """An operation cannot safely advance."""
 
 
+class OperationRequirementsChanged(OperationError):
+    """A reserved requirements continuation no longer matches its approved plan."""
+
+
 class OperationPending(TimeoutError):
     """A trusted adapter observed read-only readiness still pending, without an effect.
 
@@ -137,11 +141,14 @@ class StagedOperation:
     name: str
     version: int
     next_step: Callable[[OperationState], OperationStep]
+    completed_resume_revision: str | None = None
 
     def __post_init__(self):
         _check_key(self.name)
         if type(self.version) is not int or self.version < 1 or not callable(self.next_step):
             raise ValueError('An operation requires a positive version and a stage selector')
+        if self.completed_resume_revision is not None:
+            _check_key(self.completed_resume_revision)
 
 
 def _check_key(key: str) -> None:
@@ -391,20 +398,35 @@ async def resolve_operation(selector, request: RunRequest, context: ExecutionCon
     return invocation
 
 
-async def _resume(runtime, store, request, context, operation, invocation, selector):
+async def _resume(runtime, store, request, context, operation, invocation, selector, *,
+                  completed_source=None, requirement_plans=None):
     chain, seen = [], {request.run_id}
     durable_origin = None
     previous = invocation.resume_run_id
+    successor = request.run_id
     while previous is not None:
         if not isinstance(previous, str) or not previous or previous in seen or len(chain) >= _MAX_RESUMES:
             raise OperationError('Invalid or exhausted operation checkpoint ancestry')
         seen.add(previous)
         old = await runtime.get_run(previous, context)
-        if old.session_id != request.session_id or old.tenant_id != context.tenant_id or old.status not in _RESUMABLE:
+        completed = old.status == 'success'
+        if old.session_id != request.session_id or old.tenant_id != context.tenant_id or (old.status not in _RESUMABLE and not completed):
             raise PermissionError('Operation continuation requires an interrupted or failed run in this session')
         accepted = await runtime.accepted_request(previous, context)
         fields = ('author', 'initiator', 'authority', 'audience', 'scopes', 'delegation_id', 'deferred', 'parent_run_id')
         from .durable_operations import OperationRunRequest
+        if completed:
+            if not isinstance(request, OperationRunRequest):
+                raise PermissionError('Completed checkpoints require an authorized requirements continuation')
+            preview = previous == completed_source and previous == invocation.resume_run_id
+            if not preview:
+                lookup = getattr(store, 'operation_resume_for_source', None)
+                ticket = await lookup(request.continuation.origin_run_id, previous) if lookup else None
+                if (not ticket or ticket['state'] != 'admitted' or ticket['next_run_id'] != successor
+                        or not ticket.get('requirements')):
+                    raise PermissionError('Completed checkpoint has no admitted requirements proof')
+                if requirement_plans is not None:
+                    requirement_plans.append(ticket['requirements'])
         handoff = (isinstance(request, OperationRunRequest) and request.continuation.handoff_run_id
                    and not accepted.deferred and not accepted.delegation_id)
         checked = tuple(field for field in fields if not handoff or field not in {'delegation_id', 'deferred'})
@@ -415,6 +437,7 @@ async def _resume(runtime, store, request, context, operation, invocation, selec
             if isinstance(accepted.request, OperationRunRequest) and context.deferred:
                 descriptor = accepted.request.continuation
                 durable_origin = descriptor.checkpoint_origin_run_id or descriptor.origin_run_id
+                successor = previous
                 previous = descriptor.previous_run_id or descriptor.handoff_run_id
                 continue
             raise OperationError('No staged operation checkpoint was found')
@@ -422,6 +445,7 @@ async def _resume(runtime, store, request, context, operation, invocation, selec
         if start.get('name') != operation.name or start.get('version') != operation.version:
             raise OperationError('Operation checkpoint definition has changed')
         chain.append(events)
+        successor = previous
         previous = start.get('resume_run_id')
 
     origin_run_id = durable_origin or chain[-1][0].run_id
@@ -457,13 +481,14 @@ def _input_object(value) -> dict[str, Any]:
     return json.loads(_encode(dict(value)))
 
 
-async def run_operation(runtime, request, context, operation, invocation, selector, inference) -> str:
+async def run_operation(runtime, request, context, operation, invocation, selector, inference, *, definition_provider=None) -> str:
     """Run the selected, versioned definition inside its admitted chat run."""
     from .runtime import current_execution_context, current_run_id, current_runtime
 
     if current_runtime() is not runtime or current_execution_context() != context or current_run_id() != request.run_id:
         raise PermissionError('A staged operation requires its exact admitted run')
     store = runtime.services.store
+    requirement_plans = []
     if not callable(getattr(store, 'start_operation', None)) or not callable(getattr(store, 'operation_events', None)):
         raise OperationError('The runtime store does not support operation checkpoints')
     if invocation.resume_run_id is None:
@@ -472,7 +497,10 @@ async def run_operation(runtime, request, context, operation, invocation, select
     else:
         origin_run_id, inputs, started, results, result_run_ids = await _resume(
             runtime, store, request, context, operation, invocation, selector,
+            requirement_plans=requirement_plans,
         )
+    if any(proof['input_digest'] != _digest(inputs) for proof in requirement_plans):
+        raise OperationRequirementsChanged('Requirements input no longer matches its checkpoint')
     result_bytes = sum(len(_encode(value)) for value in results.values())
     session = ResourceRef('session', context.tenant_id, context.session_id)
     await runtime.authorize(context, 'run.execute', session, audience=context.audience)
@@ -488,6 +516,7 @@ async def run_operation(runtime, request, context, operation, invocation, select
                                MappingProxyType(copy.deepcopy(inputs)), MappingProxyType(copy.deepcopy(results)),
                                MappingProxyType(dict(result_run_ids)))
         step = operation.next_step(state)
+        _check_requirements(operation, step, started, results, requirement_plans)
         if isinstance(step, CompleteOperation):
             if not isinstance(step.output, str) or not step.output.strip() or len(step.output.encode()) > _MAX_VALUE_BYTES:
                 raise OperationError('The operation did not produce a bounded final answer')
@@ -500,8 +529,16 @@ async def run_operation(runtime, request, context, operation, invocation, select
         if step.key in started and (started[step.key] != digest or not _safe_to_retry(step)):
             raise OperationError('A previous operation stage has an uncertain effect; reconcile it before retrying')
         await runtime.authorize(context, 'run.execute', session, audience=context.audience)
+        if requirement_plans:
+            current_definition = definition_provider() if definition_provider else operation
+            _check_requirements(current_definition, current_definition.next_step(state), started, results, requirement_plans)
         stamp = {'key': step.key, 'step_digest': digest}
         await store.append_event(request.run_id, STEP_STARTED, stamp)
+        if requirement_plans:
+            started[step.key] = digest
+            await runtime.authorize(context, 'run.execute', session, audience=context.audience)
+            current_definition = definition_provider() if definition_provider else operation
+            _check_requirements(current_definition, current_definition.next_step(state), started, results, requirement_plans)
         output = await _execute_step(runtime, inference, step)
         encoded = _encode(output)
         result_bytes += len(encoded)
@@ -511,3 +548,16 @@ async def run_operation(runtime, request, context, operation, invocation, select
         results[step.key] = json.loads(encoded)
         result_run_ids[step.key] = request.run_id
         await store.append_event(request.run_id, STEP_COMPLETED, {**stamp, 'output': results[step.key]})
+
+
+def _check_requirements(operation, step, started, results, proofs):
+    for proof in proofs:
+        key = proof['next_step_key']
+        if key in results:
+            if started.get(key) != proof['next_step_digest']:
+                raise OperationRequirementsChanged('Completed requirements checkpoint changed')
+            continue
+        if (operation.completed_resume_revision != proof['revision']
+                or not isinstance(step, (ToolStep, WaitStep, CompletionStep))
+                or step.key != key or _step_digest(step) != proof['next_step_digest']):
+            raise OperationRequirementsChanged('Reserved requirements changed before their first effect')

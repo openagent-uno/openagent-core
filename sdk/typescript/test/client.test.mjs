@@ -82,3 +82,24 @@ test('failed-operation resume keeps the logical origin and key; uncertain accept
       {session_id:'session-a',idempotency_key:'recovery-a'}]);
   } finally { await new Promise(resolve=>server.close(resolve)); }
 });
+
+test('requirements discovery binds identity and explicit revision; uncertain post is never replayed', async () => {
+  const calls=[];
+  const options={origin_run_id:'origin-a',segment_run_id:'segment-a',tenant_id:'tenant-a',session_id:'session-a',
+    status:'success',eligible:true,intent:'requirements',requirements_revision:'review-b',reason:null};
+  const server=createServer(async(request,response)=>{
+    let raw=''; for await(const chunk of request) raw+=chunk;
+    calls.push([request.method,request.url,raw ? JSON.parse(raw) : null]);
+    if(request.method==='POST'){request.socket.destroy();return;}
+    response.setHeader('Content-Type','application/json'); response.end(JSON.stringify(options));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  try{
+    const client=new RunClient(`http://127.0.0.1:${server.address().port}`,()=>({}));
+    assert.deepEqual(await client.resumeOptions('origin-a','session-a'),options);
+    await assert.rejects(()=>client.resumeRequirements('origin-a','session-a','revision-a','segment-a','review-b'),AcceptanceUncertain);
+    assert.deepEqual(calls,[['GET','/api/v1/runs/origin-a/resume?session_id=session-a',null],
+      ['POST','/api/v1/runs/origin-a/resume',{session_id:'session-a',idempotency_key:'revision-a',intent:'requirements',
+        expected_segment_run_id:'segment-a',requirements_revision:'review-b'}]]);
+  }finally{await new Promise(resolve=>server.close(resolve));}
+});

@@ -25,7 +25,9 @@ from .modules import (MODULE_API_VERSION, MODULE_SURFACES, CapabilityContributio
     ModuleReferenceInspector, ModuleResolutionError,
     ModuleStatus, ReconfigureReceipt, RuntimeProfile, ServiceBinding, ServiceRegistry)
 
-__version__ = '1.1.3'
+from .operation_requirements import OperationResumeOptions
+
+__version__ = '1.1.4'
 __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','ProviderHistory','ProviderHistoryMessage','ProviderAccount','ProviderRoute','ProviderAdmission','PrincipalRef','ExecutionContext',
     'CapabilityLease','ResourceRef','RunRequest','RunAdmissionReadiness','RunAdmissionPending','WorkerLeaseExpired','deferred_admission_requested','AcceptedRunRequest','RunRecord','RunEvent','RunEventPage','RunFinalAnswer','RunReplayReader','Authorizer','ConfirmedDelivery',
     'AutomationRunKind','AutomationRunCancellationStore',
@@ -40,4 +42,4 @@ __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','Pr
     'ModuleContext','ModuleContribution','ModuleDescriptor','ModuleInstance','ModuleMigration',
     'ModuleReconfigurationError','ModuleReferenceConflict','ModuleReferenceInspector',
     'ModuleResolutionError','ModuleStatus','ReconfigureReceipt',
-    'RuntimeProfile','ServiceBinding','ServiceRegistry']
+    'RuntimeProfile','ServiceBinding','ServiceRegistry','OperationResumeOptions']

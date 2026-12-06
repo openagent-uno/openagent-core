@@ -309,7 +309,7 @@ class SqliteRuntimeStore:
                             raise IdempotencyConflict('The handoff source is unavailable or already claimed')
                 else:
                     previous=db.execute('SELECT * FROM session_runs WHERE id=?',(continuation.previous_run_id,)).fetchone()
-                    recovering = bool(previous is not None and previous['status']=='failed'
+                    recovering = bool(previous is not None and previous['status'] in {'failed','success'}
                                       and operation_resumes.matches(db, continuation, request.run_id))
                     if previous is None or previous['status'] not in {'timed_out','interrupted'} and not recovering:
                         raise IdempotencyConflict('The previous segment is not resumable')
@@ -609,7 +609,9 @@ class SqliteRuntimeStore:
             WHERE d.state='active' AND s.visibility<>'quarantined' ORDER BY r.created_at_ms,d.origin_run_id LIMIT 100''')
         return tuple(dict(row) for row in rows)
 
-    def _stop_durable_operation(self,origin_run_id,state):
+    def _stop_durable_operation(self,origin_run_id,state,*,completed_requirements=False):
+        if type(completed_requirements)is not bool:
+            raise ValueError('Invalid completed requirements cancellation mode')
         if state not in {'success','failed','cancelled','rejected','skipped','expired','exhausted','revoked'}:
             raise ValueError('Unsupported durable operation outcome')
         with self._transaction() as db:
@@ -619,9 +621,11 @@ class SqliteRuntimeStore:
             if current is None:
                 return
             invalidating=state in {'cancelled','expired','exhausted','revoked'}
-            if state=='failed' and operation_resumes.pending(db,origin_run_id,current['current_run_id']) is not None:
-                return
-            eligible={'active','failed'} if invalidating else {'active'}
+            if state in {'failed','success'}:
+                ticket=operation_resumes.pending(db,origin_run_id,current['current_run_id'])
+                if ticket is not None and (state=='failed' or ticket.get('requirements') is not None):
+                    return
+            eligible=({'active','failed'}|({'success'} if completed_requirements else set())) if invalidating else {'active'}
             changed=0
             if current['state'] in eligible:
                 changed=db.execute('UPDATE durable_operations SET state=? WHERE origin_run_id=?',
@@ -987,6 +991,7 @@ class SqliteRuntimeStore:
     durable_operations = _serialized(_durable_operations)
     operation_resume = _serialized(operation_resumes.operation_resume)
     pending_operation_resume = _serialized(operation_resumes.pending_operation_resume)
+    operation_resume_for_source = _serialized(operation_resumes.operation_resume_for_source)
     request_operation_resume = _serialized(operation_resumes.request_operation_resume)
     stop_durable_operation = _serialized(_stop_durable_operation)
     durable_operation_events = _serialized(_durable_operation_events)
