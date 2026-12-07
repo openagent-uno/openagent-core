@@ -1,5 +1,8 @@
 # Skills
 
+Skills are Markdown instructions for the model. Reusable executable bodies with
+evidence-based versioning are [procedures](procedures.md).
+
 OpenAgent Core owns installed skill search and lifecycle. The agent uses
 `skill_search`, `skill_view` and `skill_manage`. Hosts can expose the same
 operations through `openagent_core.workspace_administration.SkillsLibrary`

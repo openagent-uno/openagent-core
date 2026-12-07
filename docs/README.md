@@ -1,5 +1,10 @@
 # OpenAgent core documentation
 
+Unreleased source after 1.1.4: [typed programs](typed-programs.md) compile validated
+program data onto staged and durable operations with an explicit decision budget,
+and [versioned procedures](procedures.md) admit reusable program bodies on replayed
+evidence. Source tests exist; installed-cohort qualification is a separate gate.
+
 [Core 1.1.4 source candidate](releases/v1.1.4.md) adds explicit, default-deny
 [completed-requirements continuation](durable-operations.md#explicit-completed-requirements-continuation-114-candidate)
 with authenticated read-only discovery and unchanged original execution bounds.

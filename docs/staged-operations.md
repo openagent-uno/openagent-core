@@ -35,6 +35,10 @@ executor = AgentExecutor(
 )
 ```
 
+A host that wants the stages themselves to be validated data, chosen per
+request, registers [typed programs](typed-programs.md): one `StagedOperation`
+whose selector interprets a program over named capabilities.
+
 `next_step` is a synchronous data-mapping function. It receives a detached
 snapshot of the original inputs, completed results and the run that produced
 each result (`result_run_ids`). It returns the next declared stage, without
