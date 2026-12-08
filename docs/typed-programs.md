@@ -57,9 +57,11 @@ by a computed name.
 | `revision` | Contract revision, pinned by [procedures](procedures.md). |
 
 Arguments are validated against `input_schema` before dispatch. Literal
-arguments are checked when the envelope is built; arguments that contain
-references are checked when they resolve. Schema validation uses `jsonschema`
-from the `engine` extra.
+arguments are checked when the envelope is built. References still allow the
+validator to reject missing or unexpected keys in literal objects at admission.
+An object supplied entirely by a reference and requirements that depend on a
+referenced value are checked after resolution. Schema validation uses
+`jsonschema` from the `engine` extra.
 
 ## Program data
 

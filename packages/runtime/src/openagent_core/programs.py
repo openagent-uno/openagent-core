@@ -545,10 +545,9 @@ class _Validator:
         except (TypeError, ValueError):
             self.fail('invalid_arguments', 'Arguments are a JSON object', path)
         self.collect(arguments, path)
-        if not _has_reference(arguments):
-            errors = self.validate_arguments(capability, arguments)
-            if errors:
-                self.fail('invalid_arguments', 'Arguments do not match the capability schema: ' + errors[0], path)
+        errors = self.validate_arguments(capability, arguments)
+        if errors:
+            self.fail('invalid_arguments', 'Arguments do not match the capability schema: ' + errors[0], path)
         return arguments
 
     def collect(self, value: Any, path: str) -> None:
@@ -806,6 +805,9 @@ class TypedPrograms:
 
     def argument_errors(self, capability: ProgramCapability, arguments: Any) -> list[str]:
         """Deterministic schema violations for program-visible arguments."""
+        return self._argument_errors(capability, arguments)
+
+    def _argument_errors(self, capability: ProgramCapability, arguments: Any, *, template: bool = False) -> list[str]:
         schema = dict(capability.input_schema)
         if not schema:
             return []
@@ -815,10 +817,18 @@ class TypedPrograms:
 
             Draft202012Validator.check_schema(schema)
             validator = self._validators[capability.name] = Draft202012Validator(schema)
-        return sorted(error.message[:200] for error in validator.iter_errors(arguments))[:4]
+        errors = validator.iter_errors(arguments)
+        if template and _has_reference(arguments):
+            # An unresolved value can change its type or the applicable
+            # conditional schema, but not an enclosing literal object's keys.
+            errors = (error for error in errors if error.validator in {'required', 'additionalProperties'}
+                      and _reference(error.instance) is None
+                      and not {'then', 'else'}.intersection(error.absolute_schema_path))
+        return sorted(error.message[:200] for error in errors)[:4]
 
     def _validator(self, scopes, bindings, **options) -> _Validator:
-        return _Validator(self.capabilities, scopes, bindings, validate_arguments=self.argument_errors, **options)
+        return _Validator(self.capabilities, scopes, bindings, validate_arguments=(
+            lambda capability, arguments: self._argument_errors(capability, arguments, template=True)), **options)
 
     def envelope(self, program: Mapping[str, Any], *, parameters: Mapping[str, Any] | None = None,
                  scopes: Iterable[str] = (), budget: ProgramBudget | Mapping[str, Any] | None = None,

@@ -438,6 +438,53 @@ class TypedProgramTests(unittest.TestCase):
             self.envelope({**PROGRAM, 'postcondition': {'capability': 'shelf.put', 'args': {'shelf': 'out', 'quantity': 1},
                                                         'expect': {'path': 'ok', 'op': 'truthy'}}})
 
+    def test_references_do_not_hide_literal_required_or_unexpected_keys(self):
+        program = {'objective': 'Wait for the observed shelf', 'steps': [
+            {'id': 'job', 'do': 'call', 'capability': 'job.read'},
+            {'id': 'wait', 'do': 'wait', 'capability': 'shelf.read', 'args': {},
+             'until': {'path': 'count', 'op': 'ge', 'value': 1}},
+        ]}
+        value = {'$ref': 'job.state'}
+        for args, diagnostic in (({'id': value}, 'required property'),
+                                 ({'shelf': value, 'id': value}, 'Additional properties')):
+            with self.subTest(args=args), self.assertRaises(ProgramError) as rejected:
+                self.envelope({**program, 'steps': [program['steps'][0], {**program['steps'][1], 'args': args}]})
+            self.assertEqual(rejected.exception.code, 'invalid_arguments')
+            self.assertIn(diagnostic, str(rejected.exception))
+        valid = {**program, 'steps': [program['steps'][0], {**program['steps'][1], 'args': {'shelf': value}}]}
+        self.world.job = 'b'
+        report, _ = drive(self.programs, self.envelope(valid), self.world)
+        self.assertEqual(report['status'], 'completed')
+        self.assertEqual(self.world.named('shelf.read'), [{'shelf': 'b'}])
+
+    def test_symbolic_objects_and_value_dependent_schema_stay_deferred(self):
+        schema = {'type': 'object', 'properties': {'payload': SHELF}}
+        conditional = {**SHELF, 'properties': {**SHELF['properties'], 'count': {'type': 'integer'}},
+                       'if': {'properties': {'shelf': {'const': 'a'}}}, 'else': {'required': ['count']}}
+        capabilities = ProgramCapabilities((
+            ProgramCapability('nested.read', 'records', 'nested', schema),
+            ProgramCapability('conditional.read', 'records', 'conditional', conditional),
+        ))
+        programs = TypedPrograms(capabilities)
+        def check(capability, args, parameter):
+            plan = {'objective': 'Inspect the argument after it resolves', 'steps': [
+                {'id': 'read', 'do': 'call', 'capability': capability, 'args': args}]}
+            return programs.envelope(plan, parameters={'input': parameter})
+
+        value = {'$input': 'input'}
+        with self.assertRaises(ProgramError) as rejected:
+            check('nested.read', {'payload': {'id': value}}, 'a')
+        self.assertEqual(rejected.exception.code, 'invalid_arguments')
+        deferred = check('nested.read', {'payload': value}, {'shelf': 'a'})
+        result = programs.simulate(deferred, lambda name, args, step: {'ok': args == {'payload': {'shelf': 'a'}}})
+        self.assertEqual(result['report']['status'], 'completed')
+        deferred = check('conditional.read', {'shelf': value}, 'a')
+        result = programs.simulate(deferred, lambda name, args, step: {'ok': args == {'shelf': 'a'}})
+        self.assertEqual(result['report']['status'], 'completed')
+        deferred = check('conditional.read', {'shelf': value}, 'b')
+        result = programs.simulate(deferred, lambda name, args, step: self.fail('Invalid arguments reached a tool'))
+        self.assertEqual((result['report']['status'], result['report']['code']), ('blocked', 'invalid_arguments'))
+
     def test_envelope_is_canonical_and_selection_is_stable(self):
         envelope = self.envelope()
         self.assertEqual(self.programs.envelope(envelope['program'], parameters=envelope['parameters'],
