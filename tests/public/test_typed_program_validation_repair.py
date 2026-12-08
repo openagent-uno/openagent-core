@@ -310,6 +310,31 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(self.rejected(WRITE, postcondition={**POST, 'args': {'id': {'$ref': 'later.id'}}}),
                          'invalid_reference')
 
+    def test_control_predicates_reject_subject_paths_before_dispatch(self):
+        programs = TypedPrograms(capabilities())
+        literal = {'path': 'check.count', 'op': 'ge', 'value': 1}
+        reference = {'ref': 'check.count', 'op': 'ge', 'value': 1}
+        branch = {'id': 'gate', 'do': 'branch', 'when': reference, 'then': [WRITE]}
+        loop = {'id': 'loop', 'do': 'repeat', 'times': 2, 'body': [READ], 'until': reference}
+        for predicate in (literal, {'all': [reference, {'any': [{'not': literal}]}]}):
+            cases = (
+                (program(READ, {**branch, 'when': predicate}), 'steps[1].when'),
+                (program({**loop, 'until': predicate}), 'steps[0].until'),
+            )
+            for plan, path in cases:
+                with self.subTest(path=path, predicate=predicate), self.assertRaises(ProgramError) as rejected:
+                    programs.envelope(plan, scopes=SCOPES, bindings=BINDINGS)
+                self.assertEqual(rejected.exception.code, 'invalid_guard_path')
+                self.assertTrue(rejected.exception.path.startswith(path))
+                self.assertIn('Use "ref" with an earlier node', str(rejected.exception))
+
+        # A previously admitted envelope with an invalid path must not dispatch a later call on restart.
+        envelope = programs.envelope(program(READ, branch), scopes=SCOPES, bindings=BINDINGS)
+        envelope['program']['steps'][1]['when'] = literal
+        step = programs._next_step(state(envelope, {'check': {'ok': True, 'count': 2}}))
+        self.assertIsInstance(step, CompleteOperation)
+        self.assertEqual(json.loads(step.output)['reason'], 'invalid_guard_path')
+
     def test_supported_references_still_compile(self):
         programs = TypedPrograms(capabilities(), max_budget=ProgramBudget(steps=64))
         envelope = programs.envelope(program(

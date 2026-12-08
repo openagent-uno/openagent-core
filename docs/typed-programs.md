@@ -148,8 +148,12 @@ References are exact objects: `{"$input": "name.path"}` reads an envelope
 parameter and `{"$ref": "node.path"}` reads an earlier receipt. Predicates are
 data: `path` or `ref`, an operator (`eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`,
 `contains`, `exists`, `absent`, `truthy`, `falsy`) and a value, combined with
-`all`, `any` and `not`. An unresolved operand is false. An unresolved argument
-is the typed failure `unresolved_reference`, without a call.
+`all`, `any` and `not`. A `path` reads the subject receipt of a call expectation,
+wait, or postcondition. `branch.when` and `repeat.until` read earlier receipts
+with `ref`, for example `{"ref":"check.count","op":"ge","value":1}`. Admission
+rejects a nonempty `path` in those controls with `invalid_guard_path`. A
+control with unresolved evidence stops with `guard_unresolved`. An unresolved
+argument produces `unresolved_reference` before dispatch.
 
 A receipt is the tool's structured result. `"ok": false` is a failure whose
 `code` selects a declared alternative. A program holds at most 128 nodes,

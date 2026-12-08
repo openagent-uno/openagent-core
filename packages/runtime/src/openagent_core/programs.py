@@ -672,7 +672,7 @@ class _Validator:
             return
 
     def predicate(self, value: Any, path: str, depth: int = 0, *,
-                  output_schema: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                  output_schema: Mapping[str, Any] | None = None, subject_available: bool = True) -> dict[str, Any]:
         if not isinstance(value, Mapping) or depth > 6:
             self.fail('invalid_predicate', 'A predicate is bounded typed data', path)
         for combinator in ('all', 'any'):
@@ -681,11 +681,13 @@ class _Validator:
                 if set(value) != {combinator} or not isinstance(items, list) or not 1 <= len(items) <= 16:
                     self.fail('invalid_predicate', 'A combinator holds one to sixteen predicates', path)
                 return {combinator: [self.predicate(item, f'{path}.{combinator}', depth + 1,
-                                                    output_schema=output_schema) for item in items]}
+                                                    output_schema=output_schema, subject_available=subject_available)
+                                     for item in items]}
         if 'not' in value:
             if set(value) != {'not'}:
                 self.fail('invalid_predicate', 'A negation holds one predicate', path)
-            return {'not': self.predicate(value['not'], path + '.not', depth + 1, output_schema=output_schema)}
+            return {'not': self.predicate(value['not'], path + '.not', depth + 1,
+                                          output_schema=output_schema, subject_available=subject_available)}
         operation = value.get('op')
         if set(value) - {'path', 'ref', 'op', 'value'} or operation not in _UNARY | _BINARY:
             self.fail('invalid_predicate', 'A predicate compares one operand with a known operator', path)
@@ -704,6 +706,9 @@ class _Validator:
         else:
             if target and any(not part for part in target.split('.')):
                 self.fail('invalid_predicate', 'A predicate path has no empty segments', path)
+            if target and not subject_available:
+                self.fail('invalid_guard_path', 'This control predicate has no subject receipt. '
+                          'Use "ref" with an earlier node and its receipt path', path)
             if target and output_schema is not None:
                 self.receipt_path(output_schema, target, path)
             result['path'] = target or ''
@@ -720,8 +725,10 @@ class _Validator:
         return result
 
     def optional_predicate(self, value: Any, path: str, *,
-                           output_schema: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
-        return None if value is None else self.predicate(value, path, output_schema=output_schema)
+                           output_schema: Mapping[str, Any] | None = None,
+                           subject_available: bool = True) -> dict[str, Any] | None:
+        return None if value is None else self.predicate(value, path, output_schema=output_schema,
+                                                         subject_available=subject_available)
 
     def seconds(self, value: Any, default: float, low: float, high: float, path: str) -> float | int:
         if value is None:
@@ -788,7 +795,7 @@ class _Validator:
     def _branch(self, value, node_id, path, depth, loops):
         if value.get('when') is None:
             self.fail('invalid_node', 'A branch requires its condition', path)
-        when = self.predicate(value['when'], path + '.when')
+        when = self.predicate(value['when'], path + '.when', subject_available=False)
         self.show(node_id)
         return {'id': node_id, 'do': 'branch', 'when': when,
                 'then': self.steps(value.get('then'), path + '.then', depth + 1, loops),
@@ -808,7 +815,7 @@ class _Validator:
             body = self.steps(value.get('body'), path + '.body', depth + 1, loops + 1)
             if not body:
                 self.fail('invalid_node', 'A repetition requires a body', path)
-            until = self.optional_predicate(value.get('until'), path + '.until')
+            until = self.optional_predicate(value.get('until'), path + '.until', subject_available=False)
         finally:
             self.frames.pop()
         return {'id': node_id, 'do': 'repeat', 'times': times, 'until': until, 'body': body}
