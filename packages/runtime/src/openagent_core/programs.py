@@ -91,6 +91,59 @@ class ProgramError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class ProgramSettlement:
+    """Wait for a started finite write with an exact, separately authorized read."""
+
+    capability: str
+    argument: str
+    receipt_path: str
+    state_path: str
+    success: tuple[str, ...]
+    failure: tuple[str, ...] = ()
+    timeout_seconds: float = 600
+    interval_seconds: float = 2
+    apply_when: tuple[str, str] | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.capability, str) or not _NAME.fullmatch(self.capability):
+            raise ValueError('A settlement requires a bounded read capability name')
+        if not isinstance(self.argument, str) or not _ARGUMENT.fullmatch(self.argument):
+            raise ValueError('A settlement requires a public handle argument')
+        paths = [self.receipt_path, self.state_path]
+        if self.apply_when is not None:
+            if (not isinstance(self.apply_when, tuple) or len(self.apply_when) != 2
+                    or not isinstance(self.apply_when[1], str) or not _NAME.fullmatch(self.apply_when[1])):
+                raise ValueError('A settlement selector is a receipt path and an exact text value')
+            paths.append(self.apply_when[0])
+        if any(not isinstance(path, str) or len(path) > 160 or
+               any(not _NAME.fullmatch(part) for part in path.split('.')) for path in paths):
+            raise ValueError('Settlement paths have bounded nonempty segments')
+        if (not self.success or any(not isinstance(states, tuple) or len(states) > 16 or
+                any(not isinstance(state, str) or not _NAME.fullmatch(state) for state in states)
+                for states in (self.success, self.failure))):
+            raise ValueError('A settlement requires bounded terminal states and at least one success')
+        states = self.success + self.failure
+        if len(set(states)) != len(states):
+            raise ValueError('Settlement terminal states must be distinct')
+        for seconds, limit in ((self.timeout_seconds, 10800), (self.interval_seconds, 60)):
+            if type(seconds) not in (int, float) or not 0.1 <= seconds <= limit:
+                raise ValueError('Settlement timing is outside the receipt wait bounds')
+        if self.timeout_seconds > 3600 and self.interval_seconds < 15:
+            raise ValueError('Extended settlement waits require at least 15 seconds between reads')
+
+    def contract(self) -> dict[str, Any]:
+        contract = {
+            'capability': self.capability, 'argument': self.argument,
+            'receipt_path': self.receipt_path, 'state_path': self.state_path,
+            'success': sorted(self.success), 'failure': sorted(self.failure),
+            'timeout_seconds': float(self.timeout_seconds), 'interval_seconds': float(self.interval_seconds),
+        }
+        if self.apply_when is not None:
+            contract['apply_when'] = list(self.apply_when)
+        return contract
+
+
+@dataclass(frozen=True, slots=True)
 class ProgramCapability:
     """One public capability name bound to an exact tool and replay contract.
 
@@ -100,6 +153,7 @@ class ProgramCapability:
     and is never retried. ``retryable_outcomes`` lists typed failure codes the
     tool attests as applied-nothing; only those may be retried by a program.
     ``bound_arguments`` are supplied by the host envelope, never by a program.
+    ``settlement`` declares an implicit read checkpoint after a finite start.
     """
 
     name: str
@@ -116,6 +170,7 @@ class ProgramCapability:
     outcomes: tuple[str, ...] = ()
     retryable_outcomes: tuple[str, ...] = ()
     timeout_seconds: float = 60
+    settlement: ProgramSettlement | None = None
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not _NAME.fullmatch(self.name):
@@ -149,6 +204,8 @@ class ProgramCapability:
         if (isinstance(self.timeout_seconds, bool) or not isinstance(self.timeout_seconds, (int, float))
                 or not math.isfinite(self.timeout_seconds) or not 0.1 <= self.timeout_seconds <= 3600):
             raise ValueError('A capability deadline must be bounded seconds')
+        if self.settlement is not None and (self.effect != 'write' or not isinstance(self.settlement, ProgramSettlement)):
+            raise ValueError('Only write capabilities may declare a settlement')
 
     @property
     def replayable(self) -> bool:
@@ -165,7 +222,7 @@ class ProgramCapability:
         This is pinned into an envelope at admission. A restart dispatches
         nothing unless the registered capability still has this exact contract.
         """
-        return {
+        contract = {
             'name': self.name, 'source_id': self.source_id, 'tool_name': self.tool_name,
             'input_schema': json.loads(canonical_json(dict(self.input_schema))),
             'effect': self.effect, 'idempotent': self.idempotent, 'scopes': sorted(self.scopes),
@@ -175,6 +232,9 @@ class ProgramCapability:
             'bound_arguments': sorted(self.bound_arguments),
             'timeout_seconds': float(self.timeout_seconds),
         }
+        if self.settlement is not None:
+            contract['settlement'] = self.settlement.contract()
+        return contract
 
 
 class ProgramCapabilities:
@@ -188,6 +248,12 @@ class ProgramCapabilities:
         self._by_tool = {(item.source_id, item.tool_name): item for item in items}
         if len(self._by_name) != len(items) or len(self._by_tool) != len(items):
             raise ValueError('Capability names and exact tools must be unique')
+        for item in items:
+            if item.settlement is None:
+                continue
+            reader = self.get(item.settlement.capability)
+            if reader is None or reader.effect != 'read' or item.settlement.argument in reader.reserved_arguments:
+                raise ValueError('A settlement must name a registered read and a public argument')
 
     def __iter__(self):
         return iter(self._by_name.values())
@@ -216,11 +282,16 @@ class ProgramCapabilities:
         for name, item in sorted(self._by_name.items()):
             if granted is not None and not set(item.scopes) <= granted:
                 continue
-            result.append({
+            if granted is not None and item.settlement and not set(self.get(item.settlement.capability).scopes) <= granted:
+                continue
+            description = {
                 'capability': name, 'effect': item.effect, 'description': item.description,
                 'args': json.loads(canonical_json(dict(item.input_schema))),
                 'outcomes': sorted(item.outcomes), 'retryable_outcomes': sorted(item.retryable_outcomes),
-            })
+            }
+            if item.settlement is not None:
+                description['settlement'] = item.settlement.contract()
+            result.append(description)
         return result
 
 
@@ -644,6 +715,10 @@ class _Validator:
             retry = {'on': sorted(codes), 'attempts': attempts, 'wait': hold}
         # The receipt exists once the call has an outcome: failure branches may read it.
         self.show(node_id)
+        if (settlement := capability.settlement) is not None:
+            reader = self.capability(settlement.capability, path + '.settlement', read_only=True)
+            self.arguments(reader, {settlement.argument: {'$ref': f'{node_id}.{settlement.receipt_path}'}},
+                           path + '.settlement.args')
         branches = {}
         for code in sorted(handlers):
             branches[code] = self.steps(handlers[code], f'{path}.on.{code}', depth + 1, loops)
@@ -859,8 +934,10 @@ class TypedPrograms:
         names = set(named)
         if budget.decisions:
             granted = set(scopes)
-            names |= {item.name for item in self.capabilities
-                      if set(item.scopes) <= granted and all(name in bindings for name in item.bound_arguments)}
+            eligible = {item.name for item in self.capabilities
+                        if set(item.scopes) <= granted and all(name in bindings for name in item.bound_arguments)}
+            names |= {item.name for item in self.capabilities if item.name in eligible and
+                      (item.settlement is None or item.settlement.capability in eligible)}
         return {name: self.capabilities.get(name).contract() for name in sorted(names)}
 
     def _envelope(self, value: Any, *, trusted: bool = True) -> dict[str, Any]:
@@ -1293,6 +1370,8 @@ class _Interpreter:
             if retry['wait'] is not None:
                 self._hold(retry['wait'], f'{key}.h{attempt}', scope)
         scope.set(node['id'], receipt)
+        if capability.settlement is not None and receipt.get('status') == 'started' and self._failure(receipt) is None:
+            code = self._settle(capability.settlement, receipt, node['id'], key, scope) or code
         if code is None:
             return
         self.failures.append({'step': key, 'code': code})
@@ -1301,6 +1380,29 @@ class _Interpreter:
             self._steps(branch, prefix, scope)
             return
         self._undeclared(node, key, code, receipt, scope)
+
+    def _settle(self, settlement: ProgramSettlement, receipt: Mapping[str, Any], node_id: str,
+                key: str, scope: _Scope) -> str | None:
+        if receipt.get('ok') is not True:
+            return 'settlement_start_unconfirmed'
+        if settlement.apply_when is not None:
+            path, expected = settlement.apply_when
+            observed = _lookup(receipt, path)
+            if not isinstance(observed, str) or not observed:
+                return 'settlement_start_unconfirmed'
+            if observed != expected:
+                return None
+        handle = _lookup(receipt, settlement.receipt_path)
+        if type(handle) is not int and not (isinstance(handle, str) and handle.strip()):
+            return 'settlement_handle_missing'
+        wait = {
+            'capability': settlement.capability,
+            'args': {settlement.argument: {'$ref': f'{node_id}.{settlement.receipt_path}'}},
+            'until': {'path': settlement.state_path, 'op': 'in', 'value': list(settlement.success + settlement.failure)},
+            'timeout_seconds': settlement.timeout_seconds, 'interval_seconds': settlement.interval_seconds,
+        }
+        observed = self._hold(wait, f'{key}.settle', scope)
+        return None if _lookup(observed, settlement.state_path) in settlement.success else 'settlement_failed'
 
     def _node_wait(self, node, prefix: str, scope: _Scope) -> None:
         scope.set(node['id'], self._hold(node, prefix + node['id'], scope))

@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +13,7 @@ from openagent_core.durable_operations import DurableOperationRunner, OperationG
 from openagent_core.engine import AgentExecutor
 from openagent_core.operations import CompleteOperation, CompletionStep, ToolStep, WaitStep
 from openagent_core.programs import (PROGRAM_INPUT_KEY, ProgramBudget, ProgramCapabilities, ProgramCapability,
-                                     ProgramError, TypedPrograms, receipt_of)
+                                     ProgramError, ProgramSettlement, TypedPrograms, receipt_of)
 from openagent_storage_sqlite import SqliteRuntimeStore
 
 
@@ -23,6 +24,9 @@ MOVE = {'type': 'object', 'additionalProperties': False, 'required': ['shelf', '
                        'quantity': {'type': 'integer', 'minimum': 1, 'maximum': 64}}}
 JOB = {'type': 'object', 'additionalProperties': False, 'properties': {}}
 SCOPES = ('records.read', 'records.take', 'records.put')
+SETTLEMENT = ProgramSettlement(
+    capability='job.read', argument='job', receipt_path='job.id', state_path='data.phase',
+    success=('completed',), failure=('replaced',), timeout_seconds=30, interval_seconds=.1)
 
 
 def registry():
@@ -38,6 +42,20 @@ def registry():
                           outcomes=('shelf_full',)),
         ProgramCapability('note.write', 'records', 'note', SHELF, effect='write', scopes=('records.note',)),
     ))
+
+
+def settlement_registry(settlement=SETTLEMENT):
+    items = []
+    for capability in registry():
+        if capability.name == 'shelf.take':
+            capability = replace(capability, settlement=settlement)
+        elif capability.name == 'job.read':
+            capability = replace(capability, input_schema={
+                'type': 'object', 'required': ['job'], 'additionalProperties': False,
+                'properties': {'job': {'type': 'string'}},
+            })
+        items.append(capability)
+    return ProgramCapabilities(items)
 
 
 class World:
@@ -168,6 +186,100 @@ class TypedProgramTests(unittest.TestCase):
     def envelope(self, program=PROGRAM, *, quantity=2, budget=None, scopes=SCOPES):
         return self.programs.envelope(program, parameters={'quantity': quantity}, scopes=scopes,
                                       budget=budget, bindings={'ledger': 'ledger-a'})
+
+    def settlement_step(self, results, *, settlement=SETTLEMENT, program=PROGRAM):
+        programs = TypedPrograms(settlement_registry(settlement))
+        envelope = programs.envelope(program, parameters={'quantity': 2}, scopes=SCOPES,
+                                     bindings={'ledger': 'ledger-a'})
+        state = SimpleNamespace(inputs=envelope, results=results, origin_run_id='run-a')
+        return programs.operation.next_step(state)
+
+    def test_finite_settlement_waits_on_the_handle_before_dispatching_the_next_write(self):
+        started = {'look': {'ok': True}, 'take': {'ok': True, 'status': 'started', 'job': {'id': 'job-a'}}}
+        step = self.settlement_step(started)
+        self.assertIsInstance(step, WaitStep)
+        self.assertEqual((step.key, step.tool_name, step.args), ('take.settle', 'read_job', {'job': 'job-a'}))
+        self.assertFalse(step.until({'ok': True, 'data': {'phase': 'running'}}))
+        self.assertFalse(step.until({'ok': True, 'data': {'phase': 'blocked'}}))
+        self.assertFalse(step.until({'ok': True, 'data': {}}))
+        self.assertFalse(step.until({'ok': False, 'data': {'phase': 'completed'}}))
+        terminal = {'ok': True, 'data': {'phase': 'completed'}}
+        self.assertTrue(step.until(terminal))
+        after = self.settlement_step({**started, step.key: terminal})
+        self.assertIsInstance(after, ToolStep)
+        self.assertEqual(after.key, 'put')
+
+    def test_terminal_settlement_failure_and_unverified_status_cannot_release_the_next_write(self):
+        started = {'look': {'ok': True}, 'take': {'ok': True, 'status': 'started', 'job': {'id': 'job-a'}}}
+        step = self.settlement_step(started)
+        replaced = {'ok': True, 'data': {'phase': 'replaced'}}
+        self.assertTrue(step.until(replaced))
+        for receipt, expected in ((replaced, 'settlement_failed'), ({'ok': True}, 'wait_unsatisfied')):
+            with self.subTest(receipt=receipt):
+                result = self.settlement_step({**started, step.key: receipt})
+                self.assertIsInstance(result, CompleteOperation)
+                self.assertEqual(json.loads(result.output)['code'], expected)
+
+    def test_an_unconfirmed_start_or_missing_handle_blocks_before_any_settlement_read(self):
+        for start, reason in (
+                ({'ok': True, 'status': 'started'}, 'settlement_handle_missing'),
+                ({'ok': True, 'status': 'started', 'job': {'id': ''}}, 'settlement_handle_missing'),
+                ({'status': 'started', 'job': {'id': 'job-a'}}, 'settlement_start_unconfirmed')):
+            with self.subTest(start=start):
+                step = self.settlement_step({'look': {'ok': True}, 'take': start})
+                self.assertIsInstance(step, CompleteOperation)
+                self.assertEqual(json.loads(step.output)['code'], reason)
+
+    def test_declared_receipt_selector_skips_a_nonfinite_acknowledgment(self):
+        settlement = replace(SETTLEMENT, apply_when=('job.kind', 'finite'))
+        started = {'look': {'ok': True},
+                   'take': {'ok': True, 'status': 'started', 'job': {'id': 'job-a', 'kind': 'persistent'}}}
+        step = self.settlement_step(started, settlement=settlement)
+        self.assertIsInstance(step, ToolStep)
+        self.assertEqual(step.key, 'put')
+        started['take']['job']['kind'] = 'finite'
+        self.assertIsInstance(self.settlement_step(started, settlement=settlement), WaitStep)
+
+    def test_finite_settlement_and_an_existing_explicit_wait_preserve_the_start_receipt(self):
+        explicit_wait = {'id': 'ready', 'do': 'wait', 'capability': 'job.read',
+                         'args': {'job': {'$ref': 'take.job.id'}},
+                         'until': {'path': 'data.phase', 'op': 'eq', 'value': 'completed'}}
+        program = {**PROGRAM, 'steps': [*PROGRAM['steps'][:2], explicit_wait, PROGRAM['steps'][2]]}
+        terminal = {'ok': True, 'data': {'phase': 'completed'}}
+        results = {'look': {'ok': True}, 'take': {'ok': True, 'status': 'started', 'job': {'id': 'job-a'}},
+                   'take.settle': terminal}
+        step = self.settlement_step(results, program=program)
+        self.assertIsInstance(step, WaitStep)
+        self.assertEqual((step.key, step.args), ('ready', {'job': 'job-a'}))
+        self.assertEqual(self.settlement_step({**results, 'ready': terminal}, program=program).key, 'put')
+
+    def test_failed_start_expectation_cannot_bypass_settlement_of_an_accepted_start(self):
+        take = {**PROGRAM['steps'][1], 'expect': {'path': 'status', 'op': 'eq', 'value': 'finished'}}
+        program = {**PROGRAM, 'steps': [PROGRAM['steps'][0], take, PROGRAM['steps'][2]]}
+        results = {'look': {'ok': True}, 'take': {'ok': True, 'status': 'started', 'job': {'id': 'job-a'}}}
+        step = self.settlement_step(results, program=program)
+        self.assertIsInstance(step, WaitStep)
+        terminal = {'ok': True, 'data': {'phase': 'completed'}}
+        report = self.settlement_step({**results, step.key: terminal}, program=program)
+        self.assertIsInstance(report, CompleteOperation)
+        self.assertEqual(json.loads(report.output)['code'], 'expectation_unmet')
+
+    def test_settlement_read_requires_its_own_scope_and_is_pinned(self):
+        programs = TypedPrograms(settlement_registry())
+        plan = {'objective': 'Take one unit when possible', 'steps': [PROGRAM['steps'][1]]}
+        bindings = {'ledger': 'ledger-a'}
+        with self.assertRaises(ProgramError) as denied:
+            programs.envelope(plan, parameters={'quantity': 1}, scopes=('records.take',), bindings=bindings)
+        self.assertEqual(denied.exception.code, 'scope_denied')
+        envelope = programs.envelope(plan, parameters={'quantity': 1}, scopes=SCOPES, bindings=bindings)
+        self.assertEqual(set(envelope['contracts']), {'shelf.take', 'job.read'})
+        self.assertEqual(envelope['contracts']['shelf.take']['settlement']['capability'], 'job.read')
+        modified = TypedPrograms(ProgramCapabilities(
+            replace(item, revision='2') if item.name == 'job.read' else item for item in settlement_registry()))
+        state = SimpleNamespace(inputs=envelope, results={}, origin_run_id='run-a')
+        blocked = modified.operation.next_step(state)
+        self.assertIsInstance(blocked, CompleteOperation)
+        self.assertEqual(json.loads(blocked.output)['code'], 'capability_contract_changed')
 
     def test_composes_capabilities_and_verifies_the_postcondition(self):
         report, results = drive(self.programs, self.envelope(), self.world)
@@ -725,6 +837,39 @@ class DurableTypedProgramTests(unittest.IsolatedAsyncioTestCase):
         self.inference.assert_not_awaited()
         finished = self.programs.status(envelope, await next_runner.events('run-a', 0, self.context))
         self.assertEqual((finished['state'], finished['report']['status']), ('finished', 'achieved'))
+
+    async def test_restart_during_finite_settlement_does_not_start_the_job_again(self):
+        entered = asyncio.Event()
+        ready = False
+        original_take = self.world.take
+        self.world.take = lambda args: {**original_take(args), 'status': 'started', 'job': {'id': 'job-a'}}
+        self.programs = TypedPrograms(settlement_registry(), admit=self.admit)
+
+        async def read_job(args, context):
+            self.assertEqual(args, {'job': 'job-a'})
+            self.assertTrue(context.deferred)
+            entered.set()
+            if not ready:
+                await asyncio.Future()
+            return {'ok': True, 'data': {'phase': 'completed'}}
+
+        envelope = self.programs.envelope(PROGRAM, parameters={'quantity': 2}, scopes=SCOPES,
+                                          bindings={'ledger': 'ledger-a'})
+        runtime, runner = await self.runtime(read_job)
+        await runner.submit(self.request(envelope), self.context)
+        await asyncio.wait_for(entered.wait(), 4)
+        status = self.programs.status(envelope, await runner.events('run-a', 0, self.context))
+        self.assertEqual((status['state'], status['step']), ('waiting', 'take.settle'))
+        self.assertEqual(self.world.named('shelf.put'), [])
+        await runtime.close()
+        ready = True
+        _, recovered = await self.runtime(read_job)
+        result = await self.finished(recovered)
+        self.assertEqual((result.status, json.loads(result.output)['status']), ('success', 'achieved'))
+        self.assertEqual(len(self.world.named('shelf.take')), 1)
+        self.assertEqual(len(self.world.named('shelf.put')), 1)
+        self.assertEqual(self.grants.calls, 1)
+        self.inference.assert_not_awaited()
 
     async def test_foreach_restart_reads_no_second_collection_and_applies_each_item_once(self):
         waited = asyncio.Event()

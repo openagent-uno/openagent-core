@@ -364,8 +364,11 @@ class ProcedureLibrary:
 
         def visit(steps):
             for node in steps:
-                if node.get('capability'):
-                    used.add(node['capability'])
+                if name := node.get('capability'):
+                    used.add(name)
+                    capability = self.programs.capabilities.get(name)
+                    if capability is not None and capability.settlement is not None:
+                        used.add(capability.settlement.capability)
                 retry = node.get('retry')
                 if retry and retry.get('wait'):
                     used.add(retry['wait']['capability'])

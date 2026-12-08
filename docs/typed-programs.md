@@ -55,6 +55,7 @@ by a computed name.
 | `scopes` | Permission scopes the capability needs. Every capability a program names must fit inside the scopes the host verified for that admission. |
 | `outcomes`, `retryable_outcomes` | Typed failure codes. Only codes the tool attests as applied-nothing can be retried by a program. |
 | `revision` | Contract revision, pinned by [procedures](procedures.md). |
+| `settlement` | Optional provider-declared `ProgramSettlement` for a finite write that returns a verified start receipt. |
 
 Arguments are validated against `input_schema` before dispatch. Literal
 arguments are checked when the envelope is built. References still allow the
@@ -62,6 +63,42 @@ validator to reject missing or unexpected keys in literal objects at admission.
 An object supplied entirely by a reference and requirements that depend on a
 referenced value are checked after resolution. Schema validation uses
 `jsonschema` from the `engine` extra.
+
+### Finite writes
+
+A provider can declare how to observe the conclusion of a started write.
+The settlement read is registered separately and must be inside the admitted
+scopes. Core pins both contracts. The program has no control over the read
+target, handle mapping, terminal states or timing.
+
+```python
+from openagent_core.programs import ProgramSettlement
+
+settlement = ProgramSettlement(
+    capability='job.read',
+    argument='job_id',
+    receipt_path='job.id',
+    state_path='data.state',
+    success=('completed',),
+    failure=('cancelled', 'failed'),
+    timeout_seconds=60,
+    interval_seconds=2,
+)
+```
+
+Pass the descriptor as `settlement` on the write capability. When the call
+returns `ok: true` and `status: started`, Core resolves the handle from that
+receipt and durably waits for a terminal state. Dependent calls and the final
+postcondition run after successful settlement. An explicit terminal failure
+selects `on.settlement_failed` if declared, or stops the program. Unknown or
+failed status reads leave the wait pending within its existing deadline.
+Recovery preserves the completed start checkpoint and its original receipt.
+
+An optional `apply_when=(receipt_path, expected_text)` can distinguish
+finite work from an explicitly reported persistent mode. A missing selector
+or handle blocks the call. Capabilities without a settlement declaration
+keep their existing call and explicit wait behavior. Procedures that use a
+settled write pin the revision of its status read as well.
 
 ## Program data
 
