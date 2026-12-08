@@ -55,6 +55,7 @@ _NODE_FIELDS = {
     'wait': {'id', 'do', 'capability', 'args', 'until', 'timeout_seconds', 'interval_seconds'},
     'branch': {'id', 'do', 'when', 'then', 'else'},
     'repeat': {'id', 'do', 'times', 'until', 'body'},
+    'foreach': {'id', 'do', 'items', 'max_items', 'body'},
     'decide': {'id', 'do', 'question'},
     'finish': {'id', 'do', 'status', 'code'},
 }
@@ -461,6 +462,8 @@ class _Validator:
         # shown only once its receipt can exist, so a reference always names
         # an earlier node whose receipt is in scope where it is read.
         self.frames: list[set[str]] = [set(known_ids)]
+        self.collections: set[str] = set()
+        self.active_collections: set[str] = set()
         self.allow_decide = allow_decide
         self.allowed = None if allowed is None else set(allowed)
         self.validate_arguments = validate_arguments
@@ -482,6 +485,11 @@ class _Validator:
                 self.fail('invalid_reference', 'A reference names a parameter outside this admission', path)
         elif not _ID.fullmatch(parts[0]) or not any(parts[0] in frame for frame in self.frames):
             self.fail('invalid_reference', 'A reference names an earlier node whose receipt is in scope', path)
+        elif len(parts) > 1 and parts[0] in self.collections:
+            active = parts[0] in self.active_collections
+            fields = {'item', 'index'} if active else {'iterations'}
+            if parts[1] not in fields:
+                self.fail('invalid_reference', 'The collection binding is outside its iteration scope', path)
 
     def fail(self, code: str, message: str, path: str):
         raise ProgramError(code, message, path)
@@ -687,6 +695,29 @@ class _Validator:
         finally:
             self.frames.pop()
         return {'id': node_id, 'do': 'repeat', 'times': times, 'until': until, 'body': body}
+
+    def _foreach(self, value, node_id, path, depth, loops):
+        limit = value.get('max_items')
+        if type(limit) is not int or not 1 <= limit <= _MAX_REPEAT:
+            self.fail('invalid_node', 'A collection is bounded to 64 items', path)
+        if loops >= _MAX_LOOP_DEPTH:
+            self.fail('program_too_deep', 'Repetitions nest at most twice', path)
+        reference = _reference(value.get('items'))
+        if reference is None:
+            self.fail('invalid_reference', 'Collection items require one exact reference', path + '.items')
+        self.refer(*reference, path + '.items')
+        self.collections.add(node_id)
+        self.active_collections.add(node_id)
+        self.frames.append({node_id})
+        try:
+            body = self.steps(value.get('body'), path + '.body', depth + 1, loops + 1)
+            if not body:
+                self.fail('invalid_node', 'A collection requires a body', path)
+        finally:
+            self.frames.pop()
+            self.active_collections.remove(node_id)
+        self.show(node_id)
+        return {'id': node_id, 'do': 'foreach', 'items': dict(value['items']), 'max_items': limit, 'body': body}
 
     def _decide(self, value, node_id, path, depth, loops):
         question = value.get('question')
@@ -1276,6 +1307,25 @@ class _Interpreter:
             scope.set(node['id'], {'iterations': iteration})
             if node['until'] is not None and self._guard(node['until'], inner, f'{prefix}{node["id"]}:{iteration}'):
                 break
+
+    def _node_foreach(self, node, prefix: str, scope: _Scope) -> None:
+        node_id = node['id']
+        key = prefix + node_id
+        # The input or prior receipt is already checkpointed when we enter
+        # the loop. Replay derives the same element and ordinal every time.
+        try:
+            items = _resolve(node['items'], scope.flatten(), self.parameters)
+        except _Unresolved:
+            self._finish('blocked', 'unresolved_reference', key)
+        if not isinstance(items, list):
+            self._finish('blocked', 'collection_invalid', key)
+        if len(items) > node['max_items']:
+            self._finish('blocked', 'collection_limit_exceeded', key)
+        for index, item in enumerate(items, 1):
+            inner = _Scope(scope)
+            inner.set(node_id, {'item': item, 'index': index})
+            self._steps(node['body'], f'{key}:{index}.', inner)
+        scope.set(node_id, {'iterations': len(items)})
 
     def _node_decide(self, node, prefix: str, scope: _Scope) -> None:
         key = prefix + node['id']

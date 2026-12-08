@@ -90,6 +90,7 @@ from the `engine` extra.
 | `wait` | `WaitStep` | Polls one read capability until a typed predicate holds. A timeout ends the segment; the durable runner continues it within its own bounds. |
 | `branch` | none | Chooses `then` or `else` from a predicate over earlier receipts. |
 | `repeat` | none | Runs a body up to 64 times, optionally until a predicate holds. The cursor is the set of checkpointed keys, so a restart continues at the same iteration. |
+| `foreach` | none | Runs a body for each item in an ordered array referenced from a prior receipt or input, within an explicit item limit. |
 | `decide` | `CompletionStep` | A declared model checkpoint, counted against the decision budget. |
 | `finish` | `CompleteOperation` | Ends early as `done` (the postcondition is then read), `partial`, `blocked` or `stopped`. |
 
@@ -104,6 +105,25 @@ A receipt is the tool's structured result. `"ok": false` is a failure whose
 `code` selects a declared alternative. A program holds at most 128 nodes,
 64 KiB, two nested repetitions and identifiers of up to 20 characters. Step
 keys stay inside the staged-operation key contract.
+
+For a data-dependent loop, set `items` to one exact `$ref` or `$input` and
+`max_items` to an integer from 1 to 64. This example reads the array at
+`inventory.items` and inspects each item by ID.
+
+```json
+{"id":"each","do":"foreach","items":{"$ref":"inventory.items"},"max_items":32,
+ "body":[{"id":"inspect","do":"call","capability":"item.read",
+          "args":{"id":{"$ref":"each.item.id"}}}]}
+```
+
+The body can also read `each.index`, the one-based ordinal. After the
+loop, `each.iterations` records the count and the item and index are out of
+scope. Missing evidence, a nonarray, or a list over `max_items` blocks before
+the first iteration. An empty array performs zero iterations. Iteration keys
+include the ordinal, and the admitted input or checkpointed receipt supplies
+the same item after restart. Tool calls obey the same grants, receipts and
+total stage budget as other nodes. `repeat` and `foreach` share the nesting
+bound.
 
 ## Outcome
 

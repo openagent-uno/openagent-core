@@ -112,6 +112,19 @@ PROGRAM = {
 }
 
 
+COLLECTION_PROGRAM = {
+    'objective': 'Take different quantities from the observed shelves',
+    'steps': [
+        {'id': 'discovery', 'do': 'call', 'capability': 'job.read'},
+        {'id': 'each', 'do': 'foreach', 'items': {'$ref': 'discovery.state'}, 'max_items': 2,
+         'body': [{'id': 'move', 'do': 'call', 'capability': 'shelf.take',
+                   'args': {'shelf': {'$ref': 'each.item.shelf'}, 'quantity': {'$ref': 'each.index'}}}]},
+    ],
+    'postcondition': {'capability': 'shelf.read', 'args': {'shelf': 'b'},
+                      'expect': {'path': 'count', 'op': 'eq', 'value': 3}},
+}
+
+
 SELECTOR_CONTEXT = SimpleNamespace(actor='selector-fixture')
 
 
@@ -218,6 +231,78 @@ class TypedProgramTests(unittest.TestCase):
         again, _ = drive(self.programs, envelope, self.world, results=dict(results))
         self.assertEqual(again, report)
         self.assertEqual(len(self.world.named('shelf.take')), 3)
+
+    def test_foreach_reads_ordered_items_and_exposes_only_its_final_count(self):
+        program = {**COLLECTION_PROGRAM, 'steps': [*COLLECTION_PROGRAM['steps'],
+            {'id': 'count', 'do': 'branch', 'when': {'ref': 'each.iterations', 'op': 'eq', 'value': 2},
+             'else': [{'id': 'short', 'do': 'finish', 'status': 'partial'}]},
+        ]}
+        self.world.job = [{'shelf': 'a'}, {'shelf': 'b'}]
+        envelope = self.envelope(program)
+        report, results = drive(self.programs, envelope, self.world)
+        self.assertEqual((report['status'], report['decisions']), ('achieved', 0))
+        self.assertEqual(list(results), ['discovery', 'each:1.move', 'each:2.move', 'postcondition'])
+        calls = self.world.named('shelf.take')
+        self.assertEqual([(args['shelf'], args['quantity'], args['ledger']) for args in calls],
+                         [('a', 1, 'ledger-a'), ('b', 2, 'ledger-a')])
+        self.assertNotEqual(calls[0]['effect'], calls[1]['effect'])
+        self.world.job = []
+        again, _ = drive(self.programs, envelope, self.world, results=dict(results))
+        self.assertEqual(again, report)
+        self.assertEqual(len(self.world.named('job.read')), 1)
+        self.assertEqual(len(self.world.named('shelf.take')), 2)
+
+    def test_foreach_rejects_invalid_collections_before_any_effect(self):
+        for value, reason in (
+            ([], None),
+            ('not an array', 'collection_invalid'),
+            ([{'shelf': 'a'}] * 3, 'collection_limit_exceeded'),
+        ):
+            with self.subTest(value=value):
+                world = World()
+                world.job = value
+                program = {**COLLECTION_PROGRAM, 'postcondition': None}
+                report, _ = drive(self.programs, self.envelope(program), world)
+                self.assertEqual((report['status'], report.get('code')),
+                                 ('blocked' if reason else 'completed', reason))
+                self.assertEqual(world.named('shelf.take'), [])
+
+        steps = [COLLECTION_PROGRAM['steps'][0],
+                 {**COLLECTION_PROGRAM['steps'][1], 'items': {'$ref': 'discovery.missing'}}]
+        report, _ = drive(self.programs, self.envelope({**COLLECTION_PROGRAM, 'steps': steps}), self.world)
+        self.assertEqual((report['status'], report['code']), ('blocked', 'unresolved_reference'))
+        self.assertEqual(self.world.named('shelf.take'), [])
+
+    def test_foreach_cannot_take_unbound_input_or_add_write_scopes(self):
+        discovery, loop = COLLECTION_PROGRAM['steps']
+        action = loop['body'][0]
+        cases = (
+            ([discovery, {**loop, 'items': []}], 'invalid_reference'),
+            ([discovery, {**loop, 'items': {'$input': 'unknown'}}], 'invalid_reference'),
+            ([discovery, {**loop, 'max_items': 65}], 'invalid_node'),
+            ([discovery, {**loop, 'body': [{**action,
+                'args': {**action['args'], 'ledger': {'$ref': 'each.item.ledger'}}}]}], 'reserved_argument'),
+            ([discovery, loop, {'id': 'leak', 'do': 'call', 'capability': 'shelf.read',
+                                'args': {'shelf': {'$ref': 'each.item'}}}], 'invalid_reference'),
+        )
+        for steps, code in cases:
+            with self.subTest(code=code), self.assertRaises(ProgramError) as rejected:
+                self.envelope({**COLLECTION_PROGRAM, 'steps': steps})
+            self.assertEqual(rejected.exception.code, code)
+        with self.assertRaises(ProgramError) as rejected:
+            self.envelope(COLLECTION_PROGRAM, scopes=('records.read',))
+        self.assertEqual(rejected.exception.code, 'scope_denied')
+
+    def test_foreach_input_consumes_the_existing_global_stage_budget(self):
+        loop = {**COLLECTION_PROGRAM['steps'][1], 'items': {'$input': 'items'}}
+        program = {'objective': 'Take items from named shelves', 'steps': [loop]}
+        envelope = self.programs.envelope(program, parameters={'items': [{'shelf': 'a'}, {'shelf': 'b'}]},
+                                          scopes=SCOPES, bindings={'ledger': 'ledger-a'},
+                                          budget=ProgramBudget(steps=1))
+        report, results = drive(self.programs, envelope, self.world)
+        self.assertEqual((report['status'], report['code']), ('blocked', 'step_budget_exhausted'))
+        self.assertEqual(list(results), ['each:1.move'])
+        self.assertEqual(len(self.world.named('shelf.take')), 1)
 
     def test_retry_follows_only_outcomes_attested_as_applied_nothing(self):
         program = {'objective': 'Take two units', 'steps': [
@@ -581,6 +666,39 @@ class DurableTypedProgramTests(unittest.IsolatedAsyncioTestCase):
         self.inference.assert_not_awaited()
         finished = self.programs.status(envelope, await next_runner.events('run-a', 0, self.context))
         self.assertEqual((finished['state'], finished['report']['status']), ('finished', 'achieved'))
+
+    async def test_foreach_restart_reads_no_second_collection_and_applies_each_item_once(self):
+        waited = asyncio.Event()
+        ready = False
+        observations = 0
+
+        async def read_job(args, context):
+            nonlocal observations
+            observations += 1
+            if observations == 1:
+                return {'ok': True, 'state': [{'shelf': 'a'}, {'shelf': 'b'}]}
+            waited.set()
+            if not ready:
+                await asyncio.Future()
+            return {'ok': True, 'state': 'done'}
+
+        discovery, loop = COLLECTION_PROGRAM['steps']
+        hold = {'id': 'hold', 'do': 'wait', 'capability': 'job.read',
+                'until': {'path': 'state', 'op': 'eq', 'value': 'done'}, 'interval_seconds': .1}
+        program = {**COLLECTION_PROGRAM, 'steps': [discovery, {**loop, 'body': [*loop['body'], hold]}]}
+        envelope = self.programs.envelope(program, scopes=SCOPES, bindings={'ledger': 'ledger-a'})
+        runtime, runner = await self.runtime(read_job)
+        await runner.submit(self.request(envelope), self.context)
+        await asyncio.wait_for(waited.wait(), 4)
+        self.assertEqual([args['shelf'] for args in self.world.named('shelf.take')], ['a'])
+        await runtime.close()
+        ready = True
+        _, successor = await self.runtime(read_job)
+        finished = await self.finished(successor)
+        self.assertEqual((finished.status, json.loads(finished.output)['status']), ('success', 'achieved'))
+        self.assertEqual([args['shelf'] for args in self.world.named('shelf.take')], ['a', 'b'])
+        self.assertEqual(self.grants.calls, 1)
+        self.inference.assert_not_awaited()
 
     async def test_a_decision_is_one_checkpointed_inference_within_the_admitted_budget(self):
         program = {'objective': 'Take two units', 'on_undeclared': 'decide', 'steps': [
