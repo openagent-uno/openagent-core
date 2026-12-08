@@ -968,6 +968,10 @@ class Scheduler:
                 )
                 task.cancel()
             return
+        if kind == "scheduled_task" and run.get("durable_child_run_id"):
+            # The durable runner consumes this persisted stop against its
+            # exact child, including after the original handler is gone.
+            return
         # No live task owns this row — a stale flag (crash) or a run that
         # finished between the MCP write and now. Finalize directly so the
         # UI doesn't sit on a phantom ``cancelling`` badge.
@@ -1296,8 +1300,17 @@ class Scheduler:
 
             extension = getattr(getattr(self.agent, "extensions", None), "scheduled_handler", None)
             if extension is not None:
-                result = await extension(agent=self.agent, task=task,
-                    prompt=effective_prompt, session_id=session_id, dry_run=task_dry_run)
+                from openagent_core.scheduled_operations import _scheduled_occurrence_scope
+
+                with _scheduled_occurrence_scope(self.db, str(task["id"]), preclaimed_run_id,
+                                                 active=trigger == "schedule" and not task_dry_run):
+                    result = await extension(agent=self.agent, task=task,
+                        prompt=effective_prompt, session_id=session_id, dry_run=task_dry_run)
+                linked = await self.db.get_task_run(preclaimed_run_id) if preclaimed_run_id and self.db else None
+                if linked and linked.get("durable_child_run_id"):
+                    # Its canonical result belongs to the durable child. Do
+                    # not run a directive/model after a bound occurrence.
+                    return
                 if result is not None:
                     await self._record_task_finish(finish_run_id, task, status="success",
                         output=json.dumps(result, ensure_ascii=False, default=str), error=None)
@@ -1678,7 +1691,7 @@ class Scheduler:
         duplicate. One-shot tasks are also excluded because their captured
         occurrence grant is intentionally completed after the first attempt.
         """
-        if self.db is None or run.get("status") != "failed":
+        if self.db is None or run.get("status") != "failed" or run.get("durable_child_run_id"):
             return None
         delays = _task_retry_delays()
         if not delays or is_one_shot_expression(task.get("cron_expression") or ""):

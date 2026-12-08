@@ -1290,6 +1290,13 @@ class Runtime:
         if record.terminal:
             return record
         record=await self.services.store.request_cancel(run_id)
+        return await self._cancel_local_run(record)
+
+    async def _cancel_local_run(self, record: RunRecord) -> RunRecord:
+        """Stop a local worker only after the ledger has recorded its exact stop."""
+        if record.terminal or not record.cancel_requested:
+            return record
+        run_id = record.run_id
         task=self._tasks.get(run_id)
         if task is not None and not task.done():
             task.cancel()

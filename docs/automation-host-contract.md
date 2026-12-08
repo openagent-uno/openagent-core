@@ -61,6 +61,22 @@ workflow. A stopped queued occurrence cannot begin. A claim interrupted before
 dispatch can transfer under the existing compare-and-swap. Once execution starts,
 generic queue recovery cannot repeat effects with an unknown outcome.
 
+### Recurring deterministic operations
+
+A host can use the [scheduled durable operation contract](durable-operations.md#scheduled-model-free-operations)
+from its registered scheduler handler. Every cron claim has its own immutable
+occurrence and child. The scheduler keeps a newly due claim pending while the
+same definition's linked child is active. Pausing the definition prevents
+future claims. Use the ordinary exact `cancel_runs` operation to stop a
+current occurrence. The durable runner consumes its cancellation after
+restart even when no original handler task exists.
+
+A dry-run or manual launch supplies no cron occurrence authority. A handler for
+an enrolled deterministic schedule must handle that mode explicitly. Returning
+`None` from an unbound handler allows the normal scheduler fallback, which can
+include a model turn. An admitted deterministic child owns the projection and
+the scheduler cannot fall back to a model in that occurrence.
+
 ## Durable cancellation on the scheduling store
 
 The scheduling store passed to `AutomationRuntime` implements the public

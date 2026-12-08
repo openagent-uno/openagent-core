@@ -201,7 +201,11 @@ CREATE TABLE IF NOT EXISTS task_runs (
     -- ``scheduler:{task_id}:{run_id}``). Lets the app open a past firing
     -- as a full chat session. Added to existing DBs by
     -- ``_migrate_task_runs_session_id``.
-    session_id  TEXT
+    session_id  TEXT,
+    durable_child_run_id TEXT,
+    durable_parent_run_id TEXT,
+    durable_agent_id TEXT,
+    durable_tool_scope TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_taskruns_task    ON task_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_taskruns_started ON task_runs(started_at);
@@ -1474,6 +1478,7 @@ class MemoryDB:
             await self._conn.commit()
 
         await self._migrate_task_runs_session_id()
+        await self._migrate_task_runs_durable_operations()
         await self._migrate_scheduled_tasks_model_column()
         await self._migrate_scheduled_tasks_timezone_column()
         await self._migrate_workflow_request_schedule()
@@ -2019,6 +2024,23 @@ class MemoryDB:
                 "ALTER TABLE task_runs ADD COLUMN session_id TEXT"
             )
             await self._conn.commit()
+
+    async def _migrate_task_runs_durable_operations(self) -> None:
+        assert self._conn is not None
+        cursor = await self._conn.execute("PRAGMA table_info(task_runs)")
+        columns = {row[1] for row in await cursor.fetchall()}
+        for column in ("durable_child_run_id", "durable_parent_run_id", "durable_agent_id", "durable_tool_scope"):
+            if column not in columns:
+                await self._conn.execute(f"ALTER TABLE task_runs ADD COLUMN {column} TEXT")
+        await self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_taskruns_durable_child ON task_runs(durable_child_run_id) "
+            "WHERE durable_child_run_id IS NOT NULL"
+        )
+        await self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_taskruns_durable_agent ON task_runs(durable_agent_id, status) "
+            "WHERE durable_child_run_id IS NOT NULL"
+        )
+        await self._conn.commit()
 
     async def _migrate_legacy_tables_to_sessions(self) -> None:
         """One-time: fold sdk_sessions + chat_sessions + chat_session_runs
@@ -3076,7 +3098,9 @@ class MemoryDB:
             cursor = await conn.execute(
                 "UPDATE scheduled_tasks SET last_run = ?, next_run = ?, "
                 "enabled = ?, updated_at = ? "
-                "WHERE id = ? AND enabled = 1 AND next_run = ?",
+                "WHERE id = ? AND enabled = 1 AND next_run = ? "
+                "AND NOT EXISTS (SELECT 1 FROM task_runs r WHERE r.task_id=scheduled_tasks.id "
+                "AND r.durable_child_run_id IS NOT NULL AND r.status IN ('running','cancelling'))",
                 (
                     fired_at,
                     next_run,
@@ -3110,7 +3134,9 @@ class MemoryDB:
 
     @staticmethod
     def _row_to_task_run(row: aiosqlite.Row) -> dict:
-        return dict(row)
+        result = dict(row)
+        result.pop("durable_tool_scope", None)
+        return result
 
     async def add_task_run(
         self,
@@ -3156,7 +3182,7 @@ class MemoryDB:
             return
         async with self._isolated_write(lock_wait_ms=sqlite_busy_timeout_ms()) as conn:
             set_clause = ", ".join(f"{k} = ?" for k in updates)
-            where = "WHERE id = ?"
+            where = "WHERE id = ? AND durable_child_run_id IS NULL"
             status = updates.get("status")
             if status == "cancelled":
                 where += " AND status IN ('running','cancelling')"
@@ -3175,6 +3201,50 @@ class MemoryDB:
         async with self._scheduler_reader() as conn:
             rows = await conn.execute_fetchall("SELECT * FROM task_runs WHERE id = ?", (run_id,))
             return self._row_to_task_run(rows[0]) if rows else None
+
+    async def bind_scheduled_operation(self, definition_id: str, occurrence_id: str, *,
+                                       child_run_id: str, parent_run_id: str, agent_id: str, tool_scope: str) -> bool:
+        """Bind one admitted child to a live, claimed cron projection."""
+        async with self._isolated_write(lock_wait_ms=sqlite_busy_timeout_ms()) as conn:
+            changed = await conn.execute(
+                "UPDATE task_runs SET durable_child_run_id=?, durable_parent_run_id=?, durable_agent_id=?, durable_tool_scope=? "
+                "WHERE id=? AND task_id=? AND status='running' AND trigger='schedule' "
+                "AND (durable_child_run_id IS NULL OR (durable_child_run_id=? AND durable_parent_run_id=? "
+                "AND durable_agent_id=? AND durable_tool_scope=?)) AND EXISTS (SELECT 1 FROM task_run_requests q "
+                "WHERE q.id=task_runs.id AND q.run_id=q.id AND q.task_id=task_runs.task_id "
+                "AND q.trigger='schedule' AND q.claimed_at IS NOT NULL) "
+                "AND NOT EXISTS (SELECT 1 FROM task_runs r WHERE r.task_id=task_runs.task_id AND r.id<>task_runs.id "
+                "AND r.durable_child_run_id IS NOT NULL AND r.status IN ('running','cancelling'))",
+                (child_run_id, parent_run_id, agent_id, tool_scope, occurrence_id, definition_id,
+                 child_run_id, parent_run_id, agent_id, tool_scope),
+            )
+            return changed.rowcount == 1
+
+    async def scheduled_operation(self, child_run_id: str) -> dict | None:
+        async with self._scheduler_reader() as conn:
+            rows = await conn.execute_fetchall(
+                "SELECT * FROM task_runs WHERE durable_child_run_id=?", (child_run_id,),
+            )
+            return dict(rows[0]) if rows else None
+
+    async def active_scheduled_operations(self, agent_id: str) -> list[dict]:
+        async with self._scheduler_reader() as conn:
+            rows = await conn.execute_fetchall(
+                "SELECT * FROM task_runs WHERE durable_agent_id=? AND durable_child_run_id IS NOT NULL "
+                "AND status IN ('running','cancelling')", (agent_id,),
+            )
+            return [self._row_to_task_run(row) for row in rows]
+
+    async def finish_scheduled_operation(self, child_run_id: str, parent_run_id: str, *, status: str) -> None:
+        """Settle from the canonical child, preserving a concurrent exact stop."""
+        if status not in {"success", "failed", "cancelled"}:
+            raise ValueError("Invalid scheduled operation outcome")
+        async with self._isolated_write(lock_wait_ms=sqlite_busy_timeout_ms()) as conn:
+            await conn.execute(
+                "UPDATE task_runs SET status=?,finished_at=? WHERE durable_child_run_id=? "
+                "AND durable_parent_run_id=? AND (status='running' OR (status='cancelling' AND ?='cancelled'))",
+                (status, time.time(), child_run_id, parent_run_id, status),
+            )
 
     async def task_run_has_tool_activity(self, run_id: str) -> bool:
         """Whether a scheduled run crossed the external-side-effect boundary.
@@ -3264,7 +3334,7 @@ class MemoryDB:
                 "    error=COALESCE(error, '') || "
                 "          CASE WHEN error IS NULL OR error='' THEN '' ELSE ' | ' END || "
                 "          'reaped: orphan from prior process' "
-                "WHERE status='running' RETURNING id",
+                "WHERE status='running' AND durable_child_run_id IS NULL RETURNING id",
                 (now,),
             )
             # A firing flagged 'cancelling' that the prior process never finalized
@@ -3277,7 +3347,7 @@ class MemoryDB:
                 "    error=COALESCE(error, '') || "
                 "          CASE WHEN error IS NULL OR error='' THEN '' ELSE ' | ' END || "
                 "          'reaped: stop left pending by prior process' "
-                "WHERE status='cancelling' RETURNING id",
+                "WHERE status='cancelling' AND durable_child_run_id IS NULL RETURNING id",
                 (now,),
             )
 
@@ -3634,8 +3704,9 @@ class MemoryDB:
                 (run_id, definition_id, claimed_at, trigger),
             ):
                 raise ValueError("Occurrence reservation changed before deferral")
+            unbound = " AND durable_child_run_id IS NULL" if kind == "task" else ""
             changed = await conn.execute(
-                f"UPDATE {runs} SET status='queued' WHERE id=? AND {owner}=? AND status=?",
+                f"UPDATE {runs} SET status='queued' WHERE id=? AND {owner}=? AND status=?{unbound}",
                 (run_id, definition_id, initial),
             )
             if changed.rowcount:

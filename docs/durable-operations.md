@@ -55,6 +55,63 @@ and scheduling logic belong in Core. Consumers supply domain data, identity and
 authorization adapters. They do not copy the runner or schedule synthetic chat
 messages to resume operations.
 
+## Scheduled model-free operations
+
+A host can supply `scheduled_delegation` and `scheduled_store` to the runner
+to execute a durable operation from an approved cron occurrence. Use the same
+scheduling store object passed to `AutomationRuntime`. The canonical runtime
+store still owns admission, results and checkpoints. Existing `submit` calls
+require interactive authority to capture a durable grant.
+
+Inside the host's `EngineExtensions.scheduled_handler`, obtain
+`current_scheduled_occurrence()` from `openagent_core.scheduled_operations`.
+The scope exists in the scheduler's current handler task under the admitted
+deferred parent. It does not transfer to spawned tasks. Fetch the current
+approved revision from the host before creating the request.
+
+```python
+occurrence = current_scheduled_occurrence()
+if occurrence is None:
+    raise PermissionError('A claimed cron occurrence is required')
+request = occurrence.request(canonical_input, revision=approved_revision)
+result = await runner.run_scheduled(request, revision=approved_revision)
+```
+
+`ScheduledOperationDelegation.capture_occurrence` receives the immutable
+accepted parent, exact request and requested child context. The host must
+verify its approved schedule revision, occurrence, original owner and scopes,
+operation name and version, and input digest. Return a distinct
+`OperationGrant` for that child with an absolute expiry no later than either
+the requested expiry or the host approval. Grant capture is idempotent and
+must preserve the first expiry. The regular host `DelegationService` verifies
+that binding and honors revocation on execution and continuation. It must
+retain the grant across restart. The child inherits the original author,
+initiator, authority, audience and scopes. Its distinct session prevents it
+from waiting behind its own parent.
+
+Core binds the reserved cron projection to a stable child ID. The request's
+idempotency key pins the reviewed revision without changing that child ID.
+Changing the input, revision or authority of an accepted occurrence fails
+closed. Completion steps cannot access inference in scheduled execution, even
+with an inference service configured for interactive runs. Registry selectors
+and stage selection remain pure host callbacks. Any capability they select
+remains subject to the verified operation's scope and grant. Core retains any
+narrower scheduler tool families and exact capability sources across restart.
+
+After an interruption, a new runtime continues the same child from the
+canonical checkpoint under its existing grant. A proven unstarted withdrawal
+can readmit the same segment. A crash between projection binding and child
+admission settles the old projection without starting an unadmitted child.
+The schedule can admit a later occurrence under its own current approval.
+Stop requests persist against the projection and reach its exact durable
+child, including after restart. Scheduled origins use this approval and
+continuation path and cannot be rearmed through interactive recovery.
+
+The linked projection shows the runtime result of that child's occurrence.
+It does not expose the child's output. Read the canonical child under normal
+per-run authorization for its report and domain evidence. Use a single
+compatible writer cohort after enabling scheduled operations.
+
 ## Atomic admission and recovery
 
 The SQLite adapter records a logical origin cursor in the same transaction as

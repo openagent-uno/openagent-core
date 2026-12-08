@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import math
 import logging
@@ -10,9 +11,11 @@ from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 from uuid import NAMESPACE_URL, uuid5
 
-from .contracts import ExecutionContext, ResourceRef, RunEvent, RunEventPage, RunFinalAnswer, RunRecord, RunRequest
+from .contracts import WITHDRAWN_BEFORE_START, AcceptedRunRequest, ExecutionContext, ResourceRef, RunEvent, RunEventPage, RunFinalAnswer, RunRecord, RunRequest
 from .operations import STARTED, OperationError, OperationInvocation, StagedOperation, OperationState, CompleteOperation, ToolStep, WaitStep, CompletionStep, _check_requirements, _digest, _resume, _safe_to_retry, _step_digest, resolve_operation, run_operation
 from .operation_requirements import OperationResumeOptions, REQUIREMENT_IDENTITY_FIELDS, requirements_fingerprint
+from .scheduled_operations import (ScheduledOccurrence, ScheduledOperationStore, _current_scope,
+                                    _is_scheduled_session, _restore_tool_scope, _tool_scope_snapshot)
 
 
 class _RecoveryUnavailable(Exception):
@@ -107,6 +110,15 @@ class OperationDelegation(Protocol):
         ...
 
 
+class ScheduledOperationDelegation(Protocol):
+    async def capture_occurrence(self, occurrence: ScheduledOccurrence, parent: AcceptedRunRequest,
+                                 request: RunRequest, context: ExecutionContext, *, revision: str,
+                                 operation_name: str, operation_version: int, input_digest: str,
+                                 expires_at: float) -> OperationGrant:
+        """Verify the immutable schedule approval and capture its exact child grant."""
+        ...
+
+
 class DurableOperationResumeStore(Protocol):
     """Optional atomic recovery port; records contain IDs, state and a digest only."""
 
@@ -135,22 +147,42 @@ class _SegmentExecutor:
 
     async def execute(self, request, context, runtime):
         descriptor = request.continuation
-        operation = self.runner.definition(descriptor)
-        selected = await resolve_operation(self.runner.resolve_operation, request, context)
-        if (selected is None or selected.name != operation.name
-                or selected.resume_run_id != descriptor.handoff_run_id):
-            raise PermissionError('The admitted operation is no longer selected')
-        previous = descriptor.previous_run_id or descriptor.handoff_run_id
-        invocation = (OperationInvocation(operation.name, inputs=selected.inputs, resume_run_id=previous)
-                      if previous else selected)
-        return await run_operation(runtime, request, context, operation, invocation,
-                                   self.runner.resolve_operation, self.runner.operation_inference,
-                                   definition_provider=lambda: self.runner.definition(descriptor))
+        scheduled = _is_scheduled_session(request.session_id, descriptor.origin_run_id)
+        capability_scope = nullcontext()
+        if scheduled:
+            from .runtime import guard_current_publication
+
+            accepted = await runtime.services.store.accepted_request(request.run_id)
+            if context != self.runner._context(accepted, runtime.settings.agent_id):
+                raise PermissionError('The scheduled execution authority changed after admission')
+
+            async def check_occurrence():
+                if self.runner.now() >= descriptor.expires_at:
+                    raise PermissionError('The scheduled operation grant expired')
+                return await self.runner._require_live_occurrence(descriptor.origin_run_id, context)
+
+            occurrence = await check_occurrence()
+            capability_scope = _restore_tool_scope(occurrence['durable_tool_scope'])
+            guard_current_publication(check_occurrence)
+        with capability_scope:
+            operation = self.runner.definition(descriptor)
+            selected = await resolve_operation(self.runner.resolve_operation, request, context)
+            if (selected is None or selected.name != operation.name
+                    or selected.resume_run_id != descriptor.handoff_run_id):
+                raise PermissionError('The admitted operation is no longer selected')
+            previous = descriptor.previous_run_id or descriptor.handoff_run_id
+            invocation = (OperationInvocation(operation.name, inputs=selected.inputs, resume_run_id=previous)
+                          if previous else selected)
+            return await run_operation(runtime, request, context, operation, invocation,
+                                       self.runner.resolve_operation, None if scheduled else self.runner.operation_inference,
+                                       definition_provider=lambda: self.runner.definition(descriptor))
 
 
 class DurableOperationRunner:
     def __init__(self, *, operations, resolve_operation, delegation: OperationDelegation,
-                 operation_inference=None, policy=None, poll_seconds=5, now=time.time):
+                 operation_inference=None, policy=None, poll_seconds=5, now=time.time,
+                 scheduled_delegation: ScheduledOperationDelegation | None = None,
+                 scheduled_store: ScheduledOperationStore | None = None):
         definitions = tuple(operations)
         if not definitions or any(not isinstance(operation, StagedOperation) for operation in definitions):
             raise TypeError('The runner requires registered staged operation definitions')
@@ -159,6 +191,14 @@ class DurableOperationRunner:
             raise ValueError('Operation names must be unique')
         self.resolve_operation = resolve_operation
         self.delegation = delegation
+        self.scheduled_delegation = scheduled_delegation
+        self.scheduled_store = scheduled_store
+        if ((scheduled_delegation is None) != (scheduled_store is None)
+                or scheduled_delegation is not None and not callable(getattr(scheduled_delegation, 'capture_occurrence', None))
+                or scheduled_store is not None and not all(callable(getattr(scheduled_store, method, None))
+                    for method in ('bind_scheduled_operation', 'scheduled_operation', 'active_scheduled_operations',
+                                   'finish_scheduled_operation'))):
+            raise TypeError('Scheduled operations require both an explicit host grant port and the scheduler store')
         self.operation_inference = operation_inference
         self.policy = policy or DurableOperationPolicy()
         if not isinstance(self.policy, DurableOperationPolicy):
@@ -204,7 +244,9 @@ class DurableOperationRunner:
                     changed.clear()
                     try:
                         await self.tick()
-                        timeout = min(60, max(self.poll_seconds, await store.operation_delay(self.now())))
+                        timeout = self.poll_seconds if self.scheduled_store is not None else min(
+                            60, max(self.poll_seconds, await store.operation_delay(self.now())),
+                        )
                         try:
                             async with asyncio.timeout(timeout):
                                 await changed.wait()
@@ -257,7 +299,8 @@ class DurableOperationRunner:
         if selected is None or selected.resume_run_id is not None and not handoff:
             return await self.runtime.submit(request, context, defer_unready=defer_unready)
         operation = self.operations.get(selected.name)
-        if operation is None or context.deferred or context.delegation_id or request.steer_run_id:
+        if (operation is None or context.deferred or context.delegation_id or request.steer_run_id
+                or _is_scheduled_session(request.session_id, request.run_id)):
             raise PermissionError('A new durable operation requires its interactive authority')
         await self.runtime.authorize(context, 'operation.continue',
                                      ResourceRef('session', context.tenant_id, context.session_id), audience=context.audience)
@@ -311,21 +354,146 @@ class DurableOperationRunner:
             if handoff:
                 binding['handoff_run_id'] = selected.resume_run_id
             grant = await self.delegation.capture(request, context, **binding)
-            if not isinstance(grant, OperationGrant) or not self.now() < grant.expires_at <= expires:
-                raise PermissionError('The host did not capture a durable operation delegation')
-            delegated = replace(context, deferred=True, delegation_id=grant.id, capabilities=(), ingress_id=None)
-            descriptor = OperationContinuation(request.run_id, operation.name, operation.version, grant.expires_at,
-                                               chosen.segment_seconds, chosen.max_segments,
-                                               requested_deadline_seconds=request.deadline_seconds,
-                                               handoff_run_id=selected.resume_run_id if handoff else None,
-                                               checkpoint_origin_run_id=checkpoint_origin)
-            segment = OperationRunRequest(request.run_id, request.session_id, request.idempotency_key, request.input,
-                                          min(chosen.segment_seconds, grant.expires_at-self.now()), request.attachments,
-                                          request.model_ref, continuation=descriptor)
-            return await self.runtime.execute_operation(segment, delegated, self._executor)
+            return await self._start_operation(request, context, operation, chosen, grant, expires,
+                                               handoff=selected.resume_run_id if handoff else None,
+                                               checkpoint_origin=checkpoint_origin)
+
+    async def _start_operation(self, request, context, operation, policy, grant, expires, *,
+                               handoff=None, checkpoint_origin=None):
+        remaining = grant.expires_at - self.now() if isinstance(grant, OperationGrant) else 0
+        if remaining <= 0 or grant.expires_at > expires:
+            raise PermissionError('The host did not capture a durable operation delegation')
+        delegated = replace(context, deferred=True, delegation_id=grant.id, capabilities=(), ingress_id=None)
+        descriptor = OperationContinuation(request.run_id, operation.name, operation.version, grant.expires_at,
+                                           policy.segment_seconds, policy.max_segments,
+                                           requested_deadline_seconds=request.deadline_seconds,
+                                           handoff_run_id=handoff, checkpoint_origin_run_id=checkpoint_origin)
+        segment = OperationRunRequest(request.run_id, request.session_id, request.idempotency_key, request.input,
+                                      min(policy.segment_seconds, remaining), request.attachments,
+                                      request.model_ref, continuation=descriptor)
+        return await self.runtime.execute_operation(segment, delegated, self._executor)
+
+    async def run_scheduled(self, request: RunRequest, *, revision: str) -> RunRecord:
+        """Admit one model-free origin from the current claimed cron handler and await its outcome."""
+        scope = _current_scope()
+        if (scope is None or scope.runtime is not self.runtime or self.scheduled_delegation is None
+                or scope.store is not self.scheduled_store):
+            raise PermissionError('Scheduled admission requires a live scheduler occurrence and its host grant port')
+        occurrence, context = scope.occurrence, scope.context
+        if type(request) is not RunRequest or request != occurrence.request(request.input, revision=revision):
+            raise PermissionError('Scheduled admission requires the exact occurrence request')
+        runtime = self.runtime
+        accepted = await runtime.accepted_request(occurrence.parent_run_id, context)
+        if context != self._context(accepted, runtime.settings.agent_id):
+            raise PermissionError('Scheduled admission requires the exact parent authority')
+        resource = ResourceRef('session', context.tenant_id, context.session_id)
+        await runtime.authorize(context, 'operation.continue', resource, audience=context.audience)
+        child = replace(context, session_id=request.session_id, parent_run_id=occurrence.parent_run_id)
+        selected = await resolve_operation(self.resolve_operation, request, child)
+        operation = self.operations.get(selected.name) if selected is not None else None
+        if operation is None or selected.resume_run_id is not None:
+            raise PermissionError('Scheduled admission requires a registered operation without handoff')
+        parent = await runtime.services.store.get(occurrence.parent_run_id)
+        if parent is None or parent.status != 'running' or parent.cancel_requested:
+            raise PermissionError('Scheduled admission requires a running canonical parent')
+
+        try:
+            async with self._lock:
+                store = runtime.services.store
+                if await store.durable_operation(request.run_id) is None:
+                    if not await self.scheduled_store.bind_scheduled_operation(
+                        occurrence.definition_id, occurrence.occurrence_id, child_run_id=occurrence.run_id,
+                        parent_run_id=occurrence.parent_run_id, agent_id=context.agent_id, tool_scope=_tool_scope_snapshot(),
+                    ):
+                        raise PermissionError('The claimed schedule occurrence is absent, stopped or already bound')
+                    expires = self.now() + self.policy.lifetime_seconds
+                    grant = await self.scheduled_delegation.capture_occurrence(
+                        occurrence, accepted, request, child, revision=revision, operation_name=operation.name,
+                        operation_version=operation.version, input_digest=_digest(selected.inputs), expires_at=expires,
+                    )
+                    if not isinstance(grant, OperationGrant) or grant.id == context.delegation_id:
+                        raise PermissionError('Scheduled admission requires a distinct approved child grant')
+                    await self._require_live_occurrence(occurrence.run_id, child)
+                    await self._start_operation(request, child, operation, self.policy, grant, expires)
+                else:
+                    await self._require_live_occurrence(occurrence.run_id, child, allow_terminal=True)
+                    prior = self._context(await store.accepted_request(request.run_id), child.agent_id)
+                    if replace(child, delegation_id=prior.delegation_id) != prior:
+                        raise PermissionError('The scheduled origin belongs to different authority')
+                    await self._existing_origin(request, prior)
+                delegated = self._context(await store.accepted_request(request.run_id), child.agent_id)
+            while True:
+                record = await self.get_run(request.run_id, delegated)
+                if record.terminal:
+                    status = record.status if record.status in {'success', 'cancelled'} else 'failed'
+                    await self.scheduled_store.finish_scheduled_operation(
+                        occurrence.run_id, occurrence.parent_run_id, status=status,
+                    )
+                    return record
+                await asyncio.sleep(self.poll_seconds)
+        except asyncio.CancelledError:
+            if not runtime._closing:
+                from .persistence import complete_before_cancelling
+
+                await complete_before_cancelling(self._stop_scheduled_occurrence(occurrence.run_id, child))
+            raise
+
+    async def _require_live_occurrence(self, origin_run_id, context, *, allow_terminal=False):
+        link = await self.scheduled_store.scheduled_operation(origin_run_id) if self.scheduled_store else None
+        if link is None or (link['durable_parent_run_id'], link['durable_agent_id']) != (context.parent_run_id, context.agent_id):
+            raise PermissionError('Scheduled execution lacks its exact occurrence and parent')
+        parent = await self.runtime.services.store.get(context.parent_run_id)
+        if (parent is None or parent.tenant_id != context.tenant_id or parent.cancel_requested
+                or not allow_terminal and (link['status'] != 'running' or parent.status not in {'running', 'interrupted'})):
+            raise PermissionError('The scheduled occurrence was stopped or its parent is unavailable')
+        return link
+
+    async def _stop_scheduled_occurrence(self, origin_run_id, context):
+        async with self._lock:
+            link = await self.scheduled_store.scheduled_operation(origin_run_id)
+            if link is not None and link['durable_parent_run_id'] == context.parent_run_id:
+                await self._cancel_scheduled_link(link)
+
+    async def _cancel_scheduled_link(self, link):
+        origin = link['durable_child_run_id']
+        store = self.runtime.services.store
+        operation = await self._linked_operation(store, link)
+        if operation is not None:
+            await store.stop_durable_operation(origin, 'cancelled')
+            record = await store.get(operation['current_run_id'])
+            if record is not None:
+                await self.runtime._cancel_local_run(record)
+        await self.scheduled_store.finish_scheduled_operation(origin, link['durable_parent_run_id'], status='cancelled')
+
+    @staticmethod
+    async def _linked_operation(store, link):
+        origin, parent_id = link['durable_child_run_id'], link['durable_parent_run_id']
+        record = await store.get(origin)
+        parent = await store.get(parent_id)
+        if (record is None or parent is None or record.tenant_id != parent.tenant_id
+                or record.parent_run_id != parent_id or not _is_scheduled_session(record.session_id, origin)):
+            return None
+        return await store.durable_operation(origin)
+
+    async def _reconcile_scheduled_operations(self, store):
+        if self.scheduled_store is None:
+            return
+        for link in await self.scheduled_store.active_scheduled_operations(self.runtime.settings.agent_id):
+            origin, parent_id = link['durable_child_run_id'], link['durable_parent_run_id']
+            parent = await store.get(parent_id)
+            if link['status'] == 'cancelling' or parent is not None and parent.cancel_requested:
+                await self._cancel_scheduled_link(link)
+                continue
+            operation = await self._linked_operation(store, link)
+            status = operation['state'] if operation is not None else None
+            if status == 'active' or status is None and parent is not None and not parent.terminal:
+                continue
+            await self.scheduled_store.finish_scheduled_operation(
+                origin, parent_id, status=status if status in {'success', 'cancelled'} else 'failed',
+            )
 
     async def _recovery_authority(self, run_id, context, *, invalidate=False):
-        if context.deferred or context.delegation_id:
+        if context.deferred or context.delegation_id or _is_scheduled_session(context.session_id, run_id):
             raise PermissionError('Recovery requires the original interactive authority')
         row = await self.runtime.services.store.durable_operation(run_id)
         if row is None or row['origin_run_id'] != run_id:
@@ -580,6 +748,11 @@ class DurableOperationRunner:
                        deadline_seconds=min(descriptor.segment_seconds, remaining),
                        continuation=replace(descriptor, segment=segment, previous_run_id=row['current_run_id']))
 
+    @staticmethod
+    def _scheduled_withdrawal(row, record):
+        return (_is_scheduled_session(record.session_id, row['origin_run_id']) and record.status == 'cancelled'
+                and record.output == WITHDRAWN_BEFORE_START and not record.cancel_requested)
+
     async def get_run(self, run_id, context):
         original = await self.runtime.get_run(run_id, context)
         row = await self.runtime.services.store.durable_operation(run_id)
@@ -599,7 +772,7 @@ class DurableOperationRunner:
                     return await self.get_run(run_id, context)
             elif recovery:
                 state = 'running'
-        if row['state'] == 'active' and state in {'timed_out', 'interrupted'}:
+        if row['state'] == 'active' and (state in {'timed_out', 'interrupted'} or self._scheduled_withdrawal(row, current)):
             state = 'running'
         elif row['state'] == 'cancelled':
             state = 'cancelled'
@@ -700,6 +873,7 @@ class DurableOperationRunner:
             return
         async with self._lock:
             store = self.runtime.services.store
+            await self._reconcile_scheduled_operations(store)
             ready = getattr(store, "ready_operations", None)
             rows = await ready(self.now()) if ready else await store.durable_operations()
             for row in rows:
@@ -709,23 +883,26 @@ class DurableOperationRunner:
                 pending = getattr(store, 'pending_operation_resume', None)
                 resumed_failure = (current.status in {'failed', 'success'} and pending is not None
                                    and await pending(row['origin_run_id'], current.run_id))
-                if current.status not in {'timed_out', 'interrupted'} and not resumed_failure:
+                withdrawn = self._scheduled_withdrawal(row, current)
+                if current.status not in {'timed_out', 'interrupted'} and not (resumed_failure or withdrawn):
                     await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], current.status)
                     continue
                 accepted = await self.runtime.services.store.accepted_request(current.run_id)
                 descriptor = accepted.request.continuation
                 remaining = descriptor.expires_at - self.now()
-                if remaining <= 0 or row['segment'] + 1 >= descriptor.max_segments:
+                if remaining <= 0 or not withdrawn and row['segment'] + 1 >= descriptor.max_segments:
                     await self.runtime.services.store.stop_durable_operation(row['origin_run_id'],
                                                                              'expired' if remaining <= 0 else 'exhausted')
                     continue
                 if (isinstance(current.output, dict) and current.output.get('reason') == 'operation_pending'
                         and self.now() < row['segment_finished_at_ms'] / 1000 + current.output['retry_after_seconds']):
                     continue
-                request = self._next_request(row, accepted, remaining)
+                request = accepted.request if withdrawn else self._next_request(row, accepted, remaining)
                 context = self._context(accepted, self.runtime.settings.agent_id)
                 try:
                     self.definition(descriptor)
+                    if _is_scheduled_session(request.session_id, descriptor.origin_run_id):
+                        await self._require_live_occurrence(descriptor.origin_run_id, context)
                     if resumed_failure:
                         await self.runtime.authorize(context, 'operation.continue',
                             ResourceRef('session', context.tenant_id, context.session_id), audience=context.audience)
