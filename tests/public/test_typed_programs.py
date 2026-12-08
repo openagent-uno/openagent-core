@@ -285,10 +285,11 @@ class TypedProgramTests(unittest.TestCase):
             ([discovery, loop, {'id': 'leak', 'do': 'call', 'capability': 'shelf.read',
                                 'args': {'shelf': {'$ref': 'each.item'}}}], 'invalid_reference'),
         )
-        for steps, code in cases:
-            with self.subTest(code=code), self.assertRaises(ProgramError) as rejected:
-                self.envelope({**COLLECTION_PROGRAM, 'steps': steps})
-            self.assertEqual(rejected.exception.code, code)
+        for index, (steps, code) in enumerate(cases):
+            with self.subTest(index=index, code=code):
+                with self.assertRaises(ProgramError) as rejected:
+                    self.envelope({**COLLECTION_PROGRAM, 'steps': steps})
+                self.assertEqual(rejected.exception.code, code)
         with self.assertRaises(ProgramError) as rejected:
             self.envelope(COLLECTION_PROGRAM, scopes=('records.read',))
         self.assertEqual(rejected.exception.code, 'scope_denied')
@@ -303,6 +304,17 @@ class TypedProgramTests(unittest.TestCase):
         self.assertEqual((report['status'], report['code']), ('blocked', 'step_budget_exhausted'))
         self.assertEqual(list(results), ['each:1.move'])
         self.assertEqual(len(self.world.named('shelf.take')), 1)
+
+    def test_foreach_treats_reference_shaped_items_as_receipt_data(self):
+        self.world.job = [{'shelf': 'a', 'quantity': {'$ref': 'each.index'}}]
+        discovery, loop = COLLECTION_PROGRAM['steps']
+        move = loop['body'][0]
+        args = {**move['args'], 'quantity': {'$ref': 'each.item.quantity'}}
+        steps = [discovery, {**loop, 'body': [{**move, 'args': args}]}]
+        report, results = drive(self.programs, self.envelope({**COLLECTION_PROGRAM, 'steps': steps}), self.world)
+        self.assertEqual((report['status'], report['code']), ('blocked', 'invalid_arguments'))
+        self.assertEqual(list(results), ['discovery'])
+        self.assertEqual(self.world.named('shelf.take'), [])
 
     def test_retry_follows_only_outcomes_attested_as_applied_nothing(self):
         program = {'objective': 'Take two units', 'steps': [
