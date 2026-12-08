@@ -281,6 +281,87 @@ class TypedProgramTests(unittest.TestCase):
         self.assertIsInstance(blocked, CompleteOperation)
         self.assertEqual(json.loads(blocked.output)['code'], 'capability_contract_changed')
 
+    def test_receipt_paths_are_checked_in_each_capability_predicate(self):
+        schema = {'type': 'object', 'properties': {
+            'data': {'type': 'object', 'additionalProperties': False, 'properties': {
+                'location': {'type': 'object', 'additionalProperties': False,
+                             'properties': {'column': {'type': 'integer'}}},
+                'phase': {'type': 'string'},
+            }},
+        }}
+        self.programs = TypedPrograms(ProgramCapabilities(
+            replace(item, output_schema=schema) if item.name == 'job.read' else item for item in registry()))
+
+        read = {'capability': 'job.read'}
+        call = {'id': 'read', 'do': 'call', **read}
+        take = {'id': 'take', 'do': 'call', 'capability': 'shelf.take', 'args': {'shelf': 'a', 'quantity': 1}}
+        base = {'objective': 'Check the job receipt'}
+
+        def plans(predicate):
+            yield 'call', {**base, 'steps': [{**call, 'expect': {
+                'all': [{'path': 'data.phase', 'op': 'exists'}, {'not': {'any': [predicate]}}],
+            }}, take]}
+            yield 'wait', {**base, 'steps': [{**read, 'id': 'wait', 'do': 'wait', 'until': predicate}]}
+            yield 'retry', {**base, 'steps': [{**take, 'retry': {
+                'on': ['busy'], 'wait': {**read, 'until': predicate},
+            }}]}
+            yield 'postcondition', {**base, 'steps': [take], 'postcondition': {**read, 'expect': predicate}}
+
+        for context, plan in plans({'path': 'data.location.column', 'op': 'eq', 'value': 3}):
+            with self.subTest(context=context):
+                self.assertIn('job.read', self.envelope(plan)['contracts'])
+        for context, plan in plans({'path': 'data.coordinates.column', 'op': 'eq', 'value': 3}):
+            with self.subTest(context=context), self.assertRaises(ProgramError) as rejected:
+                self.envelope(plan)
+            error = rejected.exception
+            self.assertEqual(error.code, 'invalid_receipt_path')
+            self.assertIn('data.coordinates.column', str(error))
+            self.assertIn("'location', 'phase'", str(error))
+        self.assertEqual(self.world.calls, [])
+
+        _, valid = next(plans({'path': 'data.location.column', 'op': 'eq', 'value': 3}))
+        invalid = self.envelope(valid)
+        invalid['program']['steps'][0]['expect']['all'][1]['not']['any'][0]['path'] = 'data.location.row'
+        state = SimpleNamespace(inputs=invalid, results={}, origin_run_id='run-a')
+        blocked = self.programs.operation.next_step(state)
+        self.assertIsInstance(blocked, CompleteOperation)
+        self.assertEqual(json.loads(blocked.output)['reason'], 'invalid_receipt_path')
+
+    def test_receipt_schema_is_optional_and_defers_open_and_ambiguous_paths(self):
+        closed = {'type': 'object', 'additionalProperties': False, 'properties': {}}
+        schemas = {
+            'absent': None,
+            'open': {'type': 'object', 'properties': {}},
+            'pattern': {**closed, 'patternProperties': {'.*': {}}},
+            'reference': {'$ref': '#/$defs/receipt', '$defs': {'receipt': closed}},
+            'union': {'anyOf': [closed, {'type': 'object', 'properties': {'field': {}}}]},
+            'array': {'type': 'array', 'items': closed},
+        }
+        base = ProgramCapability('job.read', 'records', 'read_job')
+        for kind, schema in schemas.items():
+            with self.subTest(kind=kind):
+                capability = replace(base, output_schema=schema)
+                capabilities = ProgramCapabilities((capability,))
+                programs = TypedPrograms(capabilities)
+                plan = {'objective': 'Check a dynamic job receipt', 'steps': [
+                    {'id': 'read', 'do': 'call', 'capability': 'job.read',
+                     'expect': {'path': 'field', 'op': 'exists'}},
+                ]}
+                envelope = programs.envelope(plan)
+                contract = envelope['contracts']['job.read']
+                description = capabilities.describe()[0]
+                if schema is None:
+                    self.assertNotIn('output_schema', contract)
+                    self.assertNotIn('output_schema', description)
+                else:
+                    self.assertEqual(contract['output_schema'], schema)
+                    self.assertEqual(description['output_schema'], schema)
+        changed = TypedPrograms(ProgramCapabilities((replace(base, output_schema=closed),)))
+        state = SimpleNamespace(inputs=envelope, results={}, origin_run_id='run-a')
+        blocked = changed.operation.next_step(state)
+        self.assertIsInstance(blocked, CompleteOperation)
+        self.assertEqual(json.loads(blocked.output)['code'], 'capability_contract_changed')
+
     def test_composes_capabilities_and_verifies_the_postcondition(self):
         report, results = drive(self.programs, self.envelope(), self.world)
         self.assertEqual((report['status'], report['decisions'], report['failures']), ('achieved', 0, []))

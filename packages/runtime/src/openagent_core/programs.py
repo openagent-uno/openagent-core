@@ -50,6 +50,10 @@ _MAX_REVISION_STEPS = 16
 _MAX_PROMPT_BYTES = 48 * 1024
 _UNARY = frozenset({'exists', 'absent', 'truthy', 'falsy'})
 _BINARY = frozenset({'eq', 'ne', 'gt', 'ge', 'lt', 'le', 'in', 'contains'})
+_COMPLEX_RECEIPT_SCHEMA = frozenset({
+    '$ref', '$dynamicRef', '$recursiveRef', 'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else',
+    'dependencies', 'dependentSchemas', 'patternProperties', 'unevaluatedProperties',
+})
 _NODE_FIELDS = {
     'call': {'id', 'do', 'capability', 'args', 'expect', 'on', 'retry'},
     'wait': {'id', 'do', 'capability', 'args', 'until', 'timeout_seconds', 'interval_seconds'},
@@ -154,6 +158,7 @@ class ProgramCapability:
     tool attests as applied-nothing; only those may be retried by a program.
     ``bound_arguments`` are supplied by the host envelope, never by a program.
     ``settlement`` declares an implicit read checkpoint after a finite start.
+    ``output_schema`` declares the normalized receipt shape for predicate checks.
     """
 
     name: str
@@ -171,6 +176,7 @@ class ProgramCapability:
     retryable_outcomes: tuple[str, ...] = ()
     timeout_seconds: float = 60
     settlement: ProgramSettlement | None = None
+    output_schema: Mapping[str, Any] | None = None
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not _NAME.fullmatch(self.name):
@@ -206,6 +212,14 @@ class ProgramCapability:
             raise ValueError('A capability deadline must be bounded seconds')
         if self.settlement is not None and (self.effect != 'write' or not isinstance(self.settlement, ProgramSettlement)):
             raise ValueError('Only write capabilities may declare a settlement')
+        if self.output_schema is not None:
+            if not isinstance(self.output_schema, Mapping):
+                raise TypeError('A capability output schema must be a JSON object')
+            from jsonschema import Draft202012Validator
+
+            schema = json.loads(canonical_json(dict(self.output_schema)))
+            Draft202012Validator.check_schema(schema)
+            object.__setattr__(self, 'output_schema', schema)
 
     @property
     def replayable(self) -> bool:
@@ -234,6 +248,8 @@ class ProgramCapability:
         }
         if self.settlement is not None:
             contract['settlement'] = self.settlement.contract()
+        if self.output_schema is not None:
+            contract['output_schema'] = json.loads(canonical_json(dict(self.output_schema)))
         return contract
 
 
@@ -291,6 +307,8 @@ class ProgramCapabilities:
             }
             if item.settlement is not None:
                 description['settlement'] = item.settlement.contract()
+            if item.output_schema is not None:
+                description['output_schema'] = json.loads(canonical_json(dict(item.output_schema)))
             result.append(description)
         return result
 
@@ -633,7 +651,28 @@ class _Validator:
             for item in value:
                 self.collect(item, path)
 
-    def predicate(self, value: Any, path: str, depth: int = 0) -> dict[str, Any]:
+    def receipt_path(self, schema: Any, target: str, path: str) -> None:
+        """Reject a missing property only where the schema rules it out."""
+        parts = target.split('.')
+        for index, name in enumerate(parts):
+            if not isinstance(schema, Mapping) or _COMPLEX_RECEIPT_SCHEMA.intersection(schema):
+                return
+            kind = schema.get('type')
+            if kind not in (None, 'object') or (kind is None and _INDEX.fullmatch(name)):
+                return
+            properties = schema.get('properties', {})
+            if name in properties:
+                schema = properties[name]
+                continue
+            if schema.get('additionalProperties') is False:
+                parent = '.'.join(parts[:index]) or '<receipt>'
+                siblings = ', '.join(repr(name[:80]) for name in sorted(properties)[:12]) or 'none'
+                self.fail('invalid_receipt_path', f'Receipt path {target!r} has no field {name!r} under {parent!r}. '
+                          f'Declared fields there are {siblings}', path)
+            return
+
+    def predicate(self, value: Any, path: str, depth: int = 0, *,
+                  output_schema: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if not isinstance(value, Mapping) or depth > 6:
             self.fail('invalid_predicate', 'A predicate is bounded typed data', path)
         for combinator in ('all', 'any'):
@@ -641,11 +680,12 @@ class _Validator:
                 items = value[combinator]
                 if set(value) != {combinator} or not isinstance(items, list) or not 1 <= len(items) <= 16:
                     self.fail('invalid_predicate', 'A combinator holds one to sixteen predicates', path)
-                return {combinator: [self.predicate(item, f'{path}.{combinator}', depth + 1) for item in items]}
+                return {combinator: [self.predicate(item, f'{path}.{combinator}', depth + 1,
+                                                    output_schema=output_schema) for item in items]}
         if 'not' in value:
             if set(value) != {'not'}:
                 self.fail('invalid_predicate', 'A negation holds one predicate', path)
-            return {'not': self.predicate(value['not'], path + '.not', depth + 1)}
+            return {'not': self.predicate(value['not'], path + '.not', depth + 1, output_schema=output_schema)}
         operation = value.get('op')
         if set(value) - {'path', 'ref', 'op', 'value'} or operation not in _UNARY | _BINARY:
             self.fail('invalid_predicate', 'A predicate compares one operand with a known operator', path)
@@ -664,6 +704,8 @@ class _Validator:
         else:
             if target and any(not part for part in target.split('.')):
                 self.fail('invalid_predicate', 'A predicate path has no empty segments', path)
+            if target and output_schema is not None:
+                self.receipt_path(output_schema, target, path)
             result['path'] = target or ''
         if operation in _BINARY:
             if 'value' not in value:
@@ -677,8 +719,9 @@ class _Validator:
             self.fail('invalid_predicate', 'This operator takes no value', path)
         return result
 
-    def optional_predicate(self, value: Any, path: str) -> dict[str, Any] | None:
-        return None if value is None else self.predicate(value, path)
+    def optional_predicate(self, value: Any, path: str, *,
+                           output_schema: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        return None if value is None else self.predicate(value, path, output_schema=output_schema)
 
     def seconds(self, value: Any, default: float, low: float, high: float, path: str) -> float | int:
         if value is None:
@@ -695,7 +738,7 @@ class _Validator:
                 not isinstance(code, str) or not _CODE.fullmatch(code) for code in handlers):
             self.fail('invalid_node', 'Failure branches are keyed by typed codes', path)
         arguments = self.arguments(capability, value.get('args'), path + '.args')
-        expect = self.optional_predicate(value.get('expect'), path + '.expect')
+        expect = self.optional_predicate(value.get('expect'), path + '.expect', output_schema=capability.output_schema)
         retry = value.get('retry')
         if retry is not None:
             if not isinstance(retry, Mapping) or set(retry) - {'on', 'attempts', 'wait'}:
@@ -734,7 +777,7 @@ class _Validator:
         if value.get('until') is None:
             self.fail('invalid_node', 'A wait requires its terminal predicate', path)
         return {'capability': capability.name, 'args': self.arguments(capability, value.get('args'), path + '.args'),
-                'until': self.predicate(value['until'], path + '.until'),
+                'until': self.predicate(value['until'], path + '.until', output_schema=capability.output_schema),
                 'timeout_seconds': timeout, 'interval_seconds': interval}
 
     def _wait(self, value, node_id, path, depth, loops):
@@ -1027,7 +1070,8 @@ class TypedPrograms:
             capability = validator.capability(postcondition.get('capability'), 'postcondition', read_only=True)
             postcondition = {'capability': capability.name,
                              'args': validator.arguments(capability, postcondition.get('args'), 'postcondition.args'),
-                             'expect': validator.predicate(postcondition['expect'], 'postcondition.expect')}
+                             'expect': validator.predicate(postcondition['expect'], 'postcondition.expect',
+                                                           output_schema=capability.output_schema)}
         return ({'objective': objective.strip(), 'steps': steps, 'postcondition': postcondition,
                  'on_undeclared': policy}, validator.named)
 

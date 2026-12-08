@@ -56,6 +56,7 @@ by a computed name.
 | `outcomes`, `retryable_outcomes` | Typed failure codes. Only codes the tool attests as applied-nothing can be retried by a program. |
 | `revision` | Contract revision, pinned by [procedures](procedures.md). |
 | `settlement` | Optional provider-declared `ProgramSettlement` for a finite write that returns a verified start receipt. |
+| `output_schema` | Optional JSON Schema for the normalized tool receipt. The capability description and admitted contract include it. |
 
 Arguments are validated against `input_schema` before dispatch. Literal
 arguments are checked when the envelope is built. References still allow the
@@ -63,6 +64,16 @@ validator to reject missing or unexpected keys in literal objects at admission.
 An object supplied entirely by a reference and requirements that depend on a
 referenced value are checked after resolution. Schema validation uses
 `jsonschema` from the `engine` extra.
+
+When a provider declares `output_schema`, use the whole receipt shape,
+including any receipt fields such as `ok` and `data`. Admission checks literal
+paths in call expectations, wait predicates (including retry waits), and
+postcondition expectations. If a path names a missing field in a closed object
+(`additionalProperties: false`), `invalid_receipt_path` identifies the field
+and lists declared fields at that point. Known properties of open objects can
+lead to closed objects deeper in the receipt. Unknown fields in open objects,
+schema references and compositions, and predicates that read program references
+remain deferred. Returned receipts keep their existing runtime interpretation.
 
 ### Finite writes
 
