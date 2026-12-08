@@ -27,7 +27,7 @@ from .modules import (MODULE_API_VERSION, MODULE_SURFACES, CapabilityContributio
 
 from .operation_requirements import OperationResumeOptions
 
-__version__ = '1.1.5rc2'
+__version__ = '1.1.5rc3'
 __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','ProviderHistory','ProviderHistoryMessage','ProviderAccount','ProviderRoute','ProviderAdmission','PrincipalRef','ExecutionContext',
     'CapabilityLease','ResourceRef','RunRequest','RunAdmissionReadiness','RunAdmissionPending','WorkerLeaseExpired','deferred_admission_requested','AcceptedRunRequest','RunRecord','RunEvent','RunEventPage','RunFinalAnswer','RunReplayReader','Authorizer','ConfirmedDelivery',
     'AutomationRunKind','AutomationRunCancellationStore',
