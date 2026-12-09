@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.1.6](releases/v1.1.6.md) adds opt-in exact model selection and retention for an agent run.
+
 [Core 1.1.4 source candidate](releases/v1.1.4.md) adds explicit, default-deny
 [completed-requirements continuation](durable-operations.md#explicit-completed-requirements-continuation-114-candidate)
 with authenticated read-only discovery and unchanged original execution bounds.
