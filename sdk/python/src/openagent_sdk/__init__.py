@@ -6,6 +6,7 @@ A network failure after submission is uncertain; reconcile the same run ID.
 from __future__ import annotations
 import asyncio
 from dataclasses import asdict
+from http.client import IncompleteRead
 import inspect
 import json
 from typing import Callable, Mapping, Any
@@ -166,7 +167,7 @@ class RunClient(_HTTPClient):
             if exc.status >= 500:
                 raise AcceptanceUncertain(run_id) from exc
             raise
-        except (URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError) as exc:
+        except (URLError, OSError, IncompleteRead, json.JSONDecodeError) as exc:
             raise AcceptanceUncertain(run_id) from exc
         return _record(result)
 

@@ -2,11 +2,13 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from http.client import IncompleteRead
 import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import AsyncMock, patch
 from aiohttp import web, ClientSession
 
 from openagent_core import *
@@ -57,6 +59,20 @@ class GatewaySDK(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.cancel('slow')).status,'cancelled')
         self.assertEqual((await self.client.get('run')).status,'success')
         self.assertEqual(await self.client.children('run'),())
+
+    async def test_truncated_resume_receipt_reports_original_run_as_uncertain(self):
+        request = AsyncMock(side_effect=IncompleteRead(b'{', 47))
+        with patch.object(self.client, '_request', request):
+            with self.assertRaises(AcceptanceUncertain) as result:
+                await self.client.resume_requirements(
+                    'original', 'session', 'decision', expected_segment_run_id='source',
+                    requirements_revision='reviewed',
+                )
+        self.assertEqual(result.exception.run_id, 'original')
+        request.assert_awaited_once_with('POST', '/original/resume', {
+            'session_id': 'session', 'idempotency_key': 'decision', 'intent': 'requirements',
+            'expected_segment_run_id': 'source', 'requirements_revision': 'reviewed',
+        })
 
     async def test_admission_prerequisite_leaves_no_run_and_preserves_original_receipts(self):
         probes = []
