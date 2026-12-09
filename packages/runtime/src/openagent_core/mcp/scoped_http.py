@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from openagent_core.capabilities import CapabilityUnavailable, ToolDefinition
+from openagent_core.capabilities import CapabilityUnavailable, ToolDefinition, TransientToolTransportError
 from openagent_core.contracts import ExecutionContext
 
 _TOOL = re.compile(r"[A-Za-z0-9_.-]{1,128}")
@@ -33,6 +33,19 @@ class McpGrantResolver(Protocol):
     async def valid(self, context: ExecutionContext, tool: str | None, binding: str) -> bool:
         """Check the same authorization generation, including revocation."""
         ...
+
+
+def _transient_transport(error):
+    """Classify only known transport leaves, never text or a mixed failure group."""
+    import httpx
+    import anyio
+    if isinstance(error, BaseExceptionGroup):
+        return bool(error.exceptions) and all(_transient_transport(item) for item in error.exceptions)
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in {408, 429, 502, 503, 504}
+    return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError, httpx.ReadTimeout,
+                              httpx.WriteError, httpx.WriteTimeout, httpx.PoolTimeout, httpx.RemoteProtocolError, TimeoutError,
+                              anyio.EndOfStream, anyio.ClosedResourceError, anyio.BrokenResourceError))
 
 
 class ScopedHttpMcpSource:
@@ -64,19 +77,24 @@ class ScopedHttpMcpSource:
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
 
-        async with asyncio.timeout(self.timeout):
-            grant = await self.grants.issue(context, tool)
-            await self._authorize(context, tool, grant)
-            async with httpx.AsyncClient(
-                headers={"Authorization": "Bearer " + grant.bearer}, timeout=self.timeout,
-                follow_redirects=False, trust_env=False,
-            ) as client:
-                async with streamable_http_client(self.endpoint, http_client=client) as (read, write, _):
-                    async with ClientSession(read, write) as session:
-                        await session.initialize()
-                        await self._authorize(context, tool, grant)
-                        yield session
-            await self._authorize(context, tool, grant)
+        try:
+            async with asyncio.timeout(self.timeout):
+                grant = await self.grants.issue(context, tool)
+                await self._authorize(context, tool, grant)
+                async with httpx.AsyncClient(
+                    headers={"Authorization": "Bearer " + grant.bearer}, timeout=self.timeout,
+                    follow_redirects=False, trust_env=False,
+                ) as client:
+                    async with streamable_http_client(self.endpoint, http_client=client) as (read, write, _):
+                        async with ClientSession(read, write) as session:
+                            await session.initialize()
+                            await self._authorize(context, tool, grant)
+                            yield session
+                await self._authorize(context, tool, grant)
+        except BaseException as error:
+            if _transient_transport(error):
+                raise TransientToolTransportError() from None
+            raise
 
     async def discover(self, context):
         from mcp.types import PaginatedRequestParams

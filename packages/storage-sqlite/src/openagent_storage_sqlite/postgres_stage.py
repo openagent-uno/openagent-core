@@ -31,6 +31,7 @@ HISTORY = (
     "oa_private_legacy_sessions", "oa_private_legacy_messages",
     "operational_resource_owners", "operational_automation_projection",
     "operational_automation_changes", "durable_operations", "durable_operation_handoffs",
+    "durable_operation_resumes",
 )
 CHUNK_BYTES = 1 << 20
 

@@ -13,7 +13,7 @@ from .provider_history import ProviderHistory, ProviderHistoryMessage
 from .provider_admission import ProviderAccount, ProviderRoute, ProviderAdmission
 from .deliveries import ConfirmedDelivery
 from .capabilities import (CapabilityCatalog, CapabilitySource, ToolExecutor,
-    ToolDefinition, ToolDescriptor, FunctionSource, CapabilityUnavailable)
+    ToolDefinition, ToolDescriptor, FunctionSource, CapabilityUnavailable, TransientToolTransportError)
 from .extensions import EngineExtensions
 from .tool_scope import capability_scope
 from .discovery import DISCOVERY_PRESENTATION_API_VERSION, DiscoveryPresentation
@@ -26,13 +26,15 @@ from .modules import (MODULE_API_VERSION, MODULE_SURFACES, CapabilityContributio
     ModuleReferenceInspector, ModuleResolutionError,
     ModuleStatus, ReconfigureReceipt, RuntimeProfile, ServiceBinding, ServiceRegistry)
 
+from .operation_requirements import OperationResumeOptions
+
 __version__ = '1.2.0b1'
 __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','ProviderHistory','ProviderHistoryMessage','ProviderAccount','ProviderRoute','ProviderAdmission','PrincipalRef','ExecutionContext',
     'CapabilityLease','ResourceRef','RunRequest','RunAdmissionReadiness','RunAdmissionPending','WorkerLeaseExpired','deferred_admission_requested','AcceptedRunRequest','RunRecord','RunEvent','RunEventPage','RunFinalAnswer','RunReplayReader','Authorizer','ConfirmedDelivery',
     'AutomationRunKind','AutomationRunCancellationStore',
     'IdentityDirectory','RuntimeStore','SessionRef','SessionStore','ModelCatalog','ModelCatalogManagement','DocumentVault','CredentialResolver','DelegationService',
     'CapabilityCatalog','capability_scope','CapabilitySource','ToolExecutor','ToolDefinition','ToolDescriptor',
-    'FunctionSource','CapabilityUnavailable','IdempotencyConflict','EngineExtensions',
+    'FunctionSource','CapabilityUnavailable','TransientToolTransportError','IdempotencyConflict','EngineExtensions',
     'DISCOVERY_PRESENTATION_API_VERSION','DiscoveryPresentation',
     'NotificationCapability','NotificationRequest','NotificationSink',
     'ChannelDestination','ChannelMessageCapability','ChannelMessageRequest','ChannelMessageSink',
@@ -41,4 +43,4 @@ __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','Pr
     'ModuleContext','ModuleContribution','ModuleDescriptor','ModuleInstance','ModuleMigration',
     'ModuleReconfigurationError','ModuleReferenceConflict','ModuleReferenceInspector',
     'ModuleResolutionError','ModuleStatus','ReconfigureReceipt',
-    'RuntimeProfile','ServiceBinding','ServiceRegistry']
+    'RuntimeProfile','ServiceBinding','ServiceRegistry','OperationResumeOptions']

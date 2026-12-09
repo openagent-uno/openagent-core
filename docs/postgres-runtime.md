@@ -71,6 +71,42 @@ Recovery, remote cancellation and waiting use bounded polling. Remote cancellati
 
 ## Coverage and migration
 
+### Recovery-ticket upgrade from 1.1.1
+
+Version 1.1.2 adds the `operation_resumes` table. An existing ledger must be
+upgraded explicitly by its operator before starting the new adapter. Startup
+rejects a missing or incompatible ticket table or missing ticket DML grants;
+it does not silently upgrade an existing ledger. A fresh schema retains the
+normal bootstrap behavior and existing schema-creation privileges remain
+required. A role without DDL privileges is not qualified by this release.
+
+Fence runtime writers for the upgrade and run the packaged helper with a
+trusted operator connection and the exact application role:
+
+```sh
+python -m openagent_storage_postgres.operation_resume_migration \
+  --dsn-env OPENAGENT_OPERATOR_DSN --schema openagent_runtime --runtime-role runtime_app
+```
+
+The helper adds only the new table and grants its SELECT, INSERT, UPDATE and
+DELETE privileges to that role. It verifies the columns, keys, cascading foreign
+keys and allowed ticket states. It never changes existing ledger rows or
+host-owned tables. It can be rerun to verify the contract and restore those
+specific grants. Provisioning, fencing and role selection remain operator duties.
+
+The upgrade fixture preserves all fourteen existing canonical tables and two
+additional host tables, using a non-superuser role with the historical database
+CREATE privilege and its own schema. An installed 1.1.1 reader is qualified
+against that upgraded ledger only while the new table is empty. After a recovery
+ticket has been requested, an older runtime does not understand its pending
+authority: rolling back is not qualified. Keep the newer runtime or separately
+qualify an operator-controlled rollback; never discard tickets to enable one.
+
+SQLite history staging seals recovery tickets with the other runtime history.
+The offline SQLite-to-PostgreSQL runtime projection rejects a source containing
+any ticket before creating a candidate. Ticket projection is not supported;
+an empty ticket table preserves the pre-use transfer path.
+
 The adapter supports canonical sessions and transcripts, run admission, cancellation, events, bounded replay, final answers, tool intents, recovery and durable operations. The SQL store in this package owns this ledger. A vault, attachment service, provider state, private data erasure workflow and environment provisioning have separate contracts. An embedding host must bind the services its profile uses.
 
 Qualify against a disposable PostgreSQL instance by setting `OPENAGENT_TEST_POSTGRES_DSN` and running `pytest tests/public/test_postgres_runtime.py tests/public/test_postgres_durable_operations.py`. Each test creates a unique schema. Tests cover two HTTP gateways, duplicate admission, ordering, revocation, cross-principal denial, cross-worker cancellation, process death, and the shared durable-operation suite. The wheel release jobs run these suites on PostgreSQL 17.

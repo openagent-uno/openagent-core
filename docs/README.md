@@ -1,6 +1,15 @@
 # OpenAgent core documentation
 
 [Core 1.2.0 beta 1](releases/v1.2.0-beta.1.md) adds MongoDB storage for embedding hosts.
+
+[Core 1.1.4](releases/v1.1.4.md) adds explicit, default-deny
+[completed-requirements continuation](durable-operations.md#explicit-completed-requirements-continuation-114-candidate)
+with authenticated read-only discovery and unchanged original execution bounds.
+
+[Core 1.1.3](releases/v1.1.3.md) corrects password authentication in the migration qualification fixture; the failed 1.1.2 tag is retained without a wheel publication.
+
+[Core 1.1.2 source candidate](releases/v1.1.2.md) adds [explicit failed-operation recovery](durable-operations.md#explicit-recovery-of-a-failed-durable-operation-112) and [bounded transient wait transport recovery](staged-operations.md#transient-failures-of-a-read-only-wait-112). Publication and installed-cohort qualification are separate release gates.
+
 [Core 1.1.0](releases/v1.1.0.md) is the stable embedding release.
 [Embedding beta 193](releases/v1.1.0-beta.193.md) qualifies the remote controller and private files on Windows.
 

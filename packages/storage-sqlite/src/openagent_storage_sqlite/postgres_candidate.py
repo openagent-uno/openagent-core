@@ -250,6 +250,9 @@ def _handoff_rows(db, agent, tenants):
 
 def _source_scope(db, *, archive_verified, engine_history):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if ("durable_operation_resumes" in tables
+            and db.execute("SELECT 1 FROM durable_operation_resumes LIMIT 1").fetchone()):
+        raise StageMismatch("Recovery tickets require an explicit runtime projection")
     restricted = ("resource_acl", "session_message_parts", "context_snapshots")
     if not engine_history:
         restricted += ("sessions",)

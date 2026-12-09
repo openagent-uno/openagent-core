@@ -1,6 +1,7 @@
 """One catalog and dispatcher for functions, MCPs and connected applications."""
 from __future__ import annotations
 from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace, asdict, is_dataclass
 from typing import Any, Awaitable, Callable, Mapping, Protocol
 import copy
@@ -8,6 +9,18 @@ import secrets
 import json
 from .content_privacy import ContentOrigin, ToolResultPrivacyPublisher, ToolResultProvenance
 from .contracts import Authorizer, CapabilityLease, ExecutionContext, ResourceRef, require_authorized
+
+
+class TransientToolTransportError(ConnectionError):
+    """Sanitized, retryable transport failure; it does not attest effect safety."""
+
+    def __init__(self):
+        super().__init__("The tool transport is temporarily unavailable")
+
+
+# Only a trusted registered WaitStep enters this scope. Empty effects by itself
+# is not a read-only assertion (many remote catalogs omit effect metadata).
+_repeatable_read_probe = ContextVar("openagent_repeatable_read_probe", default=False)
 
 
 class ToolPreconditionFailed(ValueError):
@@ -663,6 +676,8 @@ class CapabilityCatalog:
         registration, definition = binding
         if not self._available(registration, context):
             raise CapabilityUnavailable("The exact capability instance is unavailable")
+        if _repeatable_read_probe.get() and definition.effects:
+            raise PermissionError("A wait probe cannot invoke a tool declaring effects")
         resource = ResourceRef("tool", context.tenant_id, registration.source_id + "/" + definition.name)
         from .runtime import current_runtime, current_run_id, current_provider_tool_call_id
         runtime = current_runtime()
@@ -792,7 +807,11 @@ class CapabilityCatalog:
         except BaseException as exc:
             if durable:
                 await runtime.services.store.finish_tool(run_id,call_id,
-                    error={"error_type":type(exc).__name__,"effects":"unknown","retry_allowed":False})
+                    error={"error_type":type(exc).__name__,
+                           "effects": "none" if isinstance(exc, TransientToolTransportError)
+                               and _repeatable_read_probe.get() and not definition.effects else "unknown",
+                           "retry_allowed": bool(isinstance(exc, TransientToolTransportError)
+                               and _repeatable_read_probe.get() and not definition.effects)})
             if isinstance(exc, PreDispatchReferenceError):
                 # An executor or publication callback might have raised the same
                 # diagnostic after an effect. Only our pre-dispatch proof is safe.
