@@ -205,7 +205,7 @@ SDK use is separate from installing OpenAgent App or CLI and from model-provider
 
 ## Ephemeral tool-enabled inference
 
-A trusted host can supply conversation context and an authorized set of tools for one in-memory turn. See [ephemeral tool turns](ephemeral-tool-turns.md) for the API, provider requirements and handling uncertain effects.
+The main source checkout lets a trusted host supply conversation context and an authorized set of tools for one in-memory turn. See [ephemeral tool turns](ephemeral-tool-turns.md) for setup from source, provider requirements and handling uncertain effects.
 
 ## Tools without a reasoning runtime
 
@@ -258,8 +258,9 @@ Install the `javascript_sdk.file` asset from the selected Core release in a Java
 
 ### Provider and completion contracts for TypeScript hosts
 
-The TypeScript SDK exports `classifyModelFailure(status, body)` for HTTP
-provider adapters. Quota exhaustion is terminal for the same account, even
+Build the TypeScript SDK from `sdk/typescript` in the main source checkout
+with `npm ci` and `npm run build` to use these helpers. The SDK exports
+`classifyModelFailure(status, body)` for HTTP provider adapters. Quota exhaustion is terminal for the same account, even
 when a provider uses HTTP 429. Retry transient failures within the host's
 budget. A host may relax a forced tool choice only for an explicit
 `unsupported_tool_choice` classification.

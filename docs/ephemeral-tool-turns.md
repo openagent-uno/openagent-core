@@ -1,6 +1,6 @@
 # Tool-enabled inference with caller-owned context
 
-Use `openagent_core.ephemeral.EphemeralToolTurn` for a bounded operation whose conversation and effect receipts belong to the caller. Install the `ephemeral` extra for the Chat Completions, native Anthropic Messages and streamable HTTP MCP adapters. The regular durable Runtime and tool-free StatelessInference remain independent entry points.
+The main source checkout provides `openagent_core.ephemeral.EphemeralToolTurn` for a bounded operation whose conversation and effect receipts belong to the caller. Install `python -m pip install ".[ephemeral]"` from that checkout for the Chat Completions, native Anthropic Messages and streamable HTTP MCP adapters. The regular durable Runtime and tool-free StatelessInference remain independent entry points.
 
 The host authenticates the operation, selects the provider and constructs its trusted context, allowed tool names and expiring MCP grants. Never accept these values from model output. An operation ID must be unique per logical operation and principal across apps. Reuse that ID only when reconciling the same operation. A receiver must bind each authenticated call key to the tool name, arguments and scope and reject conflicting reuse.
 
@@ -33,9 +33,13 @@ No agent instance, session ID, database, journal, filesystem cache, summary or v
 
 `SubscriptionTurnProvider(service, account_id, model)` uses an exact account
 from an embedded Claude or Codex [subscription service](subscriptions.md).
-The host can supply a one-turn access grant from its own credential store.
-Close the service after the turn. A grant holds no persisted agent history
-or credential copy. Its optional files only coordinate pacing and concurrency.
+Install the `subscriptions` extra alongside `ephemeral` for this provider. A
+host with an existing authorized access credential can use
+`SubscriptionService.from_access_token` with the exact account and a private
+`admission_path`. The service keeps the credential in memory. The admission
+files coordinate pacing and concurrency. For a one-turn policy, the host
+creates a service for the turn, limits its use to that turn and closes the
+service in a `finally` block.
 
 `EphemeralTurnProvider.reply(context, messages, tools)` returns one assistant chat message. `EphemeralToolPort.discover(context)` returns authorized `ToolDefinition` objects, and `invoke(context, name, arguments, call_key)` returns a JSON-serializable result after verifying current authority. The caller receives final text, the number of dispatched tool calls and `result.usage`. The standard HTTP adapter reports `prompt_tokens`, `completion_tokens` and `total_tokens` from the provider's response. Each result counter is the sum over all model requests in the completed turn. A counter is present only if every response reported a non-negative integer for it. A reported zero is preserved. Custom ports may return their existing assistant message mapping or attach official counters with `EphemeralProviderReply(message, usage=usage)`. Usage stays out of the model transcript and transport logs. There is no run listing or replay API.
 
