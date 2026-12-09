@@ -1,5 +1,6 @@
 from base64 import b64encode
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from openagent_core.models.account_routes import account_call, account_acall, account_stream, account_astream
 from dataclasses import dataclass
 from openagent_core.configuration import getenv
@@ -203,6 +204,24 @@ class OpenAIChat(Model):
         # Create and cache the client
         self.async_client = AsyncOpenAIClient(**client_params)
         return self.async_client
+
+    @asynccontextmanager
+    async def _async_completion(self, **params):
+        from openagent_core.run_models import exact_model_headers
+
+        model_ref = getattr(self, "_openagent_runtime_id", None)
+        bound = exact_model_headers(model_ref, self.base_url)
+        client = self.get_async_client()
+        if not bound:
+            yield await client.chat.completions.create(**params)
+            return
+        exact_model_headers(model_ref, str(client.base_url))
+        request_headers = httpx.Headers(params.get("extra_headers") or {})
+        request_headers.update(bound)
+        params["extra_headers"] = dict(request_headers)
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=client.timeout) as transport:
+            exact_client = client.with_options(http_client=transport, max_retries=0)
+            yield await exact_client.chat.completions.create(**params)
 
     def get_request_params(
         self,
@@ -549,19 +568,15 @@ class OpenAIChat(Model):
         """
         try:
             assistant_message.metrics.start_timer()
-            response = await self.get_async_client().chat.completions.create(
+            async with self._async_completion(
                 model=self.id,
                 messages=self._format_all_messages(messages, compress_tool_results),  # type: ignore
                 **self.get_request_params(
                     response_format=response_format, tools=tools, tool_choice=tool_choice, run_response=run_response
                 ),
-            )
-            assistant_message.metrics.stop_timer()
-
-            # Parse the response into an the runtime ModelResponse object
-            provider_response: ModelResponse = self._parse_provider_response(response, response_format=response_format)
-
-            return provider_response
+            ) as response:
+                assistant_message.metrics.stop_timer()
+                return self._parse_provider_response(response, response_format=response_format)
 
         except RateLimitError as e:
             log_error(f"Rate limit error from OpenAI API: {str(e)}")
@@ -743,7 +758,7 @@ class OpenAIChat(Model):
         try:
             assistant_message.metrics.start_timer()
 
-            async_stream = await self.get_async_client().chat.completions.create(
+            async with self._async_completion(
                 model=self.id,
                 messages=self._format_all_messages(messages, compress_tool_results),  # type: ignore
                 stream=True,
@@ -751,22 +766,19 @@ class OpenAIChat(Model):
                 **self.get_request_params(
                     response_format=response_format, tools=tools, tool_choice=tool_choice, run_response=run_response
                 ),
-            )
+            ) as async_stream:
 
-            # Come nella variante sincrona: uno scrubber per flusso, e la
-            # coda trattenuta emessa alla fine cosi' l'ultima parola non si
-            # perde. Questa e' la via che usa il gateway, quindi e' quella da
-            # cui il ragionamento sarebbe arrivato davvero all'utente.
-            from openagent_core.core._runner.utils.think_stream import ThinkStreamScrubber
+                # Keep the transport open until the entire response is consumed.
+                from openagent_core.core._runner.utils.think_stream import ThinkStreamScrubber
 
-            scrubber = ThinkStreamScrubber()
-            async for chunk in async_stream:
-                yield self._parse_provider_response_delta(chunk, scrubber)
-            tail = scrubber.flush()
-            if tail:
-                tail_response = ModelResponse()
-                tail_response.content = tail
-                yield tail_response
+                scrubber = ThinkStreamScrubber()
+                async for chunk in async_stream:
+                    yield self._parse_provider_response_delta(chunk, scrubber)
+                tail = scrubber.flush()
+                if tail:
+                    tail_response = ModelResponse()
+                    tail_response.content = tail
+                    yield tail_response
 
             assistant_message.metrics.stop_timer()
 

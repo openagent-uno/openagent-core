@@ -10,6 +10,7 @@ from .contracts import (PrincipalRef, ExecutionContext, CapabilityLease, Resourc
 from .runtime import Runtime, RuntimeSettings, RuntimeServices, RunContextBinding, deferred_admission_requested
 from .provider_history import ProviderHistory, ProviderHistoryMessage
 from .provider_admission import ProviderAccount, ProviderRoute, ProviderAdmission
+from .run_models import RunModelLease, RunModelRequestHeaders, RunModelResolver, current_run_model
 from .deliveries import ConfirmedDelivery
 from .capabilities import (CapabilityCatalog, CapabilitySource, ToolExecutor,
     ToolDefinition, ToolDescriptor, FunctionSource, CapabilityUnavailable, TransientToolTransportError)
@@ -31,6 +32,7 @@ __version__ = '1.1.4'
 __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','ProviderHistory','ProviderHistoryMessage','ProviderAccount','ProviderRoute','ProviderAdmission','PrincipalRef','ExecutionContext',
     'CapabilityLease','ResourceRef','RunRequest','RunAdmissionReadiness','RunAdmissionPending','WorkerLeaseExpired','deferred_admission_requested','AcceptedRunRequest','RunRecord','RunEvent','RunEventPage','RunFinalAnswer','RunReplayReader','Authorizer','ConfirmedDelivery',
     'AutomationRunKind','AutomationRunCancellationStore',
+    'RunModelLease','RunModelRequestHeaders','RunModelResolver','current_run_model',
     'IdentityDirectory','RuntimeStore','SessionRef','SessionStore','ModelCatalog','CredentialResolver','DelegationService',
     'CapabilityCatalog','capability_scope','CapabilitySource','ToolExecutor','ToolDefinition','ToolDescriptor',
     'FunctionSource','CapabilityUnavailable','TransientToolTransportError','IdempotencyConflict','EngineExtensions',

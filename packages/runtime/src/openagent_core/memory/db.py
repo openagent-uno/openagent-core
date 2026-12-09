@@ -6509,6 +6509,8 @@ class MemoryDB:
         is_classifier: bool = False,
         metadata: dict | None = None,
         kind: str = "llm",
+        if_absent: bool = False,
+        expected_provider_url: str | None = None,
     ) -> int:
         """Insert or update a model row. Returns the model's surrogate id.
 
@@ -6518,6 +6520,8 @@ class MemoryDB:
         with SQLITE_BUSY_SNAPSHOT, regardless of the configured busy timeout.
         An isolated transaction also rolls back failures/cancellation instead
         of leaving the shared connection unusable for every following call.
+        With if_absent, preserve every field of an existing model. A supplied
+        expected_provider_url fences the write to the currently enabled connection.
         """
         if not provider_id:
             raise ValueError("provider_id is required")
@@ -6525,6 +6529,8 @@ class MemoryDB:
             raise ValueError("model is required")
         if kind not in ("llm", "tts", "stt", "image"):
             raise ValueError(f"invalid kind {kind!r}; expected llm/tts/stt/image")
+        if if_absent and is_classifier:
+            raise ValueError("An insert-only model cannot become the default")
         await self._ensure_connected()
         async with self._isolated_write(lock_wait_ms=sqlite_busy_timeout_ms()) as conn:
             # FK integrity: make sure the parent provider exists before we
@@ -6532,11 +6538,15 @@ class MemoryDB:
             # generic "FOREIGN KEY constraint failed".
             prov_row = await (
                 await conn.execute(
-                    "SELECT name FROM providers WHERE id = ?", (int(provider_id),),
+                    "SELECT name, base_url, enabled FROM providers WHERE id = ?", (int(provider_id),),
                 )
             ).fetchone()
             if prov_row is None:
                 raise ValueError(f"Provider id={provider_id!r} does not exist")
+            if expected_provider_url is not None and (
+                prov_row["base_url"] != expected_provider_url or not prov_row["enabled"]
+            ):
+                raise PermissionError("The expected provider connection is no longer enabled")
             stored_metadata = dict(metadata or {})
             if kind == "llm":
                 from openagent_core.models.media_capabilities import normalize_model_metadata
@@ -6547,13 +6557,8 @@ class MemoryDB:
                     model=str(model).strip(),
                 )
             now = time.time()
-            await conn.execute(
-                """
-                INSERT INTO models (provider_id, model, display_name, tier_hint,
-                                    enabled, is_classifier, metadata_json,
-                                    kind, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(provider_id, model) DO UPDATE SET
+            on_conflict = "DO NOTHING" if if_absent else """
+                DO UPDATE SET
                     display_name = excluded.display_name,
                     tier_hint = excluded.tier_hint,
                     enabled = excluded.enabled,
@@ -6561,7 +6566,13 @@ class MemoryDB:
                     metadata_json = excluded.metadata_json,
                     kind = excluded.kind,
                     updated_at = excluded.updated_at
-                """,
+                """
+            await conn.execute(
+                """INSERT INTO models (provider_id, model, display_name, tier_hint,
+                                       enabled, is_classifier, metadata_json,
+                                       kind, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(provider_id, model) """ + on_conflict,
                 (
                     int(provider_id),
                     str(model).strip(),
