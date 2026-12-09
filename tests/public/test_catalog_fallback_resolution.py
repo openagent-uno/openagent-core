@@ -220,3 +220,51 @@ class AutomaticEligibilityTests(unittest.TestCase):
             with self.assertRaises(ModelProviderError):_check_automatic_primary(models[0],configs[0],{})
             _check_automatic_primary(models[1],configs[1],{})
         finally:reset_breaker()
+
+
+class AutomaticToolRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_only_catalog_rows_can_serve_tool_requests_and_backups(self):
+        from unittest.mock import patch
+
+        from openagent_core.core.runtime_errors import ModelRateLimitError
+        from openagent_core.models.automatic_fallback import automatic_fallback_config
+        from openagent_core.models.providers.fallback import (
+            acall_model_stream_with_fallback, acall_model_with_fallback, reset_breaker,
+        )
+        from openagent_core.models.providers.message import Message
+        from openagent_core.models.providers.openai.chat import OpenAIChat
+        from openagent_core.models.providers.response import ModelResponse
+
+        catalog = _catalog()
+        for provider in catalog:
+            provider["models"][0]["metadata"] = {"capabilities": ["chat"], "input_modalities": ["text"]}
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        self.addCleanup(reset_breaker)
+        for streaming in (False, True):
+            for exhausted in (False, True):
+                with self.subTest(streaming=streaming, exhausted=exhausted):
+                    reset_breaker()
+                    config = automatic_fallback_config(catalog, None)
+                    primary = config.on_error[0]
+                    attempts = []
+
+                    async def respond(model, **kwargs):
+                        attempts.append(model.id)
+                        self.assertEqual(kwargs["tools"], tools)
+                        if exhausted and model is primary:
+                            raise ModelRateLimitError("fixture quota")
+                        return ModelResponse(content="accepted")
+
+                    async def stream(model, **kwargs):
+                        yield await respond(model, **kwargs)
+
+                    kwargs = {"messages": [Message(role="user", content="hello")], "tools": tools}
+                    with patch.object(OpenAIChat, "aresponse", respond), patch.object(OpenAIChat, "aresponse_stream", stream):
+                        if streaming:
+                            result = "".join([event.content or "" async for event in
+                                              acall_model_stream_with_fallback(primary, config, **kwargs)])
+                        else:
+                            result = (await acall_model_with_fallback(primary, config, **kwargs)).content
+                    self.assertEqual(result, "accepted")
+                    expected = [primary.id, config.on_error[1].id] if exhausted else [primary.id]
+                    self.assertEqual(attempts, expected)
