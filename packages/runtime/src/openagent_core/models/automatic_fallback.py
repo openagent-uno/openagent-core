@@ -70,9 +70,9 @@ def automatic_fallback_config(providers, configured, *, db_path=None, guard=None
             return True  # Explicit non-catalog backups keep their host policy.
         if guard is not None and runtime_id in guard.blocked_runtime_ids(entries):
             return False
-        capabilities = (entry.metadata or {}).get("capabilities")
-        if isinstance(capabilities, list) and "tools" not in capabilities and kwargs.get("tools"):
-            return False
+        # Catalog capabilities describe advertised features and may be
+        # incomplete. Language models receive the same tools on automatic
+        # routes as they do on pinned routes.
         required = set()
         for message in kwargs.get("messages") or []:
             def value(key):

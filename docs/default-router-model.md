@@ -10,6 +10,13 @@ before reading the catalog and for `model.use` when resolving a pin or
 checking an automatic route. A delegated run uses its own session and
 inherits the parent's audience. The host can deny a model before inference.
 
+Automatic routing passes the allowed tools to language models by default.
+Discovery may list only `chat` in a model's capabilities. Such rows are
+eligible for tool turns as both the primary model and a backup. Enabled
+state, budget, required input modalities and host authorization still
+determine which routes can run. This also applies to previously stored
+catalog entries.
+
 ## Invariant
 
 - At most one model carries the flag. Setting it on one model clears it on
