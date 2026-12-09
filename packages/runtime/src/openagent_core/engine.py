@@ -122,8 +122,10 @@ class AgentExecutor:
 
     async def _execute_agent(self, request, context, runtime):
         from .artifacts import native_output_scope
+        from .run_models import run_model_scope
         with native_output_scope(request.run_id):
-            result = await self._execute(request, context, runtime)
+            async with run_model_scope(getattr(self.agent, "model", None), request, context, runtime):
+                result = await self._execute(request, context, runtime)
         if self.require_final_answer and not result.strip():
             raise RuntimeError("The agent did not produce a final answer.")
         return result

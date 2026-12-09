@@ -133,6 +133,29 @@ The lifecycle/admission boundary stays the same as the demo. Engine bootstrap
 details are in [architecture](architecture.md); a complete standalone composition
 is in `openagent/apps/server`, not a code fragment to copy into an embedded host.
 
+### Resolve an exact model when a run starts
+
+A host can register `RunModelResolver` in `RuntimeServices.registry` when the
+agent uses `AgentExecutor` and `ModelDispatcher`. Its async
+`resolve(request, context)` returns a configured model's exact runtime ID or
+`None` for normal routing. Explicit run overrides and session pins take
+precedence. Core checks model eligibility, budget and host authorization
+before inference. It uses the selected model for the run's entry and tool
+loop, with automatic provider substitutions disabled for that selection.
+
+The optional `RunModelLease.hold(request, context, model_ref)` async context
+manager retains a revision until the run ends or is cancelled. It can yield
+`RunModelRequestHeaders` for a verified loopback connector. The asynchronous
+OpenAI chat transport sends those headers only for the selected model and
+exact endpoint. A leased request rejects redirects and ignores proxy
+environment variables. The headers are scoped to the running process.
+
+`current_run_model()` reads the active selection inside the run. The
+credential-free `run.model_resolved` event records the runtime ID before the
+first model request. Reconnecting to the run replays that event. A following
+user turn is a fresh resolution and an interrupted run follows the runtime's
+normal non-replay rule.
+
 Use `RuntimeProfile` plus a ModuleCatalog to select module IDs/surfaces. Installing
 Vault, Workflows or MCP does not enable it; omitting a module removes its tools,
 workers and instructions. Use [the module contract](modules-v1.1.md) and the
