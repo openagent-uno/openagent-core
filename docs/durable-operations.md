@@ -320,12 +320,13 @@ The Python SDK exposes `resume_options(run_id, session_id)` and
 expected_segment_run_id=..., requirements_revision=...)`. TypeScript exposes
 `resumeOptions` and `resumeRequirements` with the corresponding arguments.
 The existing failed-recovery body and SDK `resume` methods remain unchanged.
-A stale source/revision or competing request returns 409. A 202 means an
-immutable ticket is accepted; the logical status is `running` even while its
-physical `segment_run_id` still identifies the original successful receipt.
-Discovery then returns `eligible=false`, `reason=resume_pending` and the
-ticket's intent/revision. A lost response is reconciled using that same origin
-and key, never a replacement user turn. SDKs never replay automatically.
+A stale source/revision or competing request returns 409. A 202 accepts an
+immutable ticket. While it is pending, the logical status is `running` and
+`segment_run_id` still identifies the original successful receipt. Discovery
+returns `eligible=false`, `reason=resume_pending` and the ticket's
+intent/revision. A same-key retry also returns 202 with the current logical
+record, which may already be terminal. Reconcile a lost response with the
+same origin and key. SDKs leave replay to the host.
 
 The stores atomically bind the existing ticket, operation reactivation and
 `run.operation.requirements_resume_requested` event. Its proof hashes the
