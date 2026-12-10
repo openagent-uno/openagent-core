@@ -220,6 +220,14 @@ state change in the same transaction. Agent recall and federated search consult
 the authorized document service. A local vault continues to use the files backend
 and the existing Git and quality tools.
 
+### Shared passage retrieval
+
+The [passage retrieval contract](vault-retrieval.md) lets a trusted host select
+live revisions and individual Markdown blocks across private and shared spaces.
+The SQL adapter indexes passages at publication and supports independent
+full-text and semantic ranking through one bounded read. Embedding and query
+calls use the caller's existing identity and audience.
+
 ### Personal API
 
 The HTTP gateway accepts an optional `resolve_personal_context(request, catalog)`

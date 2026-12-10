@@ -1,0 +1,274 @@
+"""Exercise shared, revision-bound retrieval through public host contracts."""
+import asyncio
+from dataclasses import replace
+import os
+import unittest
+from uuid import uuid4
+
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from openagent_core import ExecutionContext, PrincipalRef
+from openagent_core.memory.vault.documents import RevisionConflict, SqlDocumentVault
+from openagent_core.memory.vault.retrieval import VaultRetrieval, VaultSource
+
+
+class Policy:
+    def __init__(self):
+        self.observed = []
+        self.revoked = set()
+
+    async def authorize(self, context, action, resource, *, audience=()):
+        self.observed.append((context.agent_id, resource.resource_id, action, audience))
+        return resource.resource_id not in self.revoked
+
+
+class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
+    url = "sqlite+aiosqlite://"
+
+    async def asyncSetUp(self):
+        self.engine = create_async_engine(self.url)
+        self.addAsyncCleanup(self.engine.dispose)
+        self.policy = Policy()
+
+        async def space(ctx):
+            return ctx.scopes[0]
+
+        self.vault = SqlDocumentVault(self.engine, self.policy, space)
+        await self.vault.initialize()
+        principal = PrincipalRef("test", uuid4().hex, "viewer")
+        self.actor = ExecutionContext(principal, principal, principal, "request", "reader",
+                                      (principal,), ("private",))
+        self.shared = replace(self.actor, agent_id="library", scopes=("general",))
+        self.refs = []
+        self.calls = []
+
+    async def sources(self, ctx):
+        self.assertEqual(self.actor, ctx)
+        return list(self.refs)
+
+    async def embed(self, texts):
+        self.calls.append(texts)
+        return [[1., 0.] if "astronom" in text.lower() or "orbit" in text.lower()
+                else [0., 1.] for text in texts]
+
+    def retrieval(self, **options):
+        options.setdefault("embed", self.embed)
+        options.setdefault("embedding_key", "model:1:2")
+        return VaultRetrieval(self.vault, resolve_sources=self.sources, **options)
+
+    async def add(self, actor, path, content, blocks=None):
+        await self.vault.write(actor, path, content, expected_revision=0)
+        self.refs.append(VaultSource(actor.agent_id, actor.scopes[0], path, 1, blocks))
+
+    async def test_shared_lexical_and_semantic_candidates_retain_effective_actor(self):
+        await self.add(self.shared, "a.md", "# Science\n<!-- block:intro -->\nAstronomy")
+        await self.add(self.actor, "a.md", "Rivers and lakes.")
+        await self.add(self.shared, "other.md", "No match")
+        retrieval = self.retrieval()
+        self.assertEqual(await retrieval.index(self.actor), 3)
+        self.assertEqual(await retrieval.index(self.actor), 0)
+        self.policy.observed.clear()
+        hits = await retrieval.recall(self.actor, "orbit rivers")
+        self.assertEqual({hit["owner_agent"] for hit in hits}, {"reader", "library"})
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[-1], ["orbit rivers"])
+        self.assertEqual({item[0] for item in self.policy.observed}, {"reader"})
+        for space in ("private", "general"):
+            for action in ("memory.read", "memory.publish"):
+                self.assertGreaterEqual(self.policy.observed.count(
+                    ("reader", space, action, self.actor.audience)), 2)
+        self.assertEqual((await retrieval.recall(self.actor, "orbit"))[0]["excerpt"], "Astronomy")
+
+    async def test_selective_blocks_are_filtered_before_ranking_and_embedding(self):
+        await self.add(self.shared, "guide.md",
+                       "# Public title\n<!-- block:hidden -->\n# Secret\nAstronomy orange\n"
+                       "<!-- block:visible -->\nOrange\n\nSecond line", frozenset({"visible"}))
+        await self.add(self.actor, "other.md", "Atmosphere", frozenset())
+        retrieval = self.retrieval()
+        self.assertEqual(await retrieval.index(self.actor), 1)
+        self.assertNotIn("Secret", str(self.calls))
+        blocks = await retrieval.read_blocks(self.actor)
+        self.assertEqual([b["text"] for b in blocks], ["Orange\n\nSecond line"])
+        self.assertEqual(blocks[0]["title"], "Public title")
+        self.assertEqual(await retrieval.recall(self.actor, "astronomy"), [])
+        hits = await retrieval.recall(self.actor, "orange", limit=1)
+        self.assertEqual(hits[0]["block_id"], "visible")
+        self.assertNotIn("Secret", str(hits))
+
+    async def test_recheck_after_provider_and_identity_change(self):
+        await self.add(self.shared, "a.md", "Astronomy")
+        await self.retrieval().index(self.actor)
+
+        async def revoke(texts):
+            self.policy.revoked.add("general")
+            return await self.embed(texts)
+
+        with self.assertRaises(PermissionError):
+            await self.retrieval(embed=revoke).recall(self.actor, "orbit")
+        self.policy.revoked.clear()
+
+        async def restrict(texts):
+            self.refs.clear()
+            return await self.embed(texts)
+
+        with self.assertRaises(PermissionError):
+            await self.retrieval(embed=restrict).recall(self.actor, "orbit")
+
+    async def test_writer_invalidates_only_changed_passages_and_forget_removes_derivations(self):
+        await self.add(self.shared, "one.md", "Astronomy")
+        await self.add(self.shared, "two.md", "Astronomy again")
+        retrieval = self.retrieval()
+        self.assertEqual(await retrieval.index(self.actor), 2)
+        await self.vault.write(self.shared, "one.md", "Water", expected_revision=1)
+        with self.assertRaises(RevisionConflict):
+            await retrieval.read_blocks(self.actor)
+        self.refs[0] = replace(self.refs[0], revision=2)
+        self.assertEqual(await retrieval.index(self.actor), 1)
+        self.assertEqual([r["path"] for r in await retrieval.recall(self.actor, "orbit")], ["two.md"])
+        await self.vault.forget(self.shared, "two.md", expected_revision=1)
+        self.refs.pop()
+        self.assertEqual(await retrieval.recall(self.actor, "astronomy"), [])
+        async with self.engine.connect() as con:
+            remaining = await con.scalar(sa.text(
+                "SELECT count(*) FROM oa_vault_passages p JOIN oa_vault_notes n ON n.id=p.note_id "
+                "WHERE n.tenant=:tenant AND n.path='two.md'"), {"tenant": self.actor.tenant_id})
+            self.assertEqual(remaining, 0)
+
+    async def test_timeout_invalid_vectors_and_cross_model_isolation(self):
+        await self.add(self.actor, "a.md", "Astronomy")
+        retrieval = self.retrieval()
+        await retrieval.index(self.actor)
+
+        async def hangs(texts):
+            await asyncio.sleep(10)
+
+        async def invalid(texts):
+            return [[float("nan")] for _ in texts]
+
+        for embed in (hangs, invalid):
+            hits = await self.retrieval(embed=embed, timeout=.01).recall(self.actor, "astronomy")
+            self.assertEqual(hits[0]["path"], "a.md")
+        other = self.retrieval(embedding_key="another:2")
+        self.assertEqual(await other.recall(self.actor, "orbit"), [])
+        self.assertEqual(await other.index(self.actor), 1)
+        self.assertEqual(await retrieval.index(self.actor), 0)
+
+    async def test_stale_index_job_cannot_overwrite_replacement(self):
+        await self.add(self.shared, "one.md", "Astronomy")
+
+        async def replace_document(texts):
+            await self.vault.write(self.shared, "one.md", "Rivers", expected_revision=1)
+            return await self.embed(texts)
+
+        with self.assertRaises(RevisionConflict):
+            await self.retrieval(embed=replace_document).index(self.actor)
+        self.refs[0] = replace(self.refs[0], revision=2)
+        self.assertEqual(await self.retrieval().index(self.actor), 1)
+        self.assertEqual(await self.retrieval().recall(self.actor, "orbit"), [])
+
+    async def test_scope_and_tenant_filter_precede_limits(self):
+        await self.add(self.actor, "named.md", "Orange fruit")
+        outsider = PrincipalRef("test", uuid4().hex, "viewer")
+        external = replace(self.actor, initiator=outsider, author=outsider,
+                           authority=outsider, audience=(outsider,))
+        await self.vault.write(external, "named.md", "Orange forbidden", expected_revision=0)
+        await self.vault.write(self.shared, "named.md", "Orange forbidden", expected_revision=0)
+        hits = await self.retrieval(embed=None).recall(self.actor, "Orange", limit=1)
+        self.assertEqual(hits[0]["excerpt"], "Orange fruit")
+
+    async def test_duplicate_results_and_context_budget(self):
+        await self.add(self.shared, "a.md", "Trains " * 200)
+        await self.add(self.actor, "b.md", "Trains " * 200)
+        hits = await self.retrieval(embed=None).recall(self.actor, "trains", max_chars=120)
+        self.assertEqual(len(hits), 1)
+        self.assertLessEqual(len(hits[0]["excerpt"]), 120)
+
+    async def test_rebuild_old_markdown_without_touching_other_live_vectors(self):
+        await self.add(self.actor, "a.md", "Astronomy")
+        retrieval = self.retrieval()
+        self.assertEqual(await retrieval.index(self.actor), 1)
+        await self.add(self.actor, "b.md", "Weather")
+        async with self.engine.begin() as con:
+            await con.execute(sa.text("""
+                DELETE FROM oa_vault_passages WHERE note_id IN (
+                    SELECT id FROM oa_vault_notes WHERE tenant=:tenant AND path='b.md')
+            """), {"tenant": self.actor.tenant_id})
+        await self.vault.initialize()
+        self.assertEqual(await retrieval.index(self.actor), 1)
+        self.assertEqual((await retrieval.recall(self.actor, "weather"))[0]["path"], "b.md")
+        self.assertEqual((await retrieval.recall(self.actor, "orbit"))[0]["path"], "a.md")
+
+    async def test_revision_replaced_during_semantic_search_suppresses_stale_lexical_result(self):
+        await self.add(self.actor, "a.md", "Astronomy")
+        await self.retrieval().index(self.actor)
+        async def replace_during_query(texts):
+            await self.vault.write(self.actor, "a.md", "Rivers", expected_revision=1)
+            return await self.embed(texts)
+        retrieval = self.retrieval(embed=replace_during_query)
+        try:
+            results = await retrieval.recall(self.actor, "Astronomy")
+        except RevisionConflict:
+            return
+        self.assertEqual(results, [])
+
+    async def test_passage_boundaries_and_ambiguous_block_grants(self):
+        content = "# Intro\n<!-- block:a -->\n## Chart\n" + ("ab " * 501) + "\n## Winter\nSnow"
+        await self.add(self.actor, "a.md", content, {"a"})
+        retrieval = self.retrieval(embed=None)
+        hits = await retrieval.recall(self.actor, "winter")
+        self.assertEqual([item["excerpt"] for item in hits], ["## Winter\nSnow"])
+        self.assertEqual((await retrieval.read_blocks(self.actor))[0]["text"], content.split("-->\n")[1])
+        await self.add(self.actor, "b.md", "<!-- block:b -->\nVisible\n<!-- block:b -->\nHidden", {"b"})
+        with self.assertRaises(RevisionConflict):
+            await retrieval.read_blocks(self.actor)
+        self.assertEqual(await retrieval.recall(self.actor, "hidden"), [])
+
+    async def test_models_never_receive_an_unauthorized_block_during_indexing(self):
+        await self.add(self.shared, "a.md", "Never index", frozenset())
+        self.policy.revoked.add("general")
+        with self.assertRaises(PermissionError):
+            await self.retrieval().index(self.actor)
+        self.assertEqual(self.calls, [])
+
+    async def test_cancellation_and_corrupt_input_cannot_become_lexical_success(self):
+        await self.add(self.actor, "a.md", "Astronomy")
+        async def cancelled(_texts):
+            raise asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.retrieval(embed=cancelled).recall(self.actor, "astronomy")
+        with self.assertRaises(ValueError):
+            VaultSource("arbitrary", "space", "../untrusted.md", 1)
+        with self.assertRaises(ValueError):
+            VaultSource("arbitrary", "space", "a.md", 1, ["<escape>"])
+
+    async def test_single_space_document_adapter_can_serve_a_lexical_query(self):
+        await self.add(self.actor, "guide.md", "<!-- block:yes -->\nRivers\n<!-- block:no -->\nLakes", {"yes"})
+        class LocalReader:
+            authorizer = self.policy
+            read = self.vault.read
+            recall = self.vault.recall
+            resolve_space = staticmethod(self.vault.resolve_space)
+            is_current_revision = self.vault.is_current_revision
+
+        retrieval = VaultRetrieval(LocalReader(), resolve_sources=self.sources)
+        self.assertEqual((await retrieval.recall(self.actor, "rivers"))[0]["excerpt"], "Rivers")
+        self.assertEqual(await retrieval.recall(self.actor, "lakes"), [])
+        self.assertEqual((await retrieval.read_blocks(self.actor))[0]["block_id"], "yes")
+
+    async def test_optional_pgvector_path_and_bounded_portable_fallback(self):
+        await self.add(self.actor, "guide.md", "Astronomy")
+        retrieval = self.retrieval(scan_limit=0)
+        self.assertEqual(await retrieval.index(self.actor), 1)
+        has_vector = False
+        if self.engine.dialect.name == "postgresql":
+            async with self.engine.connect() as con:
+                has_vector = await con.scalar(sa.text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname='vector')"))
+        self.assertEqual(bool(await retrieval.recall(self.actor, "orbit")), has_vector)
+        self.assertTrue(await retrieval.recall(self.actor, "astronomy"))
+
+
+@unittest.skipUnless(os.getenv("OPENAGENT_TEST_POSTGRES_URL"), "requires dedicated test PostgreSQL")
+class PostgresPassageRetrieval(PassageRetrieval):
+    url = os.getenv("OPENAGENT_TEST_POSTGRES_URL")

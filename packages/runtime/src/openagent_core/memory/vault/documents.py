@@ -107,7 +107,10 @@ import_origins = sa.Table("oa_vault_import_origins", metadata, *identity_columns
 )
 
 
-async def refresh_indexes(con, key, note_id, parsed, content):
+async def refresh_indexes(con, key, note_id, parsed, content, *, revision=None):
+    from .passage_store import refresh_passages
+
+    await refresh_passages(con, note_id, revision, content, parsed.title if parsed else "")
     await con.execute(sa.delete(links).filter_by(**key))
     await con.execute(properties.delete().where(properties.c.note_id == note_id))
     if parsed:
@@ -147,11 +150,14 @@ class SqlDocumentVault:
 
     async def initialize(self):
         """Install the schema during host provisioning, before starting workers."""
+        from .passage_store import initialize_passages
+
         if self.dream_queue is not None:
             await self.dream_queue.initialize()
         async with self.engine.begin() as connection:
             from .document_history import heads, lock_head, meta as history_schema
             await connection.run_sync(metadata.create_all)
+            await initialize_passages(connection)
             await connection.run_sync(history_schema.create_all)
             old_spaces = (await connection.execute(sa.select(notes.c.tenant,notes.c.agent,notes.c.space)
                 .where(~sa.exists(sa.select(heads.c.head).where(heads.c.tenant==notes.c.tenant,
@@ -169,6 +175,11 @@ class SqlDocumentVault:
                         content
                     )
                 """))
+
+    def _passage_store(self, tenant, grants):
+        from .passage_store import SqlPassageStore
+
+        return SqlPassageStore(self.engine, tenant, grants)
 
     async def _scope(self, context, action):
         scope = await document_scope(context, action, self.authorizer, self.resolve_space)
@@ -582,7 +593,7 @@ class SqlDocumentVault:
         elif erase:
             await con.execute(sa.delete(versions).filter_by(**key))
             await con.execute(sa.delete(import_origins).filter_by(**key))
-        await refresh_indexes(con, key, changed, parsed, content)
+        await refresh_indexes(con, key, changed, parsed, content, revision=revision)
         if is_document_dream(context):
             if self.dream_queue is None:
                 raise PermissionError("Document maintenance is disabled")

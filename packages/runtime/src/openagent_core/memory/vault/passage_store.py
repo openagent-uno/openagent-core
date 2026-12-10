@@ -1,0 +1,258 @@
+"""SQL passage projections derived from the live document revision."""
+
+from __future__ import annotations
+
+from itertools import islice
+import json
+import math
+
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql, sqlite
+
+from .documents import notes, metadata
+from .document_store import RevisionConflict
+from .passages import passages
+
+
+passage_rows = sa.Table(
+    "oa_vault_passages", metadata,
+    sa.Column("id", notes.c.id.type, primary_key=True),
+    sa.Column("note_id", notes.c.id.type, sa.ForeignKey(notes.c.id, ondelete="CASCADE"), nullable=False),
+    sa.Column("revision", sa.BigInteger, nullable=False),
+    sa.Column("ordinal", sa.Integer, nullable=False),
+    sa.Column("block_id", sa.String(128), nullable=False),
+    sa.Column("title", sa.Text, nullable=False),
+    sa.Column("excerpt", sa.Text, nullable=False),
+    sa.Column("search_text", sa.Text, nullable=False),
+    sa.UniqueConstraint("note_id", "ordinal"),
+)
+
+embeddings = sa.Table(
+    "oa_vault_embeddings", metadata,
+    sa.Column("passage_id", notes.c.id.type, sa.ForeignKey(passage_rows.c.id, ondelete="CASCADE"),
+              primary_key=True),
+    sa.Column("model", sa.String(256), primary_key=True),
+    sa.Column("dims", sa.Integer, nullable=False),
+    sa.Column("embedding", sa.JSON().with_variant(postgresql.ARRAY(sa.REAL), "postgresql"),
+              nullable=False),
+)
+
+
+async def refresh_passages(connection, note_id, revision, content, title):
+    # Some SQLite hosts disable FK enforcement, so explicitly remove vectors.
+    previous = sa.select(passage_rows.c.id).where(passage_rows.c.note_id == note_id)
+    await connection.execute(embeddings.delete().where(embeddings.c.passage_id.in_(previous)))
+    await connection.execute(passage_rows.delete().where(passage_rows.c.note_id == note_id))
+    if content is None:
+        return
+    if revision is None:
+        revision = await connection.scalar(sa.select(notes.c.revision).where(notes.c.id == note_id))
+    rows = enumerate(passages(content, title))
+    while batch := list(islice(rows, 128)):
+        await connection.execute(passage_rows.insert(), [
+            {"note_id": note_id, "revision": revision, "ordinal": ordinal, **item}
+            for ordinal, item in batch
+        ])
+
+
+async def initialize_passages(connection):
+    """Install full-text search and backfill notes that predate passage indexing."""
+    if connection.dialect.name == "postgresql":
+        await connection.execute(sa.text("""
+            CREATE INDEX IF NOT EXISTS oa_vault_passage_search ON oa_vault_passages
+            USING GIN (to_tsvector('simple', search_text))
+        """))
+    else:
+        await connection.execute(sa.text("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS oa_vault_passage_fts
+            USING fts5(search_text, content='oa_vault_passages', content_rowid='id')
+        """))
+        await connection.execute(sa.text("""
+            CREATE TRIGGER IF NOT EXISTS oa_vault_passage_insert AFTER INSERT ON oa_vault_passages
+            BEGIN
+                INSERT INTO oa_vault_passage_fts(rowid, search_text) VALUES (new.id, new.search_text);
+            END
+        """))
+        await connection.execute(sa.text("""
+            CREATE TRIGGER IF NOT EXISTS oa_vault_passage_delete AFTER DELETE ON oa_vault_passages
+            BEGIN
+                INSERT INTO oa_vault_passage_fts(oa_vault_passage_fts, rowid, search_text)
+                VALUES ('delete', old.id, old.search_text);
+            END
+        """))
+    cursor = 0
+    missing = sa.select(notes.c.id, notes.c.revision, notes.c.content, notes.c.title).where(
+        notes.c.content.is_not(None),
+        ~sa.exists(sa.select(passage_rows.c.id).where(
+            passage_rows.c.note_id == notes.c.id, passage_rows.c.revision == notes.c.revision)),
+    ).order_by(notes.c.id).limit(16).with_for_update()
+    while batch := (await connection.execute(missing.where(notes.c.id > cursor))).all():
+        for row in batch:
+            await refresh_passages(connection, row.id, row.revision, row.content, row.title or "")
+        cursor = batch[-1].id
+
+
+# The trusted resolver supplies the entire grant set in one bound parameter.
+# Apply block permissions to both candidate sets before ranking or limiting.
+_POSTGRES_GRANTS = """
+    SELECT * FROM jsonb_to_recordset(CAST(:grants AS jsonb)) AS allowed(
+        owner_agent text, space text, path text, revision bigint, blocks jsonb)
+"""
+_SQLITE_GRANTS = """
+    SELECT json_extract(value,'$.owner_agent') AS owner_agent,
+           json_extract(value,'$.space') AS space, json_extract(value,'$.path') AS path,
+           json_extract(value,'$.revision') AS revision, json_extract(value,'$.blocks') AS blocks
+    FROM json_each(:grants)
+"""
+_NOTES = """
+    FROM allowed g JOIN oa_vault_notes n
+      ON n.tenant=:tenant AND n.agent=g.owner_agent AND n.space=g.space AND n.path=g.path
+     AND n.revision=g.revision AND n.content IS NOT NULL
+"""
+_HIT = "p.id, n.agent AS owner_agent, n.space, n.path, n.revision, p.block_id, p.title, p.excerpt"
+
+
+def _params(tenant, grants):
+    items = []
+    for ref in grants:
+        item = dict(owner_agent=ref.owner_agent, space=ref.space, path=ref.path, revision=ref.revision)
+        if ref.block_ids is not None:
+            item["blocks"] = sorted(ref.block_ids)
+        items.append(item)
+    return {"tenant": tenant, "grants": json.dumps(items, separators=(",", ":"))}
+
+
+class SqlPassageStore:
+    """Read and index only the live passages authorized for this operation."""
+
+    def __init__(self, engine, tenant, grants):
+        self.engine = engine
+        self.params = _params(tenant, grants)
+        self.postgres = engine.dialect.name == "postgresql"
+        self.cte = "WITH allowed AS (" + (_POSTGRES_GRANTS if self.postgres else _SQLITE_GRANTS) + ") "
+        member = ("g.blocks ? p.block_id" if self.postgres
+                  else "p.block_id IN (SELECT value FROM json_each(g.blocks))")
+        self.join = _NOTES + """
+            JOIN oa_vault_passages p ON p.note_id=n.id AND p.revision=n.revision
+        """ + f" AND (g.blocks IS NULL OR {member}) "
+
+    async def _rows(self, query, **params):
+        async with self.engine.connect() as con:
+            return (await con.execute(sa.text(self.cte + query), {**self.params, **params})).mappings().all()
+
+    async def documents(self):
+        return await self._rows(
+            "SELECT n.agent AS owner_agent, n.space, n.path, n.revision, n.title, n.content "
+            + _NOTES + " ORDER BY n.agent, n.space, n.path"
+        )
+
+    async def assert_current(self, refs):
+        if not refs:
+            return
+        query = self.cte + "SELECT count(*) " + _NOTES
+        async with self.engine.connect() as con:
+            count = await con.scalar(sa.text(query), _params(self.params["tenant"], refs))
+        if count != len(refs):
+            raise RevisionConflict("The selected document revision changed")
+
+    async def lexical(self, terms, limit):
+        if not terms:
+            return []
+        if self.postgres:
+            query = f"""
+                SELECT {_HIT} {self.join}
+                WHERE to_tsvector('simple', p.search_text) @@ to_tsquery('simple', :words)
+                ORDER BY ts_rank_cd(to_tsvector('simple', p.search_text), to_tsquery('simple', :words)) DESC,
+                         p.id LIMIT :limit
+            """
+            words = " | ".join(terms)
+        else:
+            query = f"""
+                SELECT {_HIT} {self.join}
+                JOIN oa_vault_passage_fts ON oa_vault_passage_fts.rowid=p.id
+                WHERE oa_vault_passage_fts MATCH :words ORDER BY rank, p.id LIMIT :limit
+            """
+            words = " OR ".join(f'"{word}"' for word in terms)
+        return await self._rows(query, words=words, limit=limit)
+
+    async def pending(self, model, limit):
+        return await self._rows(f"""
+            SELECT p.id, p.note_id, p.revision, p.ordinal, p.search_text {self.join}
+            LEFT JOIN oa_vault_embeddings e ON e.passage_id=p.id AND e.model=:model
+            WHERE e.passage_id IS NULL ORDER BY p.id LIMIT :limit
+        """, model=model, limit=limit)
+
+    async def save(self, model, vectors):
+        if not vectors:
+            return 0
+        insert = postgresql.insert if self.postgres else sqlite.insert
+        rows = [{"passage_id": item["id"], "model": model, "dims": len(vector), "embedding": vector}
+                for item, vector in vectors]
+        expected = {(item["id"], item["note_id"], item["revision"], item["ordinal"])
+                    for item, _ in vectors}
+        async with self.engine.begin() as con:
+            # Lock only after embedding. A writer may have replaced or erased the
+            # note while the caller was waiting on the provider.
+            # SQLite can reuse passage identifiers after an index rebuild.
+            live = await con.execute(
+                sa.select(passage_rows.c.id, notes.c.id, notes.c.revision, passage_rows.c.ordinal)
+                .join(notes, passage_rows.c.note_id == notes.c.id)
+                .where(passage_rows.c.id.in_([key[0] for key in expected]),
+                       passage_rows.c.revision == notes.c.revision, notes.c.content.is_not(None))
+                .order_by(notes.c.id, passage_rows.c.id).with_for_update(read=True))
+            if set(live) != expected:
+                raise RevisionConflict("The document changed while indexing")
+            statement = insert(embeddings).on_conflict_do_nothing().returning(embeddings.c.passage_id)
+            return len((await con.execute(statement, rows)).all())
+
+    async def semantic(self, model, vector, limit, minimum, scan_limit):
+        join = self.join + """
+            JOIN oa_vault_embeddings e ON e.passage_id=p.id AND e.model=:model AND e.dims=:dims
+        """
+        params = {**self.params, "model": model, "dims": len(vector)}
+        async with self.engine.connect() as con:
+            if self.postgres:
+                schema = await con.scalar(sa.text("""
+                    SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+                    WHERE e.extname='vector' AND has_schema_privilege(n.oid, 'USAGE')
+                """))
+                if schema:
+                    return await self._pgvector(con, schema, join, params, vector, limit, minimum)
+            # Refuse to approximate an oversized corpus by an arbitrary prefix.
+            scan_limit = min(scan_limit, 524288 // len(vector))
+            query = self.cte + f"""
+                , candidates AS (
+                    SELECT {_HIT}, e.embedding {join} LIMIT :max_rows
+                )
+                SELECT * FROM candidates WHERE (SELECT count(*) FROM candidates)<:max_rows
+            """
+            rows = (await con.execute(sa.text(query), {**params, "max_rows": scan_limit + 1})).mappings()
+            return self._portable_rank(rows, vector, limit, minimum)
+
+    def _portable_rank(self, rows, vector, limit, minimum):
+        candidates = []
+        for row in rows:
+            values = row["embedding"] if self.postgres else json.loads(row["embedding"])
+            score = math.sumprod(vector, values) if hasattr(math, "sumprod") else sum(
+                x * y for x, y in zip(vector, values, strict=True))
+            if score >= minimum:
+                candidates.append((-score, row["id"], row))
+        return [item[2] for item in sorted(candidates)[:limit]]
+
+    async def _pgvector(self, con, schema, join, params, vector, limit, minimum):
+        # Keep one portable real[] representation when deployments enable or
+        # disable the extension. Qualify both type and operator for custom schemas.
+        schema = con.dialect.identifier_preparer.quote_identifier(schema)
+        query = self.cte + f"""
+            SELECT * FROM (
+                SELECT {_HIT},
+                       CASE WHEN e.dims=:dims THEN
+                           CAST(e.embedding AS {schema}.vector) OPERATOR({schema}.<=>)
+                           CAST(CAST(:vector AS text) AS {schema}.vector)
+                       END AS distance
+                {join}
+            ) scores
+            WHERE distance<=:distance ORDER BY distance, id LIMIT :limit
+        """
+        params = {**params, "vector": json.dumps(vector), "distance": 1.0 - minimum, "limit": limit}
+        return (await con.execute(sa.text(query), params)).mappings().all()

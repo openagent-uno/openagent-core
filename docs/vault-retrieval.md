@@ -1,0 +1,115 @@
+# Authorized passage retrieval
+
+Use `openagent_core.memory.vault.retrieval.VaultRetrieval` to select excerpts
+before a model call or to implement a read-only search tool. The host supplies
+the authorized sources for the verified execution context. Both paths can
+share the same retrieval object. The API operates independently of session
+persistence.
+
+## Binding
+
+```python
+from openagent_core.memory.vault.retrieval import VaultRetrieval, VaultSource
+
+async def sources(context):
+    # Fetch fresh grants on every call from the trusted host.
+    allowed = await directory.grants_for(context)
+    return [
+        VaultSource(entry.owner_agent, entry.space, entry.path, entry.revision,
+                    entry.block_ids)
+        for entry in allowed
+    ]
+
+async def embed(texts):
+    return await provider.embed(texts)
+
+reader = VaultRetrieval(
+    vault, resolve_sources=sources, embed=embed,
+    embedding_key="engine-a:model-v2:1024:preprocessing-v1",
+    timeout=1.5, min_similarity=0.45, scan_limit=512,
+)
+hits = await reader.recall(context, "How does the observatory operate?",
+                           limit=8, max_chars=7000)
+```
+
+Each hit has `owner_agent`, `space`, `path`, `revision`, `block_id`, `title`,
+`excerpt`, and a reciprocal-rank fusion `score`. The length limit covers the
+combined excerpts. Keep the path, revision and block identity with derived
+output. Recheck publication authority immediately before dispatching output,
+including after retries.
+
+Use a second resolver narrowed to mandatory blocks with
+`await reader.read_blocks(context)` to load all their complete texts regardless
+of query similarity. Results include `text` in place of `excerpt` and `score`.
+A missing document revision or requested block raises `RevisionConflict`.
+Treat a failed mandatory read as a failed precondition for generation.
+
+## Access and revisions
+
+- Resolve owners, spaces, paths, revisions and block grants server-side. The
+  tenant always comes from the execution context. The original agent and
+  complete audience remain visible to the authorizer even for a shared owner.
+- Each selected space requires `memory.read` for the initiator and
+  `memory.publish` for the audience. The resolver controls cross-owner access
+  and is called again before results are released. A change invalidates the
+  operation. A context used for scheduled document maintenance cannot perform
+  federated retrieval.
+- Scope the ordinary whole-note, history and listing APIs separately. A
+  principal with access to selected blocks should only receive the scoped
+  retrieval interface. The full-note APIs continue to require a whole-space
+  grant. Hosts with durable runtime provenance must also satisfy the original
+  runtime's revision-receipt policy, which checks the admitted principal and
+  native space. Shared reads across spaces are designed for host-mediated
+  ephemeral inference.
+- Use one grant per live document. An omitted block filter admits every
+  block. An empty set admits none. Markdown without markers has one block
+  called `body`. Explicit markers occupy their own line, for example
+  `<!-- block:observatory.hours -->`. Use stable, unique identifiers of
+  1–128 ASCII letters, digits, dots, underscores or hyphens. Escape marker
+  lines in imported prose before adding trusted boundaries. Ambiguous duplicate
+  IDs prevent selective reads. A heading in the preamble, or the note's title
+  when absent, is visible to every reader of an authorized block.
+- Heading boundaries and whitespace guide splitting inside a block. Excerpts
+  never span block boundaries. SQL applies tenant, owner, space, revision and
+  block restrictions to both ranking channels before the candidate limit.
+
+## Provisioning and indexing
+
+Run `await vault.initialize()` during provisioning. This creates derived
+passage and embedding tables, the PostgreSQL GIN or SQLite FTS5 index, and
+backfills older live revisions in bounded batches. SQL writers require access
+to the passage table and its generated key sequence, plus the embedding table.
+Writes, replacements, deletions and erasure update the derived data within the
+same document transaction. A forced index sync rebuilds passages. New text is
+searchable immediately.
+
+A trusted host worker runs `await reader.index(context, limit=64)` with a
+freshly authorized source resolver. The method returns the number of vectors
+inserted. Run bounded batches at a controlled interval. Use a single worker
+or host-owned job lease per source group to avoid duplicate provider calls.
+The embedding callback receives a list of texts and returns vectors in input
+order. Keep its model, dimensions, revision and preprocessing in the
+configuration key. Writes check the current passage and revision after
+inference. The database connection is released during provider calls.
+
+Full-text search and cosine similarity produce independent candidate lists.
+The query is embedded once. PostgreSQL uses pgvector's exact cosine operator
+when the extension is installed and accessible. Vectors use portable real
+arrays so hosts can enable the extension later. Without the extension, small
+filtered sets use exact cosine comparison up to `scan_limit` passages and
+524,288 aggregate components. Larger sets fall back to full-text ranking.
+SQLite uses the same bounded fallback. A missing vector, invalid embedding,
+or provider timeout preserves lexical results. Cancellation and permission
+failures propagate. Capture provider health and retry scheduling in the host.
+
+Other document adapters retain their native single-space lexical recall and
+revision checks. Semantic indexing is available through the SQL adapter.
+
+## Qualification
+
+Run `python -m pytest tests/public/test_vault_retrieval.py tests/public/test_document_vault.py`.
+Set `OPENAGENT_TEST_POSTGRES_URL` to an isolated asynchronous SQLAlchemy
+PostgreSQL URL to include the second backend. Exercise separate databases with
+and without pgvector. The suite uses deterministic embeddings and covers
+cross-space and cross-tenant access, block filtering, stale revisions, provider
+timeouts, bounded fallback, erasure, rebuild and transactional publication.
