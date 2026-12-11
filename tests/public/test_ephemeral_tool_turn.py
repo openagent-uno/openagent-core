@@ -71,6 +71,36 @@ class Tools:
 
 
 class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
+    async def test_assessment_reads_the_actual_transcript_without_tools(self):
+        checked = []
+
+        class Reviewer(Script):
+            async def reply(self, principal, messages, tools):
+                if len(self.steps) == 1:
+                    checked.append((json.loads(messages[1]["content"]), tools))
+                reply = await super().reply(principal, messages, tools)
+                return EphemeralProviderReply(reply, usage={"total_tokens": 4})
+
+        verdict = {"role": "assistant", "content": '{"fitness":0.97,"grounding":0.85,"compliance":1}'}
+        provider = Reviewer(answer(call()), answer(), verdict)
+        result = await EphemeralToolTurn(provider, Tools()).run(request(assess_response=True), context())
+        review, tools = checked[0]
+        self.assertEqual(tools, ())
+        self.assertEqual(review["candidate"], result.text)
+        self.assertEqual(json.loads(review["transcript"][-1]["content"]), {"value": "x"})
+        self.assertEqual(result.confidence, 0.85)
+        self.assertEqual(result.total_tokens, 12)
+
+    async def test_missing_or_invalid_assessment_preserves_answer(self):
+        for verdict in ([], [answer(call())], [{"role": "assistant", "content": "not a verdict"}]):
+            result = await EphemeralToolTurn(Script(answer(), *verdict), Tools()).run(request(assess_response=True), context())
+            self.assertIsNone(result.confidence)
+            self.assertEqual(result.text, "done")
+        from openagent_core.response_assessment import read_confidence
+        for value in ("true", "1.2", "NaN", "null", '"0.9"'):
+            self.assertIsNone(read_confidence({"role": "assistant", "content":
+                '{"fitness":1,"compliance":1,"grounding":' + value + '}'}))
+
     async def test_provider_and_scoped_mcp_exchange_without_persistent_state(self):
         operations, models, issued = [], [], []
         principal = context()
