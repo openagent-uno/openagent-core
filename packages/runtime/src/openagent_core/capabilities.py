@@ -4,9 +4,12 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace, asdict, is_dataclass
 from typing import Any, Awaitable, Callable, Mapping, Protocol
+import asyncio
 import copy
 import secrets
 import json
+from .capability_decisions import (CapabilityDecisionHost, CapabilityDecisionUnavailable,
+                                   _DecisionInvocation, _decision_invocation)
 from .content_privacy import ContentOrigin, ToolResultPrivacyPublisher, ToolResultProvenance
 from .contracts import Authorizer, CapabilityLease, ExecutionContext, ResourceRef, require_authorized
 
@@ -763,6 +766,24 @@ class CapabilityCatalog:
             if definition not in latest or not self._available(registration, context):
                 raise CapabilityUnavailable("The exact tool binding changed during admission or execution")
 
+        def decision_host() -> CapabilityDecisionHost | None:
+            registry = getattr(runtime.services, "registry", None) if durable else None
+            if registry is not None and registry.owner(CapabilityDecisionHost) == "host":
+                return registry.optional(CapabilityDecisionHost)
+            return None
+
+        async def reauthorize_decision():
+            record = await runtime.get_run(run_id, context)
+            if (record.status != "running" or record.cancel_requested
+                    or record.tenant_id != context.tenant_id or record.session_id != context.session_id):
+                raise CapabilityDecisionUnavailable()
+            await authorize("tool.call")
+            await runtime.authorize(context, "tool.decide", resource, audience=(context.initiator,))
+            lease_ready = getattr(runtime.services.store, "worker_lease_ready", None)
+            if lease_ready is not None and not await lease_ready():
+                raise CapabilityDecisionUnavailable()
+            await recheck_definition()
+
         descriptor = self._descriptor(tool_ref, registration, definition)
         if durable:
             host = {"kind":"capability","device_label":registration.target_label,"source_id":registration.source_id}
@@ -796,8 +817,18 @@ class CapabilityCatalog:
             invoke = getattr(registration.executor, "call_app_tool", registration.executor.call_tool) if surface == "app" else registration.executor.call_tool
             rejection = None
             delivery_markers: list[str] = []
-            from .runtime import _current_tool_call
+            from .runtime import _current_tool_call, current_execution_context
+            decision_invocation = None
+            task = asyncio.current_task()
+            if (task is not None and decision_host() is not None and registration.managed and not context.deferred
+                    and not _repeatable_read_probe.get() and context == current_execution_context()
+                    and context.author == context.initiator and context.initiator.kind == "user"):
+                decision_invocation = _DecisionInvocation(
+                    context.initiator, context.session_id, run_id, call_id, registration.source_id, definition.name,
+                    decision_host, reauthorize_decision, task,
+                )
             token = _current_tool_call.set(call_id if durable else None)
+            decision_token = _decision_invocation.set(decision_invocation)
             try:
                 result = await invoke(definition.name, copy.deepcopy(dict(arguments)), context)
             except ToolPreconditionFailed as error:
@@ -806,6 +837,7 @@ class CapabilityCatalog:
                 rejection = error.receipt()
                 result = error.model_result()
             finally:
+                _decision_invocation.reset(decision_token)
                 _current_tool_call.reset(token)
             # Publication is distinct from execution. Do not persist the
             # private result into shared history when this authorization fails.

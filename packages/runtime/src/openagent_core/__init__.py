@@ -15,6 +15,9 @@ from .run_models import RunModelLease, RunModelRequestHeaders, RunModelResolver,
 from .deliveries import ConfirmedDelivery
 from .capabilities import (CapabilityCatalog, CapabilitySource, ToolExecutor,
     ToolDefinition, ToolDescriptor, FunctionSource, CapabilityUnavailable, TransientToolTransportError, NetworkEgressDenied)
+from .capability_decisions import (CapabilityDecision, CapabilityDecisionHost, CapabilityDecisionOption,
+    CapabilityDecisionPrompt, CapabilityDecisionRequest, CapabilityDecisionResponse, CapabilityDecisionUnavailable,
+    request_capability_decision)
 from .extensions import EngineExtensions
 from .tool_scope import capability_scope
 from .discovery import DISCOVERY_PRESENTATION_API_VERSION, DiscoveryPresentation
@@ -36,6 +39,8 @@ __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','Pr
     'RunModelLease','RunModelRequestHeaders','RunModelResolver','current_run_model',
     'IdentityDirectory','RuntimeStore','SessionRef','SessionStore','ModelCatalog','ModelCatalogManagement','DocumentVault','CredentialResolver','DelegationService',
     'CapabilityCatalog','capability_scope','CapabilitySource','ToolExecutor','ToolDefinition','ToolDescriptor',
+    'CapabilityDecision','CapabilityDecisionHost','CapabilityDecisionOption','CapabilityDecisionPrompt',
+    'CapabilityDecisionRequest','CapabilityDecisionResponse','CapabilityDecisionUnavailable','request_capability_decision',
     'FunctionSource','CapabilityUnavailable','TransientToolTransportError','NetworkEgressDenied','IdempotencyConflict','EngineExtensions',
     'DISCOVERY_PRESENTATION_API_VERSION','DiscoveryPresentation',
     'NotificationCapability','NotificationRequest','NotificationSink',
