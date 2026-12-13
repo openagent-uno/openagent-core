@@ -173,20 +173,8 @@ def _post_httpx(url, headers, body, *, timeout, chunk_timeout=None):
     client = httpx.Client(timeout=httpx.Timeout(timeout, read=timeout if chunk_timeout is None else chunk_timeout, connect=15.0), trust_env=False, follow_redirects=False)
     req = client.build_request("POST", url, headers=headers, content=body)
     resp = client.send(req, stream=True)
-
-    def _it():
-        try:
-            for line in resp.iter_lines():
-                yield line
-        finally:
-            resp.close()
-            client.close()
-
-    def _close():
-        resp.close()
-        client.close()
-
-    return resp.status_code, dict(resp.headers), _it(), _close
+    upstream = blocking.ReaderOwnedResponse(resp, client)
+    return resp.status_code, dict(resp.headers), upstream.lines(), upstream.close
 
 
 def _post_curl_cffi(url, headers, body, *, timeout, impersonate="chrome", chunk_timeout=None):
