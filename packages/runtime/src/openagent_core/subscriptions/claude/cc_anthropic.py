@@ -25,6 +25,7 @@ import json
 import threading
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+from ..blocking import ReaderOwnedResponse
 from ..errors import bounded_sse_lines
 from ..quota import report_claude
 
@@ -153,7 +154,10 @@ def _close_on_cancel(response, cancel_event: Optional[threading.Event]):
     Starlette runs this blocking subscription stream in a worker thread.
     Cancelling the awaiting coroutine alone does not stop that thread, so the
     response must be closed to interrupt the blocking read and release the
-    proxy's upstream lease.
+    proxy's upstream lease. ``response.close`` runs on the watcher thread, so
+    it must not free a descriptor the reader may still be using: httpx needs
+    ``ReaderOwnedResponse``, while curl_cffi stops its own transfer thread and
+    waits for it before it releases the connection.
     """
     finished = threading.Event()
     if cancel_event is None:
@@ -221,18 +225,20 @@ def _post_httpx(url, headers, body, *, stream, timeout, cancel_event=None):
         finally:
             resp.close()
             client.close()
-    finished = _close_on_cancel(resp, cancel_event)
+    upstream = ReaderOwnedResponse(resp, client)
+    finished = _close_on_cancel(upstream, cancel_event)
 
     def _it():
+        lines = upstream.lines()
         try:
-            for line in resp.iter_lines():
+            for line in lines:
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 yield line
         finally:
             finished.set()
-            resp.close()
-            client.close()
+            lines.close()
+            upstream.close()
 
     return resp.status_code, None, _it()
 

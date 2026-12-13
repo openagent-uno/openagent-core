@@ -50,6 +50,10 @@ Stream backpressure and cancellation reach the upstream producer. Hosts must
 close the service after draining its calls; `Runtime.close()` closes services
 created through its instance-owned registry.
 
+Cancelling an httpx stream only shuts its connection down; the thread reading it
+frees the descriptor. Closing it from another thread would hand the number to the
+next file the process opens while TLS can still write to it.
+
 Admission slots and start pacing are shared by workers using the same store;
 starting another worker does not multiply an account's upstream concurrency.
 OS locks release abandoned slots after a worker exits.
@@ -57,7 +61,8 @@ OS locks release abandoned slots after a worker exits.
 Rotating refresh tokens are protected by a thread and interprocess file lock.
 Each operation reloads the private store under that lock before refreshing or
 writing. Corrupt stores fail without overwriting their contents. Credentials
-use atomic replacement and private files; hosts remain responsible for the
+use private files and atomic replacement with bytes read back from the finished
+file; hosts remain responsible for the
 containing directory's ACL, particularly on Windows.
 
 ## Hosts with central credential custody
