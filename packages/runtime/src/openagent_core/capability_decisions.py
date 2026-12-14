@@ -11,7 +11,7 @@ import secrets
 from typing import Literal, Protocol
 from unicodedata import category
 
-from .contracts import PrincipalRef
+from .contracts import PrincipalRef, ResourceRef
 
 
 _LINK = re.compile(r"//|\bwww\.|\b[a-z][a-z0-9+.-]*:\S", re.IGNORECASE)
@@ -52,6 +52,14 @@ class CapabilityDecisionPrompt:
         if type(self.expires_at) is not datetime or self.expires_at.utcoffset() is None:
             raise ValueError("A capability decision prompt requires an absolute expiration")
 
+    def validate_decision(self, decision: CapabilityDecision) -> None:
+        if type(decision) is not CapabilityDecision:
+            raise ValueError("Invalid capability decision")
+        index = decision.option_index
+        if decision.action == "accept" and (index is None or index >= len(self.options)
+                                             or not self.options[index].allows):
+            raise ValueError("Acceptance requires an allowing option in this prompt")
+
 
 @dataclass(frozen=True, slots=True)
 class CapabilityDecisionRequest:
@@ -63,6 +71,10 @@ class CapabilityDecisionRequest:
     source_id: str
     tool_name: str
     prompt: CapabilityDecisionPrompt
+
+    @property
+    def tool_resource(self) -> ResourceRef:
+        return ResourceRef("tool", self.recipient.tenant_id, self.source_id + "/" + self.tool_name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,9 +126,23 @@ class _DecisionInvocation:
     reauthorize: Callable[[], Awaitable[None]]
     task: asyncio.Task
     used: bool = False
+    active: tuple[CapabilityDecisionHost, CapabilityDecisionRequest] | None = None
 
 
 _decision_invocation: ContextVar[_DecisionInvocation | None] = ContextVar("capability_decision_invocation", default=None)
+
+
+async def authorize_live_capability_decision(request: CapabilityDecisionRequest, host: CapabilityDecisionHost) -> None:
+    """Recheck this request while its bound host is waiting in the invocation task."""
+    invocation = _decision_invocation.get()
+    if (invocation is None or invocation.task is not asyncio.current_task() or invocation.active is None
+            or invocation.active[0] is not host or invocation.active[1] is not request
+            or invocation.get_host() is not host):
+        raise CapabilityDecisionUnavailable()
+    await invocation.reauthorize()
+    if (invocation.get_host() is not host or invocation.task.cancelling()
+            or request.prompt.expires_at <= datetime.now(timezone.utc)):
+        raise CapabilityDecisionUnavailable()
 
 
 async def request_capability_decision(prompt: CapabilityDecisionPrompt) -> CapabilityDecision:
@@ -141,21 +167,24 @@ async def request_capability_decision(prompt: CapabilityDecisionPrompt) -> Capab
     remaining = remaining_seconds()
     if invocation.get_host() is not host or remaining <= 0 or invocation.task.cancelling():
         raise CapabilityDecisionUnavailable()
+    invocation.active = (host, request)
     try:
         async with asyncio.timeout(remaining) as timeout:
             response = await host.wait_for_decision(request)
     except Exception:
         # Host transport details may include credentials or private diagnostics.
         raise CapabilityDecisionUnavailable() from None
+    finally:
+        invocation.active = None
     if (timeout.expired() or type(response) is not CapabilityDecisionResponse or type(response.request_id) is not str
             or response.request_id != request.request_id or type(response.respondent) is not PrincipalRef
             or response.respondent != request.recipient or type(response.decision) is not CapabilityDecision):
         raise CapabilityDecisionUnavailable()
     decision = response.decision
-    index = decision.option_index
-    if decision.action == "accept" and (index is None or index >= len(prompt.options)
-                                         or not prompt.options[index].allows):
-        raise CapabilityDecisionUnavailable()
+    try:
+        prompt.validate_decision(decision)
+    except ValueError:
+        raise CapabilityDecisionUnavailable() from None
     await invocation.reauthorize()
     if invocation.get_host() is not host or remaining_seconds() <= 0 or invocation.task.cancelling():
         raise CapabilityDecisionUnavailable()

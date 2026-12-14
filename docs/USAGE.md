@@ -195,6 +195,49 @@ no access.
 | Cancel exact run | `POST /api/v1/runs/{run_id}/cancel` |
 | List children | `GET /api/v1/runs/{run_id}/children` |
 
+### Private capability decisions
+
+To present [live capability prompts](tool-catalog.md#live-capability-decisions-unreleased-source-candidate)
+through the remote Gateway, explicitly supply a single worker-owned
+`CapabilityDecisionGateway` when constructing the app.
+
+```python
+from openagent_gateway import CapabilityDecisionGateway, create_app
+
+app = create_app(runtime, resolve_context, capability_decisions=CapabilityDecisionGateway())
+```
+
+The optional Gateway binds its `CapabilityDecisionHost` to that runtime and
+mounts the following routes under the run prefix. The authenticated resolver
+receives the action `tool.decide` and the exact run ID. Use the same identity
+resolution as for run access, including the host's authenticated request and
+CSRF protections. The HTTP context requires access to that run and permission
+to decide for the exact tool binding. The live tool task independently
+revalidates its authorization, binding and lease when handing over the prompt
+or consuming a decision.
+
+| Operation | Default HTTP route | Response |
+| --- | --- | --- |
+| Discover pending IDs for this recipient and run | `GET /api/v1/runs/{run_id}/capability-decisions` | `200` with `request_ids` |
+| Read the exact pending prompt | `GET /api/v1/runs/{run_id}/capability-decisions/{request_id}` | `200` with `request_id`, `message`, `question`, `options` and `expires_at` |
+| Submit one explicit answer | `POST /api/v1/runs/{run_id}/capability-decisions/{request_id}` | `204` for the answer handed to the live invocation |
+
+Render all returned prompt strings as plain text. Option indexes start at
+zero and correspond to the returned order. An explicit selection of an
+allowing option uses the JSON body `{"action":"accept","option_index":0}`.
+To end without acceptance send `{"action":"decline"}` or
+`{"action":"cancel"}`. Each body uses `Content-Type: application/json`.
+The resolver supplies the recipient from the authenticated context. Keep the
+request ID private and route the decision calls to the worker owning the run.
+The worker holds outstanding prompts in memory. Expired, answered or
+withdrawn IDs and IDs from another run or recipient return `404`. Missing run
+or tool authority returns `403` where applicable. The tool result follows the
+usual invocation lifecycle, including fresh authorization after the answer.
+
+Run replay and model tool results retain the regular tool invocation and its
+authorized outcome. The private prompt and submitted answer use these opt-in
+routes with private, non-cacheable responses.
+
 ## Python and TypeScript remote clients
 
 The Python SDK supplies `openagent_sdk.RunClient`. In an authenticated async

@@ -39,6 +39,8 @@ after `begin_tool` records its invocation. The embedding host opts in by binding
 its `CapabilityDecisionHost` implementation in the live `RuntimeServices.registry`.
 Its authorizer grants `tool.decide` on the exact `tool` resource to the
 interactive recipient, in addition to the ordinary run and tool permissions.
+The [opt-in HTTP Gateway](USAGE.md#private-capability-decisions) implements
+this host service for authenticated run clients.
 
 The adapter calls `await request_capability_decision(prompt)` inside its active
 `call_tool` task. The prompt consists of bounded display text, an expiry, and
