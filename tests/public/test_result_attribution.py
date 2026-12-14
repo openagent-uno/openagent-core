@@ -33,6 +33,10 @@ class _Policy:
 
 
 class _Source:
+    def __init__(self):
+        self.checked_results = []
+        self.replaced_binding = False
+
     async def discover(self, context):
         return (ToolDefinition("read", "Read a public measurement.", {"type": "object"}),)
 
@@ -48,11 +52,17 @@ class _Source:
             return ({"label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": SOURCE_CREDIT.detail},)
         return (SOURCE_CREDIT,)
 
+    async def reauthorize_result_attributions(self, name, arguments, result, context):
+        self.checked_results.append(result)
+        if self.replaced_binding:
+            raise PermissionError("The result's binding has been replaced")
+
 
 class _Agent:
-    def __init__(self, db, policy):
+    def __init__(self, db, policy, source):
         self.memory_db = db
         self.policy = policy
+        self.source = source
         self.waiting_to_cancel = asyncio.Event()
 
     async def run_stream(self, message, **kwargs):
@@ -73,6 +83,8 @@ class _Agent:
                 same_credit = await catalog.resolve_tool_ref("another-source", "read", current)
                 await catalog.call_tool(same_credit, {}, current)
                 self.policy.revoked_tool = "another-source/read"
+            if message == "binding-replaced":
+                self.source.replaced_binding = True
         if message == "revoked":
             self.policy.revoked = True
         if message == "cancel":
@@ -109,14 +121,14 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         self.db = MemoryDB(str(path / "turns.sqlite"))
         await self.db.connect()
         self.policy = _Policy()
-        self.agent = _Agent(self.db, self.policy)
         self.store = SqliteRuntimeStore(path / "turns.sqlite")
         catalog = CapabilityCatalog(self.policy, allow_dynamic=True)
-        source = _Source()
-        catalog.register("trusted-source", source, source, target_label="Fixture source")
+        self.source = _Source()
+        self.agent = _Agent(self.db, self.policy, self.source)
+        catalog.register("trusted-source", self.source, self.source, target_label="Fixture source")
         another_source = _Source()
         catalog.register("another-source", another_source, another_source, target_label="Another fixture source")
-        catalog.register_user_source("user-source", source, source, target_label="User-provided tool")
+        catalog.register_user_source("user-source", self.source, self.source, target_label="User-provided tool")
         self.runtime = Runtime(RuntimeSettings("agent", path),
                                RuntimeServices(self.store, AgentExecutor(self.agent), self.policy, capabilities=catalog))
         await self.runtime.start()
@@ -232,5 +244,14 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_credits_keep_both_publication_checks(self):
         run = await self._terminal(await self._submit("second-binding-revoked", self.alice), self.alice)
         self.assertEqual("failed", run.status)
+        self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
+        self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+
+    async def test_executor_rechecks_the_same_result_before_completing(self):
+        run = await self._terminal(await self._submit("binding-replaced", self.alice), self.alice)
+        self.assertEqual("failed", run.status)
+        self.assertEqual(len(self.source.checked_results), 2)
+        published, finalizing = self.source.checked_results
+        self.assertIs(published, finalizing)
         self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
         self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)

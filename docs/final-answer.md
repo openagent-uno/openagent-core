@@ -136,6 +136,18 @@ with at most 64 credited invocations in one run. It rechecks each credited
 invocation separately, including those that display identical credit. It
 rejects out-of-contract credits before returning the result to the model.
 
+When discovery alone cannot detect a replacement of the binding, the same
+managed executor can also implement
+`async reauthorize_result_attributions(name, arguments, result, context)`.
+The hook runs with the original result and context at the point Core admits
+the credit and again before completing the run. The executor rechecks the
+host-owned binding of that specific invocation and raises `PermissionError`
+if the result is no longer authorized. Keep transport receipts and binding
+references private to the executor. The hook adds to the usual publication
+and catalog checks.
+Embeddings can check `CapabilityCatalog.supports_result_attribution_reauthorization`
+before enabling an adapter that requires this hook.
+
 On the `AgentExecutor` path, Core revalidates the credited bindings before
 completing the run. It appends their plain-text credit to the canonical done
 frame and its attested final answer when present. The terminal output and
