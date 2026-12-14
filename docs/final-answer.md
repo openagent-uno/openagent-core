@@ -113,6 +113,36 @@ without claiming previous narration was posted unless delivery was actually
 confirmed. The final boundary remains the model's actual terminal message;
 Core never selects an earlier paragraph by language or prose heuristics.
 
+## Credits from a tool result
+
+A host-managed executor can define the synchronous
+`verified_result_attributions(name, arguments, result, context)` hook.
+Return a tuple of `openagent_core.ResultAttribution` values or mappings for a
+successful result that must carry credit, or `()` when no credit applies.
+Each entry provides a plain-text `label`, a public HTTPS `url` and an optional
+`detail` describing the projection. A mapping has only these keys, so an
+independent adapter can implement the hook without importing Core. The adapter
+verifies these values
+against the source contract and supplies public credit without account links,
+credentials or recipient identifiers. Tool payload fields and remote metadata
+alone do not declare credit.
+
+Core reads this hook after the managed invocation has passed publication
+authorization and the result has been stored. Credits apply to the current
+execution and audience. User-installed registrations, reported tool errors,
+and other run contexts cannot contribute through this hook. Core deduplicates
+credits and bounds them to eight per invocation and 32 per run. It rejects
+out-of-contract credits before returning the result to the model.
+
+On the `AgentExecutor` path, Core revalidates the credited bindings before
+completing the run. It appends their plain-text credit to the canonical done
+frame and its attested final answer when present. The terminal output and
+durable replay carry the credit even if the model's prose omitted it. The
+original model deltas are preserved. A missing model boundary stays null;
+an errored or cancelled run has no attested final answer. Successful runs
+without credits retain the existing wire format and text. Custom executors
+and direct, non-admitted streams retain their own presentation paths.
+
 Deterministic regressions in `tests/public/test_final_answer.py` and
 `tests/public/test_final_answer_media_scope.py` cover the real
 NativeProvider/runtime tool loop with scripted provider IO, separate parent and

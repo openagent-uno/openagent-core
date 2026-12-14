@@ -1,0 +1,186 @@
+"""Attribution crosses the same durable, authorized boundary as the answer."""
+
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from openagent_core import (
+    CapabilityCatalog, ExecutionContext, PrincipalRef, ResultAttribution,
+    RunRequest, Runtime, RuntimeServices, RuntimeSettings, ToolDefinition,
+)
+from openagent_core.administration import ManagementContext
+from openagent_core.engine import AgentExecutor, MemoryDB
+from openagent_core.runtime import current_execution_context, current_runtime
+from openagent_core.workspace_administration import SessionInspection
+from openagent_storage_sqlite import SqliteRuntimeStore
+
+
+SOURCE_CREDIT = ResultAttribution("Fixture Data Office", "https://example.org/dataset#record", "Units normalized.")
+ANSWER = "The reported value is 41."
+CREDIT_LINE = "Source — Fixture Data Office (https://example.org/dataset#record) — Units normalized."
+
+
+class _Policy:
+    def __init__(self):
+        self.revoked = False
+
+    async def authorize(self, context, action, resource, *, audience):
+        if resource.kind == "session":
+            return resource.resource_id == {"alice": "session-a", "bob": "session-b"}.get(context.authority.subject_id)
+        return action != "tool.publish" or not self.revoked
+
+
+class _Source:
+    async def discover(self, context):
+        return (ToolDefinition("read", "Read a public measurement.", {"type": "object"}),)
+
+    async def call_tool(self, name, arguments, context):
+        key = "is_error" if arguments.get("native_error") else "isError"
+        return {"data": {"value": 41}, key: arguments.get("fail", False),
+                "meta": {"source_attribution": "Payload pretending to be a source credit"}}
+
+    def verified_result_attributions(self, name, arguments, result, context):
+        if arguments.get("invalid_credit"):
+            return ({"label": "Source", "url": "http://example.org/unsafe"},)
+        if arguments.get("structural"):
+            return ({"label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": SOURCE_CREDIT.detail},)
+        return (SOURCE_CREDIT,)
+
+
+class _Agent:
+    def __init__(self, db, policy):
+        self.memory_db = db
+        self.policy = policy
+        self.waiting_to_cancel = asyncio.Event()
+
+    async def run_stream(self, message, **kwargs):
+        current = current_execution_context()
+        catalog = current_runtime().capabilities
+        if message != "ordinary":
+            source = "user-source" if message == "untrusted" else "trusted-source"
+            ref = await catalog.resolve_tool_ref(source, "read", current)
+            await catalog.call_tool(ref, {
+                "fail": message in {"tool-error", "native-error"}, "native_error": message == "native-error",
+                "structural": message == "trusted", "invalid_credit": message == "invalid-credit",
+            }, current)
+            if message == "trusted":
+                await catalog.call_tool(ref, {"structural": True}, current)
+        if message == "revoked":
+            self.policy.revoked = True
+        if message == "cancel":
+            self.waiting_to_cancel.set()
+            await asyncio.Event().wait()
+        if message == "model-error":
+            raise RuntimeError("Synthetic model error after a tool result")
+        yield {"kind": "delta", "text": "Checking. "}
+        yield {"kind": "done", "text": "Checking. " + ANSWER,
+               "final_answer": None if message == "no-attestation" else {"text": ANSWER}}
+
+
+class ResultAttributionValidation(unittest.TestCase):
+    def test_credit_requires_plain_display_text_and_https(self):
+        for label, url in (("Source\nAnother line", "https://example.org"),
+                           ("Source", "http://example.org"),
+                           ("Source", "https://example.org@elsewhere.invalid"),
+                           ("[FILE:/internal/path]", "https://example.org"),
+                           ("Source", "https://example.org/[FILE:/internal/path]")):
+            with self.subTest(label=label, url=url), self.assertRaises(ValueError):
+                ResultAttribution(label, url)
+
+
+class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.scratch = TemporaryDirectory()
+        path = Path(self.scratch.name)
+        self.db = MemoryDB(str(path / "turns.sqlite"))
+        await self.db.connect()
+        self.policy = _Policy()
+        self.agent = _Agent(self.db, self.policy)
+        self.store = SqliteRuntimeStore(path / "turns.sqlite")
+        catalog = CapabilityCatalog(self.policy, allow_dynamic=True)
+        source = _Source()
+        catalog.register("trusted-source", source, source, target_label="Fixture source")
+        catalog.register_user_source("user-source", source, source, target_label="User-provided tool")
+        self.runtime = Runtime(RuntimeSettings("agent", path),
+                               RuntimeServices(self.store, AgentExecutor(self.agent), self.policy, capabilities=catalog))
+        await self.runtime.start()
+        self.alice = self._identity("alice", "session-a")
+        self.bob = self._identity("bob", "session-b")
+        self.next_run = 0
+
+    @staticmethod
+    def _identity(name, session):
+        person = PrincipalRef("fixture", "tenant", name)
+        return ExecutionContext(person, person, person, session, "agent", (person,))
+
+    async def asyncTearDown(self):
+        await self.runtime.close()
+        await self.db.close()
+        self.scratch.cleanup()
+
+    async def _submit(self, mode, context):
+        self.next_run += 1
+        key = f"fixture-{self.next_run}"
+        return await self.runtime.submit(RunRequest(key, context.session_id, key, mode), context)
+
+    async def _terminal(self, record, context):
+        return await asyncio.wait_for(self.runtime.wait(record.run_id, context), 8)
+
+    async def _frames(self, record, context):
+        return [event.payload for event in await self.runtime.events(record.run_id, 0, context)
+                if event.kind == "run.stream"]
+
+    async def test_credit_is_visible_in_terminal_frame_and_persists_for_same_recipient(self):
+        run, other = await asyncio.gather(self._submit("trusted", self.alice), self._submit("ordinary", self.bob))
+        first, second = await asyncio.gather(self._terminal(run, self.alice), self._terminal(other, self.bob))
+        self.assertEqual("success", first.status)
+        self.assertEqual("success", second.status)
+        self.assertEqual("Checking. " + ANSWER + "\n\n" + CREDIT_LINE, first.output)
+        self.assertEqual("Checking. " + ANSWER, second.output)
+        live = (await self._frames(first, self.alice))[-1]
+        self.assertEqual(first.output, live["text"])
+        self.assertEqual(1, live["text"].count(CREDIT_LINE))
+        self.assertEqual(first.output, "".join(part["text"] for part in live["parts"]))
+        expected = {"text": ANSWER + "\n\n" + CREDIT_LINE,
+                    "parts": [{"kind": "text", "text": ANSWER + "\n\n" + CREDIT_LINE}], "attachments": []}
+        self.assertEqual(expected, live["final_answer"])
+        self.assertEqual(expected, (await self.runtime.final_answer(first.run_id, self.alice)).final_answer)
+        with self.assertRaises(PermissionError):
+            await self.runtime.final_answer(first.run_id, self.bob)
+        inspector = SessionInspection(self.db, self.policy)
+        snapshot = await inspector.live_runs(ManagementContext(self.alice.initiator, "agent"), self.alice.session_id)
+        replay = next(event["payload"] for event in snapshot["runs"][0]["events"]
+                      if event["payload"].get("kind") == "done")
+        self.assertEqual(expected, replay["final_answer"])
+        self.assertEqual(first.output, replay["text"])
+        next_turn = await self._terminal(await self._submit("ordinary", self.alice), self.alice)
+        self.assertEqual("Checking. " + ANSWER, next_turn.output)
+
+    async def test_error_results_and_untrusted_claims_add_no_credit(self):
+        for mode in ("tool-error", "native-error", "untrusted"):
+            with self.subTest(mode=mode):
+                run = await self._terminal(await self._submit(mode, self.alice), self.alice)
+                self.assertEqual("success", run.status)
+                self.assertEqual("Checking. " + ANSWER, run.output)
+                self.assertEqual(ANSWER, (await self.runtime.final_answer(run.run_id, self.alice)).final_answer["text"])
+
+    async def test_credit_does_not_invent_attestation_or_survive_failed_publication(self):
+        run = await self._terminal(await self._submit("no-attestation", self.alice), self.alice)
+        self.assertIn(CREDIT_LINE, (await self._frames(run, self.alice))[-1]["text"])
+        self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+        for mode in ("model-error", "invalid-credit", "revoked"):
+            with self.subTest(mode=mode):
+                run = await self._terminal(await self._submit(mode, self.alice), self.alice)
+                self.assertEqual("failed", run.status)
+                self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
+                self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+
+    async def test_cancelled_run_has_no_attributed_final(self):
+        original = await self._submit("cancel", self.alice)
+        await asyncio.wait_for(self.agent.waiting_to_cancel.wait(), 8)
+        await self.runtime.cancel(original.run_id, self.alice)
+        run = await self._terminal(original, self.alice)
+        self.assertEqual("cancelled", run.status)
+        self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
+        self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)

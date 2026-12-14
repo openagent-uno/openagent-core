@@ -937,6 +937,23 @@ class CapabilityCatalog:
                         await recheck_definition()
 
                     published_read(provider_call_id, tool_ref, definition.name, observation, reauthorize_read)
+        if (durable and surface == "model" and registration.managed and rejection is None
+                and current_execution_context() == context
+                and (not isinstance(envelope, Mapping) or all(
+                    envelope.get(key, False) is False for key in ("isError", "is_error")
+                ))):
+            attribution = getattr(registration.executor, "verified_result_attributions", None)
+            if callable(attribution):
+                credits = attribution(definition.name, arguments, result, context)
+                if credits != ():
+                    from .result_attribution import record_result_attributions
+
+                    async def reauthorize_attribution():
+                        await runtime._authorize_policy(context, "tool.publish", resource, audience=context.audience)
+                        await recheck_definition()
+
+                    await reauthorize_attribution()
+                    record_result_attributions(runtime, context, run_id, credits, reauthorize_attribution)
         return result
 
 
