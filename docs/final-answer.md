@@ -121,18 +121,20 @@ Return a tuple of `openagent_core.ResultAttribution` values or mappings for a
 successful result that must carry credit, or `()` when no credit applies.
 Each entry provides a plain-text `label`, a public HTTPS `url` and an optional
 `detail` describing the projection. A mapping has only these keys, so an
-independent adapter can implement the hook without importing Core. The adapter
-verifies these values
-against the source contract and supplies public credit without account links,
-credentials or recipient identifiers. Tool payload fields and remote metadata
-alone do not declare credit.
+independent adapter can implement the hook without importing Core. Core checks
+URL syntax without contacting the URL. The trusted adapter ensures the URL is
+public and consistent with the source contract, and supplies credit without
+account links, credentials or recipient identifiers. Tool payload fields and
+remote metadata alone do not declare credit.
 
 Core reads this hook after the managed invocation has passed publication
 authorization and the result has been stored. Credits apply to the current
 execution and audience. User-installed registrations, reported tool errors,
 and other run contexts cannot contribute through this hook. Core deduplicates
-credits and bounds them to eight per invocation and 32 per run. It rejects
-out-of-contract credits before returning the result to the model.
+displayed credits and bounds them to eight per invocation and 32 per run,
+with at most 64 credited invocations in one run. It rechecks each credited
+invocation separately, including those that display identical credit. It
+rejects out-of-contract credits before returning the result to the model.
 
 On the `AgentExecutor` path, Core revalidates the credited bindings before
 completing the run. It appends their plain-text credit to the canonical done

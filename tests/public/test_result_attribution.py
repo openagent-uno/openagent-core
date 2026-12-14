@@ -24,11 +24,12 @@ CREDIT_LINE = "Source — Fixture Data Office (https://example.org/dataset#recor
 class _Policy:
     def __init__(self):
         self.revoked = False
+        self.revoked_tool = None
 
     async def authorize(self, context, action, resource, *, audience):
         if resource.kind == "session":
             return resource.resource_id == {"alice": "session-a", "bob": "session-b"}.get(context.authority.subject_id)
-        return action != "tool.publish" or not self.revoked
+        return action != "tool.publish" or (not self.revoked and resource.resource_id != self.revoked_tool)
 
 
 class _Source:
@@ -66,6 +67,10 @@ class _Agent:
             }, current)
             if message == "trusted":
                 await catalog.call_tool(ref, {"structural": True}, current)
+            if message == "second-binding-revoked":
+                same_credit = await catalog.resolve_tool_ref("another-source", "read", current)
+                await catalog.call_tool(same_credit, {}, current)
+                self.policy.revoked_tool = "another-source/read"
         if message == "revoked":
             self.policy.revoked = True
         if message == "cancel":
@@ -101,6 +106,8 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         catalog = CapabilityCatalog(self.policy, allow_dynamic=True)
         source = _Source()
         catalog.register("trusted-source", source, source, target_label="Fixture source")
+        another_source = _Source()
+        catalog.register("another-source", another_source, another_source, target_label="Another fixture source")
         catalog.register_user_source("user-source", source, source, target_label="User-provided tool")
         self.runtime = Runtime(RuntimeSettings("agent", path),
                                RuntimeServices(self.store, AgentExecutor(self.agent), self.policy, capabilities=catalog))
@@ -182,5 +189,11 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         await self.runtime.cancel(original.run_id, self.alice)
         run = await self._terminal(original, self.alice)
         self.assertEqual("cancelled", run.status)
+        self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
+        self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+
+    async def test_duplicate_credits_keep_both_publication_checks(self):
+        run = await self._terminal(await self._submit("second-binding-revoked", self.alice), self.alice)
+        self.assertEqual("failed", run.status)
         self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
         self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
