@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Private SQL session files](../packages/artifacts-sql/README.md) adds bounded transactional storage for verified output attachments on Core 1.2.0b4.
+
 [Core 1.2.0 beta 1](releases/v1.2.0-beta.1.md) adds MongoDB storage for embedding hosts.
 
 [Core 1.1.4](releases/v1.1.4.md) adds explicit, default-deny

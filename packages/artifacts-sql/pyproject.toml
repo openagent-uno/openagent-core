@@ -1,0 +1,14 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openagent-artifacts-sql"
+version = "0.1.0"
+description = "Private SQL storage for bounded session output files"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = ["openagent-core==1.2.0b4", "sqlalchemy[asyncio]>=2,<3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/openagent_artifacts_sql"]
