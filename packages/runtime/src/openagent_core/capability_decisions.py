@@ -15,6 +15,7 @@ from .contracts import PrincipalRef, ResourceRef
 
 
 _LINK = re.compile(r"//|\bwww\.|\b[a-z][a-z0-9+.-]*:\S", re.IGNORECASE)
+_MAX_DECISION_OPTIONS = 6
 
 
 def _check_display_text(value: str, limit: int, *, multiline: bool = False) -> None:
@@ -45,7 +46,7 @@ class CapabilityDecisionPrompt:
     def __post_init__(self) -> None:
         _check_display_text(self.message, 4096, multiline=True)
         _check_display_text(self.question, 512)
-        if (type(self.options) is not tuple or not 1 <= len(self.options) <= 6
+        if (type(self.options) is not tuple or not 1 <= len(self.options) <= _MAX_DECISION_OPTIONS
                 or any(type(option) is not CapabilityDecisionOption for option in self.options)
                 or len({option.label for option in self.options}) != len(self.options)):
             raise ValueError("Invalid capability decision options")
@@ -109,6 +110,28 @@ class CapabilityDecisionHost(Protocol):
         ...
 
 
+class _ToolDecisionOption(Protocol):
+    @property
+    def label(self) -> str: ...
+
+    @property
+    def allows(self) -> bool: ...
+
+
+class _ToolDecisionPrompt(Protocol):
+    @property
+    def message(self) -> str: ...
+
+    @property
+    def question(self) -> str: ...
+
+    @property
+    def options(self) -> tuple[_ToolDecisionOption, ...]: ...
+
+    @property
+    def expires_at(self) -> datetime: ...
+
+
 class CapabilityDecisionUnavailable(PermissionError):
     def __init__(self) -> None:
         super().__init__("The capability decision is unavailable")
@@ -145,15 +168,47 @@ async def authorize_live_capability_decision(request: CapabilityDecisionRequest,
         raise CapabilityDecisionUnavailable()
 
 
-async def request_capability_decision(prompt: CapabilityDecisionPrompt) -> CapabilityDecision:
-    """Wait inside the already-admitted tool invocation, at most once."""
+def _claim_decision_invocation() -> _DecisionInvocation:
     invocation = _decision_invocation.get()
     if invocation is None or invocation.task is not asyncio.current_task() or invocation.used:
         raise CapabilityDecisionUnavailable()
     invocation.used = True
+    return invocation
+
+
+async def request_capability_decision(prompt: CapabilityDecisionPrompt) -> CapabilityDecision:
+    """Wait inside the already-admitted tool invocation, at most once."""
+    invocation = _claim_decision_invocation()
     if type(prompt) is not CapabilityDecisionPrompt:
         raise CapabilityDecisionUnavailable()
+    return await _await_capability_decision(invocation, prompt)
 
+
+async def request_tool_capability_decision(_context: object, prompt: _ToolDecisionPrompt) -> CapabilityDecision:
+    """Adapt a tool source's display form within Core's admitted invocation.
+
+    The context argument satisfies the callback signature. Core derives live
+    authority and the recipient from the current admitted task.
+    """
+    invocation = _claim_decision_invocation()
+    if invocation.task.cancelling():
+        raise CapabilityDecisionUnavailable()
+    try:
+        options = prompt.options
+        if type(options) is not tuple or not 1 <= len(options) <= _MAX_DECISION_OPTIONS:
+            raise ValueError("Invalid capability decision options")
+        typed_prompt = CapabilityDecisionPrompt(
+            prompt.message,
+            prompt.question,
+            tuple(CapabilityDecisionOption(option.label, option.allows) for option in options),
+            prompt.expires_at,
+        )
+    except Exception:
+        raise CapabilityDecisionUnavailable() from None
+    return await _await_capability_decision(invocation, typed_prompt)
+
+
+async def _await_capability_decision(invocation: _DecisionInvocation, prompt: CapabilityDecisionPrompt) -> CapabilityDecision:
     def remaining_seconds() -> float:
         return (prompt.expires_at - datetime.now(timezone.utc)).total_seconds()
 

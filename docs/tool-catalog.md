@@ -51,6 +51,16 @@ trusted execution boundary. Use option indexes to map the chosen option back
 to that same remote invocation. Treat decline and cancel as decisions to end
 the operation and relay them to the underlying service when it supports them.
 
+For a tool source that accepts an async `(context, prompt)` callback, pass
+`openagent_core.request_tool_capability_decision` directly. The structural
+prompt supplies `message`, `question`, a timezone-aware `expires_at`, and an
+ordered `options` tuple with `label` and `allows` on each option. The callback
+reconstructs the Core prompt and uses the same validation, one-attempt limit
+and authorization as the typed API. It derives identity and authority from
+the admitted Core task. The callback context and the prompt carry no authority.
+Call it within the same task and map the returned action and option index to
+the source's original private request.
+
 The host receives a Core-generated request ID, the exact session, run and
 call, the capability binding and the authenticated recipient. The host
 authorizes access to the prompt for that recipient, displays the supplied

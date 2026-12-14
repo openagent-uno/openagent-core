@@ -207,6 +207,10 @@ from openagent_gateway import CapabilityDecisionGateway, create_app
 app = create_app(runtime, resolve_context, capability_decisions=CapabilityDecisionGateway())
 ```
 
+For a tool source that exposes an async decision callback, supply
+`openagent_core.request_tool_capability_decision` as described in the
+[tool catalog contract](tool-catalog.md#live-capability-decisions-unreleased-source-candidate).
+
 The optional Gateway binds its `CapabilityDecisionHost` to that runtime and
 mounts the following routes under the run prefix. The authenticated resolver
 receives the action `tool.decide` and the exact run ID. Use the same identity
