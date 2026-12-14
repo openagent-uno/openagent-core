@@ -141,6 +141,7 @@ class AgentExecutor:
                 raise ValueError("A model override requires a host-supplied ModelCatalog adapter")
             model = await models.resolve(request.model_ref, context)
         chunks = []
+        from .result_attribution import RESULT_ATTRIBUTION_EVENT, attribution_suffix, run_result_attributions
         from .stream.content_parts import ContentMarkerStreamFilter
         marker_filter = ContentMarkerStreamFilter()
         async def can_publish() -> None:
@@ -195,22 +196,29 @@ class AgentExecutor:
                     chunks.append(event.get("text") or "")
                     event = {**event, "text": marker_filter.feed(event.get("text") or "")}
                 elif kind == "done":
+                    credit_text = None
                     final_text = event.get("text") or ""
                     attachment_bindings = []
                     from .stream.content_parts import parse_response_content
                     parsed = parse_response_content(final_text, allow_inline_ui=False)
                     if is_document_dream(context):
                         from .stream.final_answer import canonical_final_answer
+                        attributions = await run_result_attributions(runtime, context, request.run_id)
+                        if attributions:
+                            await can_publish()
                         # Maintenance produces a report. A model-authored media
                         # marker cannot publish a file into another surface.
                         final_text = parsed.text
                         attested = event.get("final_answer")
-                        report = canonical_final_answer(attested["text"]) if (
+                        report = canonical_final_answer(attested["text"], attributions=attributions) if (
                             isinstance(attested, dict) and isinstance(attested.get("text"), str)
                         ) else None
+                        canonical = canonical_final_answer(final_text, attributions=attributions)
+                        if attributions:
+                            final_text = canonical["text"]
                         await runtime.services.store.append_event(request.run_id, "run.stream", {
                             "kind": "done", "content_format": "openagent.canonical-content/v1",
-                            **canonical_final_answer(final_text), "final_answer": report,
+                            **canonical, "final_answer": report,
                         })
                         continue
                     if parsed.attachments:
@@ -335,10 +343,28 @@ class AgentExecutor:
                             parts.append({"kind": "text", "text": "\n\n" + note})
                         await can_publish()
                         event = {**event, "text": final_text, "parts": parts, "attachments": attachments}
+                    attributions = await run_result_attributions(runtime, context, request.run_id)
+                    if attributions and (parsed.text or event.get("attachments")):
+                        await can_publish()
+                        parts = event["parts"] if parsed.attachments else list(parsed.parts)
+                        if not parsed.attachments:
+                            final_text = parsed.text
+                        credit_text = attribution_suffix(attributions, after_text=False)
+                        suffix = ("\n\n" if final_text else "") + credit_text
+                        final_text += suffix
+                        event = {**event, "text": final_text,
+                                 "parts": [*parts, {"kind": "text", "text": suffix}]}
                     from .stream.final_answer import project_final_answer
                     event = {**event, "content_format": "openagent.canonical-content/v1", "final_answer": project_final_answer(
                         event.get("final_answer"), attachment_bindings=attachment_bindings,
+                        attributions=attributions,
                     )}
+                    # Let journal readers recover the verified suffix without
+                    # replaying the done text over the original model deltas.
+                    if credit_text:
+                        event["result_attribution"] = credit_text
+                    else:
+                        event.pop("result_attribution", None)
                 elif kind == "error":
                     from .core.public_errors import RunTurnError, RunErrorClass
                     failure = RunErrorClass(event.get("error_code"))
@@ -354,6 +380,16 @@ class AgentExecutor:
             error = RuntimeError(failure)
             classified = classify_run_error(error)
             raise RunTurnError(classified.public_message, code=classified.code)
+        if final_text is None and result.strip():
+            attributions = await run_result_attributions(runtime, context, request.run_id)
+            if attributions:
+                await can_publish()
+                credit_text = attribution_suffix(attributions, after_text=False)
+                result += "\n\n" + credit_text
+                # Delta-only agents have no done frame to carry the suffix.
+                await runtime.services.store.append_event(
+                    request.run_id, RESULT_ATTRIBUTION_EVENT, {"text": credit_text},
+                )
         return result
 
 

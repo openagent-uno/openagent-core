@@ -1,21 +1,24 @@
 """Project an attested final message using already authorized output media."""
 from .content_parts import parse_response_content
 from ..memory.artifacts import public_attachment_ref
+from ..result_attribution import attribution_suffix
 
 
-def canonical_final_answer(text, attachments=(), *, unavailable=False):
+def canonical_final_answer(text, attachments=(), *, unavailable=False, attributions=()):
     """Format only already-selected, freshly authorized final references."""
     text = parse_response_content(text, allow_inline_ui=False).text
     refs = [public_attachment_ref(ref) for ref in attachments]
     if unavailable:
         note = "An attachment is unavailable: no authorized file publisher could deliver it."
         text += ("\n\n" if text else "") + note
+    if text or refs:
+        text += attribution_suffix(attributions, after_text=bool(text))
     media = [{"kind": "attachment", "attachment": ref} for ref in refs]
     return {"text": text, "parts": ([{"kind": "text", "text": text}] if text else []) + media,
             "attachments": refs}
 
 
-def project_final_answer(answer, *, parts=(), attachments=(), attachment_bindings=()):
+def project_final_answer(answer, *, parts=(), attachments=(), attachment_bindings=(), attributions=()):
     # Legacy aggregate arguments remain accepted for internal call
     # compatibility; they are not final-selection authority.
     if not isinstance(answer, dict) or not isinstance(answer.get("text"), str):
@@ -43,4 +46,4 @@ def project_final_answer(answer, *, parts=(), attachments=(), attachment_binding
     # Only existing canonical authorized references cross this boundary. A
     # marker is never a new permission grant or an implicit filesystem read.
     refs = [dict(p["attachment"]) for p in media]
-    return canonical_final_answer(text, refs, unavailable=unavailable)
+    return canonical_final_answer(text, refs, unavailable=unavailable, attributions=attributions)

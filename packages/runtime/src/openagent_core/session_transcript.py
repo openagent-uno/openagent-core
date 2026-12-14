@@ -1,6 +1,8 @@
 """Stable transcript expansion shared by embedded hosts and product clients."""
 from __future__ import annotations
 
+from .result_attribution import RESULT_ATTRIBUTION_EVENT
+
 
 def tool_presentation_binding(binding):
     """Copy only saved source presentation hints; these never grant authority."""
@@ -57,6 +59,7 @@ async def runtime_journal_run(row, events, canonical_messages):
                  'author': {'kind': author['kind'], 'handle': json.dumps(author, sort_keys=True, separators=(',', ':'))}}]
     tools, slots, completed = {}, {}, set()
     had_deltas = False
+    credit_text = None
     async for event in events:
         payload = json.loads(event['metadata_json'])
         kind = event['event_type']
@@ -76,6 +79,8 @@ async def runtime_journal_run(row, events, canonical_messages):
                     **tool_presentation_binding(binding)}
             if kind == 'tool.completed':
                 info['result'] = payload.get('error', payload.get('result'))
+        elif kind == RESULT_ATTRIBUTION_EVENT:
+            credit_text = payload.get('text')
         elif kind == 'run.stream':
             if payload.get('kind') == 'delta' and isinstance(payload.get('text'), str) and payload['text']:
                 had_deltas = True
@@ -83,8 +88,10 @@ async def runtime_journal_run(row, events, canonical_messages):
                     messages[-1]['content'] += payload['text']
                 else:
                     messages.append({'role': 'assistant', 'content': payload['text']})
-            elif payload.get('kind') == 'done' and not had_deltas and isinstance(payload.get('text'), str) and payload['text']:
-                messages.append({'role': 'assistant', 'content': payload['text']})
+            elif payload.get('kind') == 'done':
+                credit_text = payload.get('result_attribution')
+                if not had_deltas and isinstance(payload.get('text'), str) and payload['text']:
+                    messages.append({'role': 'assistant', 'content': payload['text']})
         if not isinstance(info, dict) or not info.get('tool_name') or not info.get('tool_call_id'):
             continue
         call = str(info['tool_call_id'])
@@ -102,6 +109,11 @@ async def runtime_journal_run(row, events, canonical_messages):
             messages.append({'role': 'tool', 'content': content, 'tool_call_id': call, 'name': info['tool_name']})
         else:
             messages[slots[call]]['content'] = content
+    if row['status'] == 'success' and had_deltas and isinstance(credit_text, str) and credit_text:
+        if messages[-1]['role'] == 'assistant':
+            messages[-1]['content'] += '\n\n' + credit_text
+        else:
+            messages.append({'role': 'assistant', 'content': credit_text})
     # Non-stream executors persist their successful answer as a canonical
     # message. Do not stringify an interrupted run's diagnostic output.
     if not any(m['role'] == 'assistant' for m in messages):
