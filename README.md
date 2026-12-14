@@ -16,8 +16,8 @@ standalone app/CLI/server are maintained in the `openagent` product monorepo.
 Embedding hosts can compose [MongoDB runtime and document storage](docs/mongodb-storage.md)
 with host-owned settings and catalogs in Core 1.2.0 beta 1.
 
-The source candidate adds an opt-in [Gateway for private capability decisions](docs/USAGE.md#private-capability-decisions)
-inside already-admitted tool invocations.
+The [Core 1.2.0 beta 2 candidate](docs/releases/v1.2.0-beta.2.md) adds an
+opt-in Gateway and a shared callback for private decisions inside already-admitted tool invocations.
 
 The stable `1.1.0` cohort aligns Core, the gateway, the SQLite and PostgreSQL
 stores, and the Python SDK. See [the release notes](docs/releases/v1.1.0.md)

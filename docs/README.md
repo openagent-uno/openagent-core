@@ -1,5 +1,8 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 2 candidate](releases/v1.2.0-beta.2.md) adds authenticated private
+decisions and a shared tool-source callback.
+
 [Core 1.2.0 beta 1](releases/v1.2.0-beta.1.md) adds MongoDB storage for embedding hosts.
 
 [Core 1.1.4](releases/v1.1.4.md) adds explicit, default-deny
