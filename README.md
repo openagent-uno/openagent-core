@@ -16,7 +16,11 @@ standalone app/CLI/server are maintained in the `openagent` product monorepo.
 Embedding hosts can compose [MongoDB runtime and document storage](docs/mongodb-storage.md)
 with host-owned settings and catalogs in Core 1.2.0 beta 1.
 
-The [Core 1.2.0 beta 2 candidate](docs/releases/v1.2.0-beta.2.md) adds an
+The [Core 1.2.0 beta 3 candidate](docs/releases/v1.2.0-beta.3.md) keeps
+required source credits in the final answer and its replay when a trusted
+tool executor declares them after a successful invocation.
+
+The [Core 1.2.0 beta 2 release](docs/releases/v1.2.0-beta.2.md) adds an
 opt-in Gateway and a shared callback for private decisions inside already-admitted tool invocations.
 
 The stable `1.1.0` cohort aligns Core, the gateway, the SQLite and PostgreSQL

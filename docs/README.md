@@ -1,6 +1,9 @@
 # OpenAgent core documentation
 
-[Core 1.2.0 beta 2 candidate](releases/v1.2.0-beta.2.md) adds authenticated private
+[Core 1.2.0 beta 3 candidate](releases/v1.2.0-beta.3.md) carries required
+source credit in successful final answers and durable replay.
+
+[Core 1.2.0 beta 2](releases/v1.2.0-beta.2.md) adds authenticated private
 decisions and a shared tool-source callback.
 
 [Core 1.2.0 beta 1](releases/v1.2.0-beta.1.md) adds MongoDB storage for embedding hosts.
