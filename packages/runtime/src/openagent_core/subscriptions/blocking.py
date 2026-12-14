@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import queue
+import socket
 import threading
 import time
 
@@ -49,8 +50,79 @@ def acquire(semaphore, timeout):
             return False
 
 
+class ReaderOwnedResponse:
+    """A streamed httpx response whose descriptor only its reading thread frees.
+
+    Closing a TLS socket while another thread is still reading it frees a
+    descriptor number the reader goes on using. The next file this process
+    opens gets that number: OpenSSL then reads an end of file from it and
+    writes its 24-byte closing alert into it, which is how a shared credential
+    store ended with bytes after its JSON. ``close`` may be called from any
+    thread: while a read is in progress it only shuts the connection down,
+    which wakes the reader, and the reader releases the response.
+    """
+
+    def __init__(self, response, client):
+        self._response, self._client = response, client
+        self._lock = threading.Lock()
+        self._reader = None
+        self._released = False
+        self._wake = _connection_handle(response)
+
+    def lines(self):
+        with self._lock:
+            if self._released:
+                return
+            self._reader = threading.get_ident()
+        try:
+            yield from self._response.iter_lines()
+        finally:
+            with self._lock:
+                self._reader = None
+            self.close()
+
+    def close(self):
+        with self._lock:
+            if self._reader not in (None, threading.get_ident()):
+                if self._wake is not None:
+                    try:
+                        self._wake.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass  # The peer already disconnected.
+                return
+            released, self._released = self._released, True
+        if released:
+            return
+        try:
+            self._response.close()
+        finally:
+            self._client.close()
+            if self._wake is not None:
+                self._wake.close()
+
+
+def _connection_handle(response):
+    """A private handle on the response's connection, or None without a socket.
+
+    The duplicate keeps its own descriptor: shutting it down reaches the shared
+    connection and can never reach whatever reuses the original number.
+    """
+    stream = response.extensions.get('network_stream')
+    connection = stream.get_extra_info('socket') if stream is not None else None
+    if not isinstance(connection, socket.socket):
+        return None
+    try:
+        return socket.fromfd(connection.fileno(), connection.family, connection.type)
+    except OSError:
+        return None
+
+
 def close_on_cancel(close):
-    """Interrupt a blocking response read without retaining a watcher afterward."""
+    """Interrupt a blocking response read without retaining a watcher afterward.
+
+    ``close`` runs on the watcher thread, so it must not free a descriptor the
+    reader may still be using (see ``ReaderOwnedResponse``).
+    """
     event = cancel_event()
     finished = threading.Event()
     if event is not None:
