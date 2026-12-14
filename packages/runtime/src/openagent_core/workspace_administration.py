@@ -365,7 +365,8 @@ class SessionInspection:
                             # Journal deltas already contain the authored text
                             # in its original tool/message order. The done frame
                             # may repeat that entire text; attach only its fresh
-                            # CAS refs to the final segment, without replaying it.
+                            # CAS refs to the final segment. Any verified
+                            # source credit is already in its journal text.
                             text = raw_messages[final].get('content') or ''
                             public = {'text':text, 'attachments':frame['attachments'],
                                       'parts':([{'kind':'text','text':text}] if text else []) +
@@ -378,6 +379,7 @@ class SessionInspection:
 
     async def _transcript_runs(self, context, session_id, limit):
         """Union the provider mirror with exact admitted turns, without replay."""
+        from .result_attribution import RESULT_ATTRIBUTION_EVENT
         from .session_transcript import runtime_journal_run, overlay_tool_presentation
         legacy = await self.db.list_session_runs(session_id, limit=limit)
         conn = await self.db._ensure_connected()
@@ -410,9 +412,9 @@ class SessionInspection:
                 (context.tenant_id, session_id, row['id']))).fetchall()
             events = await conn.execute(
                 "SELECT event_type,metadata_json FROM domain_events WHERE tenant_id=? AND session_id=? AND run_id=? "
-                "AND (event_type IN ('run.status','tool.invoking','tool.completed') OR "
+                "AND (event_type IN ('run.status','tool.invoking','tool.completed',?) OR "
                 "(event_type='run.stream' AND json_extract(metadata_json,'$.kind') IN ('delta','done'))) ORDER BY sequence",
-                (context.tenant_id, session_id, row['id']))
+                (context.tenant_id, session_id, row['id'], RESULT_ATTRIBUTION_EVENT))
             try:
                 additions.append(await runtime_journal_run(row, events, messages))
             finally:

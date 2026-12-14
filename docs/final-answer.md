@@ -140,7 +140,9 @@ On the `AgentExecutor` path, Core revalidates the credited bindings before
 completing the run. It appends their plain-text credit to the canonical done
 frame and its attested final answer when present. The terminal output and
 durable replay carry the credit even if the model's prose omitted it. The
-original model deltas are preserved. A missing model boundary stays null;
+journal stores the separately authorized credit for successful runs.
+History reconstructed from deltas places it once after the tools and
+assistant text while preserving the original message order. A missing model boundary stays null;
 an errored or cancelled run has no attested final answer. Successful runs
 without credits retain the existing wire format and text. Custom executors
 and direct, non-admitted streams retain their own presentation paths.

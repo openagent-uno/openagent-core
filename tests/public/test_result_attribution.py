@@ -58,6 +58,8 @@ class _Agent:
     async def run_stream(self, message, **kwargs):
         current = current_execution_context()
         catalog = current_runtime().capabilities
+        if message in {"journal", "journal-delta-only"}:
+            yield {"kind": "delta", "text": "Checking."}
         if message != "ordinary":
             source = "user-source" if message == "untrusted" else "trusted-source"
             ref = await catalog.resolve_tool_ref(source, "read", current)
@@ -78,8 +80,14 @@ class _Agent:
             await asyncio.Event().wait()
         if message == "model-error":
             raise RuntimeError("Synthetic model error after a tool result")
-        yield {"kind": "delta", "text": "Checking. "}
+        if message in {"journal", "journal-delta-only"}:
+            yield {"kind": "delta", "text": ANSWER}
+            if message == "journal-delta-only":
+                return
+        else:
+            yield {"kind": "delta", "text": "Checking. "}
         yield {"kind": "done", "text": "Checking. " + ANSWER,
+               "result_attribution": "Unverified credit from the model stream",
                "final_answer": None if message == "no-attestation" else {"text": ANSWER}}
 
 
@@ -145,6 +153,7 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("success", second.status)
         self.assertEqual("Checking. " + ANSWER + "\n\n" + CREDIT_LINE, first.output)
         self.assertEqual("Checking. " + ANSWER, second.output)
+        self.assertNotIn("result_attribution", (await self._frames(second, self.bob))[-1])
         live = (await self._frames(first, self.alice))[-1]
         self.assertEqual(first.output, live["text"])
         self.assertEqual(1, live["text"].count(CREDIT_LINE))
@@ -163,6 +172,34 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.output, replay["text"])
         next_turn = await self._terminal(await self._submit("ordinary", self.alice), self.alice)
         self.assertEqual("Checking. " + ANSWER, next_turn.output)
+
+    async def test_reopened_journal_keeps_credit_once_after_the_tool(self):
+        for mode in ("journal", "journal-delta-only"):
+            with self.subTest(mode=mode):
+                run = await self._terminal(await self._submit(mode, self.alice), self.alice)
+                self.assertEqual("success", run.status)
+                self.assertEqual(1, run.output.count(CREDIT_LINE))
+                self.assertNotIn(CREDIT_LINE, "".join(
+                    frame["text"] for frame in await self._frames(run, self.alice)
+                    if frame["kind"] == "delta"
+                ))
+                await self.db.close()
+                await self.db.connect()
+                inspection = SessionInspection(self.db, self.policy)
+                result = await inspection.transcript(
+                    ManagementContext(self.alice.initiator, "agent"), self.alice.session_id,
+                )
+                messages = [m for m in result["messages"] if m.get("runId") == run.run_id]
+                self.assertEqual(["user", "assistant", "tool", "assistant"], [m["role"] for m in messages])
+                self.assertEqual("Checking.", messages[1]["text"])
+                self.assertEqual(ANSWER + "\n\n" + CREDIT_LINE, messages[3]["text"])
+                self.assertNotIn("Checking.", messages[3]["text"])
+                with self.assertRaises(PermissionError):
+                    await inspection.transcript(
+                        ManagementContext(self.bob.initiator, "agent"), self.alice.session_id,
+                    )
+                if mode == "journal-delta-only":
+                    self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
 
     async def test_error_results_and_untrusted_claims_add_no_credit(self):
         for mode in ("tool-error", "native-error", "untrusted"):

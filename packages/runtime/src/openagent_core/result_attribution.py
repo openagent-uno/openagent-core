@@ -8,6 +8,9 @@ from unicodedata import category
 from urllib.parse import urlsplit
 
 
+RESULT_ATTRIBUTION_EVENT = "run.result_attribution"
+
+
 def _plain_text(value: str, maximum: int) -> bool:
     return (isinstance(value, str) and 0 < len(value) <= maximum and value == value.strip()
             and all(ch not in "[]<>`" and not category(ch).startswith("C") for ch in value))

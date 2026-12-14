@@ -141,7 +141,7 @@ class AgentExecutor:
                 raise ValueError("A model override requires a host-supplied ModelCatalog adapter")
             model = await models.resolve(request.model_ref, context)
         chunks = []
-        from .result_attribution import attribution_suffix, run_result_attributions
+        from .result_attribution import RESULT_ATTRIBUTION_EVENT, attribution_suffix, run_result_attributions
         from .stream.content_parts import ContentMarkerStreamFilter
         marker_filter = ContentMarkerStreamFilter()
         async def can_publish() -> None:
@@ -196,6 +196,7 @@ class AgentExecutor:
                     chunks.append(event.get("text") or "")
                     event = {**event, "text": marker_filter.feed(event.get("text") or "")}
                 elif kind == "done":
+                    credit_text = None
                     final_text = event.get("text") or ""
                     attachment_bindings = []
                     from .stream.content_parts import parse_response_content
@@ -348,7 +349,8 @@ class AgentExecutor:
                         parts = event["parts"] if parsed.attachments else list(parsed.parts)
                         if not parsed.attachments:
                             final_text = parsed.text
-                        suffix = attribution_suffix(attributions, after_text=bool(final_text))
+                        credit_text = attribution_suffix(attributions, after_text=False)
+                        suffix = ("\n\n" if final_text else "") + credit_text
                         final_text += suffix
                         event = {**event, "text": final_text,
                                  "parts": [*parts, {"kind": "text", "text": suffix}]}
@@ -357,6 +359,12 @@ class AgentExecutor:
                         event.get("final_answer"), attachment_bindings=attachment_bindings,
                         attributions=attributions,
                     )}
+                    # Let journal readers recover the verified suffix without
+                    # replaying the done text over the original model deltas.
+                    if credit_text:
+                        event["result_attribution"] = credit_text
+                    else:
+                        event.pop("result_attribution", None)
                 elif kind == "error":
                     from .core.public_errors import RunTurnError, RunErrorClass
                     failure = RunErrorClass(event.get("error_code"))
@@ -376,7 +384,12 @@ class AgentExecutor:
             attributions = await run_result_attributions(runtime, context, request.run_id)
             if attributions:
                 await can_publish()
-                result += attribution_suffix(attributions, after_text=True)
+                credit_text = attribution_suffix(attributions, after_text=False)
+                result += "\n\n" + credit_text
+                # Delta-only agents have no done frame to carry the suffix.
+                await runtime.services.store.append_event(
+                    request.run_id, RESULT_ATTRIBUTION_EVENT, {"text": credit_text},
+                )
         return result
 
 
