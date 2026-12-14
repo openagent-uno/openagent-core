@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Private SQL session files](../packages/artifacts-sql/README.md) adds bounded transactional storage for verified output attachments.
+
 [Core 1.2.0 beta 5 candidate](releases/v1.2.0-beta.5.md) preserves
 literal brackets in verified source credit.
 
