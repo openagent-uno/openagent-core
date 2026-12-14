@@ -172,6 +172,9 @@ class CapabilityCatalog:
     Registration is a host API. User management must call install/remove; no
     mutable DB metadata can turn a host registration into a user-owned source.
     """
+
+    supports_result_attribution_reauthorization = True
+
     def __init__(self, authorizer: Authorizer, *, allow_dynamic: bool = False,
                  observers: tuple[EffectObserver, ...] = (), network_policy: str = "open") -> None:
         if network_policy not in NETWORK_POLICIES:
@@ -948,9 +951,13 @@ class CapabilityCatalog:
                 if credits != ():
                     from .result_attribution import record_result_attributions
 
+                    reauthorize_result = getattr(registration.executor, "reauthorize_result_attributions", None)
+
                     async def reauthorize_attribution():
                         await runtime._authorize_policy(context, "tool.publish", resource, audience=context.audience)
                         await recheck_definition()
+                        if callable(reauthorize_result):
+                            await reauthorize_result(definition.name, arguments, result, context)
 
                     await reauthorize_attribution()
                     record_result_attributions(runtime, context, run_id, credits, reauthorize_attribution)
