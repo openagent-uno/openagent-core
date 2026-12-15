@@ -26,8 +26,8 @@ The runner checks candidate wheel hashes/metadata and exact source files before
 creating an isolated environment. It installs the entire candidate cohort,
 including independently versioned optional modules, and checksum-pinned public
 Tools contracts. It checks dependency consistency and the isolated Python import
-versions, installs the SDK lockfile, then runs Node SDK and Python public/prompt
-tests. `installed-environment.json`, `public-engine-tests.xml` and
+versions, installs the SDK lockfile, then runs Node SDK, Python public/prompt
+and private SQL attachment tests. `installed-environment.json`, `public-engine-tests.xml` and
 `engine-qualification.json` record the actual scope. A receipt is written only
 after all commands succeed. `--allow-dirty-source` is a development-only opt-in;
 it never records release qualification. Existing environments are never modified.

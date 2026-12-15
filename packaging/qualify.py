@@ -175,6 +175,7 @@ assert not {'yaml', 'aiosqlite', 'sqlalchemy', 'mcp', 'rich'} & sys.modules.keys
     # modules and package data, rather than importing those source directories.
     run(python, "-m", "pytest", "-o", "pythonpath=", "tests/public", "tests/prompts", "-q",
         "--junitxml", directory / "public-engine-tests.xml")
+    run(python, "-m", "unittest", "discover", "-s", "packages/artifacts-sql/tests", "-v")
     javascript_sdk = {
         "name": packed["name"],
         "version": packed["version"],
@@ -190,7 +191,7 @@ assert not {'yaml', 'aiosqlite', 'sqlalchemy', 'mcp', 'rich'} & sys.modules.keys
                "typescript": "locked SDK build, unit test and live gateway fixture passed",
                "javascript_sdk": javascript_sdk,
                "subscription_host": "isolated subscription-only installation and both service lifecycles passed",
-               "python_suites": ["tests/public", "tests/prompts"],
+               "python_suites": ["tests/public", "tests/prompts", "packages/artifacts-sql/tests"],
                "models_or_live_channels_qualified": False}
     (directory / "engine-qualification.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
