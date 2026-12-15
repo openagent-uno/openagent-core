@@ -74,6 +74,8 @@ def _trim_text_edges(parts: list[dict[str, Any]]) -> None:
 def parse_response_content(text: str, *, allow_inline_ui: bool, allow_blocks: bool = False,
                            policy: ResponsePolicy | None = None) -> ParsedContent:
     """Parse only prose for markers. A block can never select an attachment."""
+    if policy is not None:
+        allow_inline_ui = allow_inline_ui and policy.permits("ui_view")
     if BLOCK_PREFIX not in (text or ""):
         return _ordinary(text, allow_inline_ui=allow_inline_ui)
     policy = policy or ResponsePolicy()

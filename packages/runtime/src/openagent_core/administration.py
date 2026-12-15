@@ -11,6 +11,8 @@ from .contracts import PrincipalRef, ResourceRef, require_authorized
 class ManagementContext:
     authority: PrincipalRef
     agent_id: str
+    # Output preferences of the authenticated reader, never authorization grants.
+    scopes: tuple[str, ...] = ()
 
     @property
     def tenant_id(self) -> str:

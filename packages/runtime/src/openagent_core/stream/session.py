@@ -1774,6 +1774,7 @@ class StreamTurnRunner:
         final_answer = None
         canonical_output = None
         canonical_context = None
+        response_context = None
         admitted_run = None
         from openagent_core.stream.content_parts import ContentMarkerStreamFilter
         content_stream_filter = ContentMarkerStreamFilter()
@@ -2029,6 +2030,8 @@ class StreamTurnRunner:
                         from openagent_core.runtime import current_execution_context, current_run_id, current_runtime
                         runtime = current_runtime()
                         context = current_execution_context()
+                        if context is not None and context.session_id == session_id:
+                            response_context = context
                         run_id = current_run_id()
                         if (run_id is not None and run_id == getattr(turn_context, "request_id", None)
                                 and context is not None and context.session_id == session_id and runtime is not None):
@@ -2157,7 +2160,8 @@ class StreamTurnRunner:
 
             from openagent_core.stream.content_parts import parse_response_content
             from openagent_core.responses import ResponsePolicy
-            response_policy = ResponsePolicy.for_turn(turn=turn_context)
+            response_policy = ResponsePolicy.for_turn(response_context, turn_context)
+            allow_inline_ui = response_policy.permits("ui_view")
             if canonical_output is not None and stream_error is None and not cancelled:
                 from openagent_core.contracts import ResourceRef, require_authorized
                 from openagent_core.workspace_administration import SessionInspection
@@ -2171,7 +2175,7 @@ class StreamTurnRunner:
                 # refs; reparsing clean text here would erase every attachment.
                 frame = await SessionInspection(artifact_db, runtime.services.authorizer)._public_output_frame(
                     context, session_id, canonical_output, response_policy=response_policy,
-                    include_view_candidates=turn_context.supports_client_capability("inline_ui"))
+                    include_view_candidates=allow_inline_ui)
                 await can_publish_canonical()
                 clean = frame["text"]
                 att_list = frame["attachments"]
@@ -2181,7 +2185,7 @@ class StreamTurnRunner:
             else:
                 parsed_content = parse_response_content(
                     full_text,
-                    allow_inline_ui=turn_context.supports_client_capability("inline_ui"),
+                    allow_inline_ui=allow_inline_ui,
                     allow_blocks=True, policy=response_policy,
                 )
                 clean = parsed_content.text

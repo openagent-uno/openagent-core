@@ -38,7 +38,9 @@ from .sessions import MongoSessions
 
 logger = logging.getLogger(__name__)
 ACTIVE = ("queued", "running")
-BSON_OBJECT_TOO_LARGE = 10334
+# The server can reject either the BSON payload or the resulting
+# document after an update. Both are definitive size failures.
+BSON_SIZE_FAILURES = frozenset({10334, 17419})
 
 
 def _record(row):
@@ -942,7 +944,7 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
             OperationFailure,
             OverflowError,
         ) as rejected:
-            if isinstance(rejected, OperationFailure) and rejected.code != BSON_OBJECT_TOO_LARGE:
+            if isinstance(rejected, OperationFailure) and rejected.code not in BSON_SIZE_FAILURES:
                 raise
 
             # The tool may already have acted. Settle the exact existing

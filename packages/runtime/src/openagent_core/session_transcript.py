@@ -92,6 +92,12 @@ async def runtime_journal_run(row, events, canonical_messages):
                 credit_text = payload.get('result_attribution')
                 if not had_deltas and isinstance(payload.get('text'), str) and payload['text']:
                     messages.append({'role': 'assistant', 'content': payload['text']})
+                elif messages[-1]['role'] != 'assistant' and isinstance(payload.get('parts'), list) and any(
+                        isinstance(p, dict) and p.get('kind') in ('attachment', 'ui_block')
+                        for p in payload['parts'][:512]):
+                    # No prose delta is emitted for a block or file. Reserve a
+                    # slot after the last tool; expansion skips it if revoked.
+                    messages.append({'role': 'assistant', 'content': ''})
         if not isinstance(info, dict) or not info.get('tool_name') or not info.get('tool_call_id'):
             continue
         call = str(info['tool_call_id'])
@@ -134,6 +140,43 @@ async def runtime_journal_run(row, events, canonical_messages):
     if isinstance(model, str) and model.strip():
         run['model'] = model.strip()
     return run
+
+
+def journal_final_parts(parts, messages, terminal_text):
+    """Match the last streamed segment before the reader downgrades any blocks.
+
+    Deltas omit carriers. A terminal frame can contain the last answer alone
+    or repeat earlier prose around tools. Remove only the exact echoed prefix
+    and leave the ordering of display parts and file references intact.
+    """
+    deltas = [m["content"] for m in messages if isinstance(m, dict)
+              and m.get("role") == "assistant" and isinstance(m.get("content"), str)
+              and not m.get("from_history") and not m.get("tool_calls")]
+    if not deltas:
+        return parts
+    parts = [part for part in parts[:512] if isinstance(part, dict)]
+    prose = "".join(p["text"] for p in parts if p.get("kind") == "text" and isinstance(p.get("text"), str))
+    last = deltas[-1]
+    if prose.strip() == last.strip() or (isinstance(terminal_text, str) and terminal_text.strip() == last.strip()):
+        return parts
+    prefix = "".join(deltas[:-1])
+    if prefix and prose.strip() == (prefix + last).strip():
+        remaining = len(prose) - len(prose.lstrip()) + len(prefix.lstrip())
+        result = []
+        for part in parts:
+            if remaining and part.get("kind") == "text" and isinstance(part.get("text"), str):
+                value = part["text"]
+                if len(value) <= remaining:
+                    remaining -= len(value)
+                    continue
+                part = {"kind": "text", "text": value[remaining:]}
+                remaining = 0
+            result.append(part)
+        return result
+    # Unrelated aggregate prose must not replace the last streamed answer.
+    return ([{"kind": "text", "text": last}] if last else []) + [
+        p for p in parts if p.get("kind") in ("attachment", "ui_block")
+    ]
 
 
 def _build_run_tool_index(

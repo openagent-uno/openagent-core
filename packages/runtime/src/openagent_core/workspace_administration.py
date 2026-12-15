@@ -182,7 +182,7 @@ class SessionInspection:
         return result
 
     async def _public_output_frame(self, context, session_id, frame, *, run_status=None,
-                                   response_policy=None, include_view_candidates=False):
+                                   response_policy=None, include_view_candidates=False, journal_messages=None):
         from .responses import ResponsePolicy, validate_block
         response_policy = response_policy or ResponsePolicy.for_turn(context)
         if not isinstance(frame,dict) or frame.get("kind") != "done":
@@ -193,13 +193,17 @@ class SessionInspection:
         if not isinstance(parts,list):
             parsed = parse_response_content(frame.get("text", ""),allow_inline_ui=False)
             parts = list(parsed.parts)
+        if journal_messages:
+            from .session_transcript import journal_final_parts
+            parts = journal_final_parts(parts, journal_messages, frame.get("text"))
         public = []
         for part in parts[:512]:
             if not isinstance(part,dict):
                 continue
             if part.get("kind")=="text" and isinstance(part.get("text"),str):
                 public.append({"kind":"text","text":part["text"]})
-            elif part.get("kind") == "ui_view" and include_view_candidates:
+            elif (part.get("kind") == "ui_view" and include_view_candidates
+                  and response_policy.permits("ui_view")):
                 public.append(part)  # StreamSession validates against the live connection.
             elif part.get("kind") == "ui_block":
                 block = validate_block(part.get("block"))
@@ -209,7 +213,7 @@ class SessionInspection:
                                   {"kind": "text", "text": block["fallback"]})
             elif part.get("kind")=="attachment":
                 ref=await session_output_reference(self.db,tenant_id=context.tenant_id,session_id=session_id,value=part.get("attachment"))
-                if ref is not None:
+                if ref is not None and response_policy.permits(ref.get("type", "file")):
                     public.append({"kind":"attachment","attachment":ref})
         from .stream.final_answer import reauthorize_answer
         from .contracts import TERMINAL_STATUSES
@@ -227,7 +231,7 @@ class SessionInspection:
             for value in values[:256]:
                 ref = await session_output_reference(self.db,tenant_id=context.tenant_id,
                     session_id=session_id,value=value)
-                if ref is None:
+                if ref is None or not response_policy.permits(ref.get("type", "file")):
                     unavailable = True
                 else:
                     selected.append(ref)
@@ -292,6 +296,8 @@ class SessionInspection:
         from .memory.artifacts import attachment_refs_for_messages_on_connection
         from .memory.message_parts import canonical_parts_for_messages_on_connection
         conn = await self.db._ensure_connected()
+        from .responses import ResponsePolicy, display_text, for_reader
+        policy = ResponsePolicy.for_turn(context)
         inputs, messages = {}, {}
         for run in runs:
             run_id = str(run.get("run_id") or "")
@@ -353,9 +359,11 @@ class SessionInspection:
                 parts = ordered.get(message["id"])
                 if parts is None and message["id"] not in refs:
                     continue
-                public = {"attachments": refs.get(message["id"], [])}
+                public = {"attachments": [ref for ref in refs.get(message["id"], [])
+                                          if policy.permits(ref.get("type", "file"))]}
                 if parts is not None and message["role"] in {"user", "assistant"}:
-                    public = {"text": "".join(p["text"] for p in parts if p["kind"] == "text"),
+                    parts = list(for_reader(parts, policy))
+                    public = {"text": display_text(parts),
                               "parts": parts,
                               "attachments": [p["attachment"] for p in parts if p["kind"] == "attachment"]}
                 messages[(run_id, targets[message["id"]], message["role"])] = public
@@ -367,23 +375,15 @@ class SessionInspection:
                 "AND event_type='run.stream' AND json_extract(metadata_json,'$.kind')='done' "
                 "ORDER BY sequence DESC LIMIT 1",(context.tenant_id,session_id,run_id))).fetchone()
             if terminal is not None:
-                frame = await self._public_output_frame(context,session_id,json.loads(terminal[0]))
+                frame = await self._public_output_frame(
+                    context, session_id, json.loads(terminal[0]), response_policy=policy,
+                    journal_messages=raw_messages if run.get("_journal_streamed") else None)
                 if isinstance(frame.get("parts"),list):
                     final = next((i for i in range(len(raw_messages)-1,-1,-1)
                         if isinstance(raw_messages[i],dict) and raw_messages[i].get("role")=="assistant"
                         and not raw_messages[i].get("from_history") and not raw_messages[i].get("tool_calls")),None)
                     if final is not None:
                         public = {key:frame[key] for key in ("text","parts","attachments")}
-                        if run.get('_journal_streamed'):
-                            # Journal deltas already contain the authored text
-                            # in its original tool/message order. The done frame
-                            # may repeat that entire text; attach only its fresh
-                            # CAS refs to the final segment. Any verified
-                            # source credit is already in its journal text.
-                            text = raw_messages[final].get('content') or ''
-                            public = {'text':text, 'attachments':frame['attachments'],
-                                      'parts':([{'kind':'text','text':text}] if text else []) +
-                                      [p for p in frame['parts'] if p['kind']=='attachment']}
                         messages[(run_id,final,"assistant")] = public
             for key, message_id in forkable.items():
                 messages[key] = {**messages.get(key, {}), "message_id": message_id}
@@ -642,7 +642,8 @@ class SessionInspection:
             last = None
             for row in prefix:
                 if row["id"] in parts:
-                    text = "".join(part["text"] for part in parts[row["id"]] if part["kind"] == "text")
+                    from .responses import display_text
+                    text = display_text(parts[row["id"]])
                 elif row["role"] == "user" and row["canonical_input"]:
                     text = row["text"] or ""
                 else:

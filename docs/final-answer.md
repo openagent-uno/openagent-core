@@ -204,3 +204,21 @@ and generate loops with the built-in tool, normal SQLite artifact publication,
 model-authored correction, persistent omission, configured limits,
 cancellation and scope isolation. Product/channel delivery remains a separate
 live acceptance gate.
+
+## Interactive answer parts
+
+The [response UI contract](response-ui.md) defines eight portable
+block types. Each `ui_block` is versioned and includes a readable fallback in
+the answer's text. A saved `ui_view` still references a separately authorized
+revision. Content in a block never selects a file, even when a title contains
+a file marker. For streams the parser holds partial fences until it can validate
+the terminal response. Text and speech consumers receive no raw program.
+For a rich reader preserve `parts` in order and avoid appending the same flat
+attachment list again.
+
+SQLite stores the fallback as a v1 text part and binds its typed data to the
+same message in `session_response_blocks`. The migration preserves prior ledger
+checksums. Deleting a message cascades to its block data. Missing parts may
+only be recovered from the admitted, visible successful run and its attested
+answer. A management reader uses its own current output preferences. Reading
+a result never refreshes prices or invokes its actions automatically.

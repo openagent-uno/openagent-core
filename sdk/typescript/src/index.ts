@@ -43,10 +43,21 @@ export interface RunEventPage {
   cursor: number;
   has_more: boolean;
 }
+/** Ordered, authorized output. Older servers may supply only text and attachments. */
+export type AnswerPart =
+  | { kind: "text"; text: string }
+  | { kind: "attachment"; attachment: Record<string, unknown> }
+  | { kind: "ui_view"; view_id: string; revision: number }
+  | { kind: "ui_block"; block: { version: 1; type: string; title: string; fallback: string; [key: string]: unknown } };
+export interface FinalAnswer extends Record<string, unknown> {
+  text: string;
+  parts?: AnswerPart[];
+  attachments?: Record<string, unknown>[];
+}
 export interface RunFinalAnswer {
   run_id: string;
   segment_run_id: string;
-  final_answer: Record<string, unknown> | null;
+  final_answer: FinalAnswer | null;
 }
 const terminal = new Set(["success", "failed", "cancelled", "rejected", "interrupted", "skipped", "timed_out"]);
 export class RunHTTPError extends Error {

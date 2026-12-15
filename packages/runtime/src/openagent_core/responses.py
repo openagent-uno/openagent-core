@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import datetime
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
@@ -24,9 +25,20 @@ class ResponsePolicy:
     disabled: frozenset[str] = frozenset()
 
     def permits(self, kind: str) -> bool:
-        return (kind not in self.disabled
-                and not (kind in BLOCK_TYPES and "ui" in self.disabled)
-                and not (kind == "voice" and "audio" in self.disabled))
+        if kind in {"ui_view", "inline_ui"}:
+            return self.disabled.isdisjoint({"ui", "ui_view", "inline_ui"})
+        if kind in BLOCK_TYPES or kind in {"ui", "ui_block"}:
+            return kind not in self.disabled and self.disabled.isdisjoint({"ui", "ui_block"})
+        return kind not in self.disabled and not (kind == "voice" and "audio" in self.disabled)
+
+    def permits_tool(self, name: str, metadata) -> bool:
+        """Output restrictions apply to discovery and previously issued handles."""
+        declared = metadata.get("response_kind") if isinstance(metadata, Mapping) else None
+        builtin = {"generate_image": "image", "generate_video": "video",
+                   "generate_audio": "audio", "send_file_to_user": "file",
+                   "ui_snapshot_to_chat": "ui_view"}.get(name)
+        return (not builtin or self.permits(builtin)) and (
+            not isinstance(declared, str) or self.permits(declared))
 
     @classmethod
     def for_turn(cls, context=None, turn=None):
@@ -42,9 +54,40 @@ class ResponsePolicy:
         if turn:
             disabled.update(k[17:] for k, v in turn.client_capabilities
                             if k.startswith("response.disable.") and v is True)
-        if not enabled or getattr(context, "deferred", False) or getattr(context, "parent_run_id", None):
+        # Legacy revision references and portable blocks are independently
+        # negotiated. An explicit global denial overrides both capabilities.
+        if not enabled:
+            disabled.add("ui_block")
+        # A history reader has no live turn. Keep previously verified revisions
+        # unless the reader opts out. A run still needs a live inline surface.
+        from .administration import ManagementContext
+        inline = (isinstance(context, ManagementContext) if turn is None else
+                  turn.supports_client_capability("inline_ui"))
+        if not inline:
+            disabled.add("ui_view")
+        if getattr(context, "deferred", False) or getattr(context, "parent_run_id", None):
             disabled.add("ui")
         return cls(frozenset(disabled))
+
+
+def display_text(parts):
+    return "".join(
+        part["text"] if part["kind"] == "text" else part["block"]["fallback"]
+        for part in parts if part["kind"] in ("text", "ui_block")
+    )
+
+
+def for_reader(parts, policy):
+    """An existing message may be opened on a less capable destination."""
+    for part in parts:
+        if part["kind"] == "ui_view" and not policy.permits("ui_view"):
+            continue
+        if part["kind"] == "ui_block":
+            safe = validate_block(part["block"], policy)
+            yield ({"kind": "ui_block", "block": safe} if safe else
+                   {"kind": "text", "text": part["block"]["fallback"]})
+        elif part["kind"] != "attachment" or policy.permits(part["attachment"].get("type", "file")):
+            yield part
 
 
 def response_instructions(policy: ResponsePolicy = ResponsePolicy()) -> str:
@@ -64,6 +107,12 @@ def _label(value, limit=1024):
     return isinstance(value, str) and bool(value.strip()) and len(value) <= limit and "\x00" not in value
 
 
+def _fallback(value):
+    if _label(value, 2048) and all(c.isprintable() or c in "\r\n\t" for c in value):
+        return value
+    return ""
+
+
 def validate_block(value, policy: ResponsePolicy = ResponsePolicy()) -> dict | None:
     """Only copy typed display fields. No tool handles, URLs or raw HTML."""
     if not isinstance(value, Mapping) or type(value.get("version")) is not int or value["version"] != 1:
@@ -71,12 +120,24 @@ def validate_block(value, policy: ResponsePolicy = ResponsePolicy()) -> dict | N
     kind = value.get("type")
     if not isinstance(kind, str) or kind not in BLOCK_TYPES or not policy.permits(kind):
         return None
-    if not _label(value.get("title"), 160) or not _label(value.get("fallback"), 2048):
+    if not _label(value.get("title"), 160) or not _fallback(value.get("fallback")):
         return None
     out = {k: value[k] for k in ("version", "type", "title", "fallback")}
     for key in ("ask", "label"):
         if _label(value.get(key)):
             out[key] = value[key]
+    # A timestamp is descriptive evidence, never a freshness guarantee.
+    # Requesting an update is an explicit follow-up, not a tool grant.
+    checked = value.get("checkedAt")
+    if _label(checked, 20) and len(checked) == 20:
+        try:
+            instant = datetime.strptime(checked, "%Y-%m-%dT%H:%M:%SZ")
+            if instant.strftime("%Y-%m-%dT%H:%M:%SZ") == checked:
+                out["checkedAt"] = checked
+        except ValueError:
+            pass
+    if _label(value.get("refreshAsk")):
+        out["refreshAsk"] = value["refreshAsk"]
     if value.get("style") in ("line", "bar"):
         out["style"] = value["style"]
     if kind in ("form", "mini_app"):
@@ -116,6 +177,8 @@ def validate_block(value, policy: ResponsePolicy = ResponsePolicy()) -> dict | N
             if ("imageId" in safe and (not policy.permits("image")
                     or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", safe["imageId"]))):
                 del safe["imageId"]
+            if _label(item.get("color"), 7) and re.fullmatch(r"#[0-9A-Fa-f]{6}", item["color"]):
+                safe["color"] = item["color"]
             if _number(item.get("value")):
                 safe["value"] = item["value"]
             if kind == "chart" and "value" not in safe:
@@ -139,9 +202,6 @@ def read_block(raw: str, policy: ResponsePolicy):
         value = json.loads(raw)
         if not isinstance(value, dict):
             return None, ""
-        fallback = value.get("fallback")
-        if not _label(fallback, 2048) or not fallback.isprintable():
-            fallback = ""
-        return validate_block(value, policy), fallback
+        return validate_block(value, policy), _fallback(value.get("fallback"))
     except (ValueError, RecursionError, UnicodeError):
         return None, ""

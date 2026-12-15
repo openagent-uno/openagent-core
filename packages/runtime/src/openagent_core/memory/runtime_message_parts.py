@@ -24,6 +24,7 @@ def _admitted_parts(row, max_parts):
         return []
     selected = None
     parts = None
+    selected_blocks = []
     if row["role"] == "user":
         refs = source
     elif (isinstance(source, dict) and source.get("kind") == "done" and not source.get("errored")
@@ -38,11 +39,22 @@ def _admitted_parts(row, max_parts):
                 return []
             selected = {ref["artifact_id"] for ref in final["attachments"][:max_parts]
                         if isinstance(ref, dict) and canonical_artifact_id(ref.get("artifact_id"))}
-            if not selected:
+            # Only the terminal, attested answer can publish interactive data.
+            authored = final.get("parts")
+            if (final.get("text") == text and isinstance(authored, list)
+                    and len(authored) <= max_parts):
+                from openagent_core.responses import validate_block
+                selected_blocks = [safe for p in authored if isinstance(p, dict)
+                                   and p.get("kind") == "ui_block"
+                                   and (safe := validate_block(p.get("block"))) is not None]
+                if selected_blocks:
+                    parts = authored
+            if not selected and not selected_blocks:
                 return []
             if refs is None:
                 refs = final["attachments"]
-        parts = source.get("parts")
+        if parts is None:
+            parts = source.get("parts")
         if parts is not None and (not isinstance(parts, list) or len(parts) > max_parts):
             return []
     else:
@@ -62,6 +74,11 @@ def _admitted_parts(row, max_parts):
             if not isinstance(segment, str):
                 return []
             public.append({"kind": "text", "text": segment})
+        elif part.get("kind") == "ui_block" and selected_blocks:
+            safe = validate_block(part.get("block"))
+            if not safe:
+                return []
+            public.append({"kind": "ui_block", "block": safe})
         elif part.get("kind") == "attachment" and isinstance(part.get("attachment"), dict):
             ref = part["attachment"]
             aid = ref.get("artifact_id")
@@ -69,7 +86,8 @@ def _admitted_parts(row, max_parts):
                 public.append({"kind": "attachment", "attachment": ref})
                 seen.add(aid)
     # Preserve order only when the visible row attests these exact segments.
-    if seen and "".join(p["text"] for p in public if p["kind"] == "text").strip() == text.strip():
+    from openagent_core.responses import display_text
+    if (seen or any(p["kind"] == "ui_block" for p in public)) and display_text(public).strip() == text.strip():
         if parse_response_content(text, allow_inline_ui=True).text == text.strip():
             return public
     return []
@@ -128,14 +146,15 @@ async def runtime_parts_for_page(conn, message_ids, access, *, max_parts):
         if row["resource_id"] not in sessions:
             continue
         sequence = _admitted_parts(row, max_parts)
+        if sequence:
+            parts[row["id"]] = sequence
         for position, part in enumerate(sequence):
             if part["kind"] == "attachment":
                 ref = part["attachment"]
                 wanted.append([row["id"], position, row["resource_id"], row["role"],
                                ref["artifact_id"], ref.get("artifact_link_id"), row["created_at_ms"]])
-                parts[row["id"]] = sequence
     if not wanted:
-        return {}
+        return parts
 
     # A journal reference is a lookup hint. Select one still-linked object in
     # the exact session and use only its currently authorized local display name.
@@ -164,6 +183,6 @@ async def runtime_parts_for_page(conn, message_ids, access, *, max_parts):
                 filename=safe_attachment_filename(filename),
                 kind=attachment_kind(link["mime"], link["kind"]), link_id=link["link_id"]))
             current[link["message"], link["position"]] = {"kind": "attachment", "attachment": ref}
-    return {mid: [part if part["kind"] == "text" else current[mid, pos]
-                  for pos, part in enumerate(sequence) if part["kind"] == "text" or (mid, pos) in current]
+    return {mid: [part if part["kind"] != "attachment" else current[mid, pos]
+                  for pos, part in enumerate(sequence) if part["kind"] != "attachment" or (mid, pos) in current]
             for mid, sequence in parts.items()}

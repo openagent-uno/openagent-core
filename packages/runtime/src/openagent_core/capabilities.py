@@ -448,6 +448,8 @@ class CapabilityCatalog:
     async def discover(self, context: ExecutionContext, *, source_id: str | None = None) -> tuple[ToolDescriptor, ...]:
         """Discover current tools, optionally limiting discovery to one host-selected source."""
         result: list[ToolDescriptor] = []
+        from .responses import ResponsePolicy
+        policy = ResponsePolicy.for_turn(context)
         context_fingerprint = None
         for registration in self._registrations_for_context(context):
             if source_id is not None and registration.source_id != source_id:
@@ -460,7 +462,8 @@ class CapabilityCatalog:
                 continue
             seen: set[str] = set()
             for definition in definitions:
-                if not tool_visible(definition.metadata, "model"):
+                if (not tool_visible(definition.metadata, "model")
+                        or not policy.permits_tool(definition.name, definition.metadata)):
                     continue
                 definition = replace(definition, effects=definition.effects & (registration.trusted_effects.get(definition.name, frozenset()) if isinstance(registration.trusted_effects, Mapping) else registration.trusted_effects))
                 if definition.name in seen:
@@ -542,6 +545,9 @@ class CapabilityCatalog:
         if binding is None:
             raise await self.reference_failure(tool_ref, context)
         registration, definition = binding
+        from .responses import ResponsePolicy
+        if not ResponsePolicy.for_turn(context).permits_tool(definition.name, definition.metadata):
+            raise CapabilityUnavailable("This response format is disabled for the destination")
         if self.network_denied(registration):
             raise NetworkEgressDenied("The host's network policy excludes this capability's egress")
         if not self._available(registration, context):
@@ -720,6 +726,9 @@ class CapabilityCatalog:
         if binding is None:
             raise await self.reference_failure(tool_ref, context, call_id=call_id)
         registration, definition = binding
+        from .responses import ResponsePolicy
+        if not ResponsePolicy.for_turn(context).permits_tool(definition.name, definition.metadata):
+            raise CapabilityUnavailable("This response format is disabled for the destination")
         if self.network_denied(registration):
             raise NetworkEgressDenied("The host's network policy excludes this capability's egress")
         if not self._available(registration, context):

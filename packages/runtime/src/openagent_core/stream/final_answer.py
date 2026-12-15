@@ -37,7 +37,8 @@ def project_final_answer(answer, *, parts=(), attachments=(), attachment_binding
     """
     if not isinstance(answer, dict) or not isinstance(answer.get("text"), str):
         return None
-    policy = policy or ResponsePolicy(frozenset({"ui"}))
+    # Older callers already supplied verified views before portable blocks existed.
+    policy = policy or ResponsePolicy(frozenset({"ui_block"}))
     parsed = parse_response_content(answer["text"], allow_inline_ui=bool(verified_views),
                                     allow_blocks=True, policy=policy)
     result, refs = [], []
@@ -85,7 +86,7 @@ def reauthorize_answer(answer, selected, *, unavailable, policy, verified_views=
             if ref and ref not in refs:
                 result.append({"kind": kind, "attachment": ref})
                 refs.append(ref)
-        elif kind == "ui_view" and part in verified_views:
+        elif kind == "ui_view" and policy.permits("ui_view") and part in verified_views:
             result.append(part)
         elif kind == "ui_block":
             block = validate_block(part.get("block"))

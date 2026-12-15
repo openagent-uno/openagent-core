@@ -111,6 +111,29 @@ class HeadlessMessageParts(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue((await projection_coverage_async(conn))["complete"])
 
+    async def test_interactive_reply_reopens_and_old_readers_get_plain_text(self):
+        db, conn = await self.open()
+        await self.project(db, conn, "session", 1)
+        parts = [{"kind": "text", "text": "Answer "}, {"kind": "ui_block", "block": {
+            "version": 1, "type": "places", "fallback": "1", "title": "Places",
+            "items": [{"title": "Example", "lat": 10, "lon": 20}],
+        }}]
+        mid = await persist_parts_for_latest_message(db, "session", role="assistant", parts=parts)
+        self.assertIsNotNone(mid)
+        self.assertEqual(mid, await persist_parts_for_latest_message(
+            db, "session", role="assistant", parts=parts))
+        tenant = (await self.rows(conn, "SELECT tenant_id FROM session_messages WHERE id=?", (mid,)))[0][0]
+        principal = "user:reader"
+        access = AccessContext(tenant, principal, "user", "reader", "device", frozenset({principal}), frozenset())
+        await db.close()
+        _, conn = await self.open()
+        self.assertEqual(await canonical_parts_for_messages_on_connection(
+            conn, [mid], access=access), {mid: parts})
+        self.assertEqual(await self.rows(conn, "SELECT text_content FROM session_message_parts "
+                                        "WHERE message_id=? ORDER BY ordinal", (mid,)), [("Answer ",), ("1",)])
+        await conn.execute("DELETE FROM session_messages WHERE id=?", (mid,))
+        self.assertEqual(await self.rows(conn, "SELECT * FROM session_response_blocks"), [])
+
     async def test_text_round_trip_and_later_view_module_install(self):
         db, conn = await self.open()
         await self.project(db, conn, "session", 1)

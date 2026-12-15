@@ -17,6 +17,8 @@ from uuid import uuid4
 
 import aiosqlite
 
+from ..responses import MAX_BLOCKS, validate_block
+
 
 MAX_MESSAGE_PARTS = 512
 MAX_TEXT_PART_BYTES = 2 * 1024 * 1024
@@ -323,6 +325,7 @@ async def persist_parts_for_latest_message(
         if dedicated:
             await conn.execute("BEGIN IMMEDIATE")
         rows: list[tuple[str, str | None, str | None, str | None, int | None]] = []
+        blocks = {}
         attachment_ordinal = 0
         try:
             views_enabled = (
@@ -355,6 +358,11 @@ async def persist_parts_for_latest_message(
                         if len(value.encode("utf-8")) > MAX_TEXT_PART_BYTES:
                             raise MessagePartsError("message text part is too large")
                         requested.append(("text", value, None, None, None))
+                    elif kind == "ui_block" and role == "assistant":
+                        block = validate_block(raw.get("block"))
+                        if block and len(blocks) < MAX_BLOCKS:
+                            blocks[len(requested)] = block
+                            requested.append(("text", block["fallback"], None, None, None))
                     elif kind == "attachment":
                         attachment = raw.get("attachment")
                         if not isinstance(attachment, Mapping):
@@ -392,7 +400,13 @@ async def persist_parts_for_latest_message(
                     )
                     for row in existing_rows
                 ]
-                if requested != existing:
+                stored_blocks = {}
+                if role == "assistant" and await _has_blocks(conn):
+                    stored_blocks = {row[0]: json.loads(row[1]) for row in await (await conn.execute(
+                        "SELECT p.ordinal, b.block_json FROM session_message_parts p "
+                        "JOIN session_response_blocks b ON b.part_id=p.id WHERE p.message_id=?",
+                        (message_id,))).fetchall()}
+                if requested != existing or blocks != stored_blocks:
                     raise MessagePartsError(
                         "canonical message parts conflict with immutable history"
                     )
@@ -408,6 +422,12 @@ async def persist_parts_for_latest_message(
                     if len(value.encode("utf-8")) > MAX_TEXT_PART_BYTES:
                         raise MessagePartsError("message text part is too large")
                     rows.append(("text", value, None, None, None))
+                    continue
+                if kind == "ui_block" and role == "assistant":
+                    block = validate_block(raw.get("block"))
+                    if block and len(blocks) < MAX_BLOCKS:
+                        blocks[len(rows)] = block
+                        rows.append(("text", block["fallback"], None, None, None))
                     continue
                 if kind == "attachment":
                     attachment = raw.get("attachment")
@@ -445,13 +465,14 @@ async def persist_parts_for_latest_message(
 
             now_ms = int(time.time() * 1000)
             for ordinal, (kind, text, artifact_link_id, view_id, revision) in enumerate(rows):
+                part_id = f"mpart_{uuid4().hex}"
                 await conn.execute(
                     "INSERT INTO session_message_parts "
                     "(id, tenant_id, session_id, message_id, ordinal, kind, text_content, "
                     "artifact_link_id, ui_view_id, ui_revision, created_at_ms) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
-                        f"mpart_{uuid4().hex}",
+                        part_id,
                         tenant_id,
                         session_id,
                         message_id,
@@ -464,11 +485,23 @@ async def persist_parts_for_latest_message(
                         now_ms,
                     ),
                 )
+                if ordinal in blocks:
+                    await conn.execute(
+                        "INSERT INTO session_response_blocks(part_id, session_id, message_id, block_json) "
+                        "VALUES (?,?,?,?)",
+                        (part_id, session_id, message_id, json.dumps(blocks[ordinal], ensure_ascii=False)),
+                    )
             await conn.commit()
             return message_id
         except Exception:
             await conn.rollback()
             raise
+
+
+async def _has_blocks(conn):
+    return await (await conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_response_blocks'"
+    )).fetchone() is not None
 
 
 async def canonical_parts_for_messages_on_connection(
@@ -488,6 +521,10 @@ async def canonical_parts_for_messages_on_connection(
     # View ACLs are never inferred from session authority. A missing optional
     # catalog also must not prevent loading ordinary text and artifacts.
     views_enabled = access is not None and await _view_catalog_available(conn)
+    rich = access is not None and await _has_blocks(conn)
+    block_column = "b.block_json" if rich else "NULL AS block_json"
+    block_join = ("LEFT JOIN session_response_blocks b ON b.part_id=p.id "
+                  "AND b.session_id=p.session_id AND b.message_id=p.message_id ") if rich else ""
     view_columns = (
         "v.owner_principal_id AS view_owner_principal_id, v.owner_handle_snapshot AS view_owner_handle_snapshot, "
         "v.visibility AS view_visibility, v.acl_version AS view_acl_version, v.title AS view_title, "
@@ -504,11 +541,11 @@ async def canonical_parts_for_messages_on_connection(
                 "a.id AS artifact_id, a.kind AS artifact_kind, a.mime, "
                 "a.original_filename, a.sha256, a.size_bytes, a.storage_state, "
                 "a.deleted_at_ms AS artifact_deleted_at, "
-                f"{view_columns}"
+                f"{block_column}, {view_columns}"
                 "FROM session_message_parts p "
                 "LEFT JOIN artifact_links l ON l.id=p.artifact_link_id "
                 "LEFT JOIN artifacts a ON a.id=l.artifact_id AND a.tenant_id=l.tenant_id "
-                f"{view_join}"
+                f"{block_join}{view_join}"
                 f"WHERE p.message_id IN ({placeholders}) "
                 "ORDER BY p.message_id, p.ordinal",
                 tuple(chunk),
@@ -518,6 +555,14 @@ async def canonical_parts_for_messages_on_connection(
             message_id = str(row["message_id"])
             kind = str(row["kind"])
             if kind == "text":
+                if row["block_json"]:
+                    try:
+                        block = validate_block(json.loads(row["block_json"]))
+                    except (ValueError, RecursionError):
+                        block = None
+                    if block and block["fallback"] == row["text_content"]:
+                        output.setdefault(message_id, []).append({"kind": "ui_block", "block": block})
+                        continue
                 output.setdefault(message_id, []).append(
                     {"kind": "text", "text": str(row["text_content"] or "")}
                 )

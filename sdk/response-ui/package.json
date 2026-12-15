@@ -1,0 +1,51 @@
+{
+  "name": "@openagent/response-ui",
+  "version": "0.1.2",
+  "description": "Typed interactive response blocks for chat hosts",
+  "type": "module",
+  "files": [
+    "dist",
+    "*.d.ts",
+    "native.js"
+  ],
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./dom": {
+      "types": "./dom.d.ts",
+      "default": "./dist/dom.js"
+    },
+    "./native": {
+      "types": "./native.d.ts",
+      "browser": "./dist/web.js",
+      "react-native": "./native.js",
+      "default": "./dist/web.js"
+    },
+    "./browser": "./dist/browser.js"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "react": ">=18",
+    "react-native-webview": ">=13"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-native-webview": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "acorn": "8.15.0",
+    "maplibre-gl": "5.13.0",
+    "playwright-core": "1.57.0"
+  }
+}

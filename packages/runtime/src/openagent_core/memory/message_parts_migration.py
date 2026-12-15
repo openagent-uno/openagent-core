@@ -131,6 +131,22 @@ async def _verify(conn: Any) -> None:
 async def ensure_message_parts_storage(conn: Any, *, app_version: str) -> bool:
     """Install or verify message parts and reconcile the optional view catalog."""
 
+    # Keep the shipped v1 migration byte-identical. Each card augments a text
+    # fallback so a previous reader still sees a useful message after rollback.
+    # Bind to the message, since optional dashboard installation may rebuild
+    # session_message_parts while preserving its primary keys.
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS session_response_blocks (
+            part_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            block_json TEXT NOT NULL CHECK(length(CAST(block_json AS BLOB)) <= 32768),
+            FOREIGN KEY (message_id, session_id)
+                REFERENCES session_messages(id, session_id) ON DELETE CASCADE
+        ) STRICT
+    """)
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_response_blocks_message "
+                       "ON session_response_blocks(message_id)")
     checksum = migration_checksum()
     existing = await (
         await conn.execute(

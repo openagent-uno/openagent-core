@@ -103,3 +103,24 @@ test('requirements discovery binds identity and explicit revision; uncertain pos
         expected_segment_run_id:'segment-a',requirements_revision:'review-b'}]]);
   }finally{await new Promise(resolve=>server.close(resolve));}
 });
+
+test('final answer uses the origin and preserves the authorized completion segment and order', async () => {
+  const attachment = {artifact_id: 'document', type: 'file'};
+  const block = {version: 1, type: 'list', title: 'Summary', fallback: 'First', items: [{title: 'First'}]};
+  const result = {run_id: 'origin', segment_run_id: 'resumed', final_answer: {
+    text: 'Results: First', attachments: [attachment],
+    parts: [{kind: 'text', text: 'Results: '}, {kind: 'ui_block', block}, {kind: 'attachment', attachment}],
+  }};
+  const server = createServer((req, res) => {
+    if (req.method !== 'GET' || req.url !== '/api/v1/runs/origin/final-answer') res.statusCode = 404;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(result));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const client = new RunClient('http://127.0.0.1:' + server.address().port, () => ({}));
+    assert.deepEqual(await client.finalAnswer('origin'), result);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

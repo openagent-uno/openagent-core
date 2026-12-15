@@ -23,6 +23,31 @@ class ResponseUITests(unittest.TestCase):
         self.assertEqual([p["kind"] for p in answer["parts"]], ["text", "attachment", "text"])
         self.assertEqual(answer["parts"][-1]["text"], "betweenlast")
 
+    def test_multiline_text_alternative_survives_downgrade_and_replay(self):
+        from openagent_core.responses import ResponsePolicy, read_block
+        from openagent_core.stream.final_answer import reauthorize_answer
+        fallback = "Park\nLake\t5 km"
+        block = dict(BLOCK, fallback=fallback)
+        message = {"text": fenced(block)}
+        rich = project_final_answer(message, policy=ResponsePolicy())
+        self.assertEqual(rich["parts"], [{"kind": "ui_block", "block": block}])
+        self.assertEqual(rich["text"], fallback)
+        plain = project_final_answer(message)
+        self.assertEqual(plain["parts"], [{"kind": "text", "text": fallback}])
+        replay = reauthorize_answer(rich, [], unavailable=False, policy=ResponsePolicy.for_turn())
+        self.assertEqual(replay["parts"], plain["parts"])
+        bad = json.dumps(dict(block, fallback="unsafe\x01"))
+        self.assertEqual(read_block(bad, ResponsePolicy()), (None, ""))
+
+    def test_snapshot_fields_are_optional_and_never_tool_grants(self):
+        from openagent_core.responses import validate_block
+        block = dict(BLOCK, checkedAt="2026-06-01T13:31:15Z", refreshAsk="Check again",
+                     items=[dict(BLOCK["items"][0], color="#467F9A")])
+        self.assertEqual(validate_block(block), block)
+        invalid = dict(BLOCK, checkedAt="2026-02-31T12:00:00Z", refreshAsk={"tool": "x"},
+                       items=[dict(BLOCK["items"][0], color="url(x)")])
+        self.assertEqual(validate_block(invalid), BLOCK)
+
     def test_discovery(self):
         group, = group_sources([SimpleNamespace(source_id="media-gen", name="generate_image")])
         self.assertNotIn("audio", group["description"])
@@ -65,3 +90,45 @@ class ResponseUITests(unittest.TestCase):
         self.assertEqual(project_final_answer(answer)["parts"], [{"kind":"text","text":"ok"}])
         self.assertEqual(project_final_answer(answer, verified_views=[ref])["parts"], [ref,{"kind":"text","text":"ok"}])
 
+
+class ResponseRecovery(unittest.IsolatedAsyncioTestCase):
+    def test_recover_attested_answer_only(self):
+        from openagent_core.memory.runtime_message_parts import _admitted_parts
+        parts = [{"kind": "ui_block", "block": BLOCK}]
+        answer = {"text": "Park", "parts": parts, "attachments": []}
+        frame = dict(answer, kind="done", final_answer=answer)
+        row = {"role": "assistant", "text": "Park", "source": json.dumps(frame)}
+        self.assertEqual(_admitted_parts(row, 512), parts)
+        del frame["final_answer"]
+        self.assertEqual(_admitted_parts(dict(row, source=json.dumps(frame)), 512), [])
+
+    async def test_restricted_reader_and_previous_tool_handle(self):
+        from dataclasses import replace
+        from openagent_core.administration import ManagementContext
+        from openagent_core.capabilities import CapabilityCatalog, ToolDefinition, CapabilityUnavailable
+        from openagent_core.contracts import PrincipalRef, ExecutionContext
+        from openagent_core.responses import for_reader, ResponsePolicy
+
+        class Host:
+            async def authorize(self, *args, **kwargs):
+                return True
+            async def discover(self, context):
+                return (ToolDefinition("generate_image", "Draw", {}),)
+            async def call_tool(self, *args, **kwargs):
+                raise AssertionError("restricted generation was executed")
+
+        host = Host()
+        principal = PrincipalRef("test", "tenant", "reader")
+        ctx = ExecutionContext(principal, principal, principal, "session", "agent", (principal,))
+        catalog = CapabilityCatalog(host)
+        catalog.register("draw", host, host, target_label="Draw")
+        descriptor, = await catalog.discover(ctx)
+        limited = replace(ctx, scopes=("response.disable.image",))
+        self.assertFalse(await catalog.discover(limited))
+        with self.assertRaises(CapabilityUnavailable):
+            await catalog.call_tool(descriptor.tool_ref, {}, limited)
+        parts = [{"kind":"ui_block","block":BLOCK}]
+        reader = ManagementContext(principal, "agent", scopes=("response.ui",))
+        self.assertEqual(list(for_reader(parts,ResponsePolicy.for_turn(reader))), parts)
+        older = replace(reader, scopes=())
+        self.assertEqual(list(for_reader(parts,ResponsePolicy.for_turn(older))), [{"kind":"text","text":"Park"}])

@@ -205,8 +205,8 @@ class AgentExecutor:
                     ingress = current_ingress_identity()
                     turn = getattr(ingress, "turn_context", None)
                     policy = ResponsePolicy.for_turn(context, turn)
-                    parsed = parse_response_content(final_text, allow_inline_ui=bool(
-                        turn and turn.supports_client_capability("inline_ui")), allow_blocks=True, policy=policy)
+                    parsed = parse_response_content(final_text, allow_inline_ui=policy.permits("ui_view"),
+                                                    allow_blocks=True, policy=policy)
                     if is_document_dream(context):
                         from .stream.final_answer import canonical_final_answer
                         attributions = await run_result_attributions(runtime, context, request.run_id)
