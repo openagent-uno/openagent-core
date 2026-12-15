@@ -208,7 +208,8 @@ _FUNCTION_WORDS = frozenset("""
 """.split())
 
 
-def recall_terms(query: str) -> list[str]:
+def recall_terms(query: str, limit: int = 12) -> list[str]:
+    """Return up to ``limit`` distinct query words, alternating between both ends."""
     # Bound work even for an unstructured prompt. Questions on either end
     # remain eligible when the host has no dedicated query selector.
     sample = query if len(query) <= 8192 else query[:4096] + " " + query[-4096:]
@@ -220,8 +221,8 @@ def recall_terms(query: str) -> list[str]:
     terms = []
     for left, right in zip(words, reversed(words)):
         for term in (left, right):
-            if term not in terms and len(terms) < 12:
+            if term not in terms and len(terms) < limit:
                 terms.append(term)
-        if len(terms) == 12:
+        if len(terms) == limit:
             break
     return terms

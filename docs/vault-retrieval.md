@@ -38,6 +38,14 @@ combined excerpts. Keep the path, revision and block identity with derived
 output. Recheck publication authority immediately before dispatching output,
 including after retries.
 
+The returned list also carries `hits.diagnostics`, a `RecallDiagnostics`
+value. `passages`, `embedded` and `unembedded` count the authorized passages
+of this recall and those with and without a vector for the configured
+embedding key; they are `None` without an embedder or with a document adapter
+that has no semantic index. `query_embedded` tells whether the provider was
+asked for a query vector, and `lexical` and `semantic` count each channel's
+candidates before fusion. The diagnostics contain no passage text.
+
 Use a second resolver narrowed to mandatory blocks with
 `await reader.read_blocks(context)` to load all their complete texts regardless
 of query similarity. Results include `text` in place of `excerpt` and `score`.
@@ -94,18 +102,28 @@ inference. The database connection is released during provider calls.
 
 Full-text search and cosine similarity produce independent candidate lists.
 Full-text search drops function words and conversational glue in English,
-Italian, Spanish, French, German and Portuguese, keeps up to twelve terms from
-both ends of the query, and matches passages containing any of them. Words
-that are also common content words, numbers or acronyms in one of these
-languages, such as `son`, `plus`, `die`, `mes`, `sim` or `eu`, remain terms.
+Italian, Spanish, French, German and Portuguese. Words that are also common
+content words, numbers or acronyms in one of these languages, such as `son`,
+`plus`, `die`, `mes`, `sim` or `eu`, remain terms. It takes up to 64 distinct
+remaining words, alternating between both ends of the query, and keeps only
+those that occur in at least one passage authorized for this recall. The first
+24 of them in that order are the query, and passages containing any of them
+match. A word that matches no authorized passage cannot score, so it never
+takes a place from one that does, and words found only in other tenants,
+documents outside the grants or ungranted blocks do not count. PostgreSQL
+selects the terms in the ranking statement itself; SQLite selects them in a
+preceding statement over the same grants.
 Matches are ranked with Okapi BM25 (k1 1.2, b 0.75) and corpus statistics:
 SQLite through FTS5 over its whole index, PostgreSQL in SQL over all
 authorized passages. Rarer terms weigh more, repeated terms saturate, and
 long passages are discounted relative to the average passage, so a short
 exact passage outranks a long repetitive one.
-The query is embedded once. PostgreSQL uses pgvector's exact cosine operator
-when the extension is installed and accessible. Vectors use portable real
-arrays so hosts can enable the extension later. Without the extension, small
+The query is embedded once, and only when at least one authorized passage has
+a vector for the configured embedding key. Otherwise the provider is neither
+called nor awaited and the recall returns the full-text results.
+PostgreSQL uses pgvector's exact cosine operator when the extension is
+installed and accessible. Vectors use portable real arrays so hosts can
+enable the extension later. Without the extension, small
 filtered sets use exact cosine comparison up to `scan_limit` passages and
 524,288 aggregate components. Larger sets fall back to full-text ranking.
 SQLite uses the same bounded fallback. A missing vector, invalid embedding,
@@ -113,10 +131,14 @@ or provider timeout preserves lexical results. Cancellation and permission
 failures propagate. Capture provider health and retry scheduling in the host.
 
 Other document adapters retain their native single-space lexical recall and
-revision checks. Without corpus statistics, their matching passages are
-ranked by the number of distinct query terms they contain, then by the same
-BM25 formula over the passages of the recalled notes. Semantic indexing is
-available through the SQL adapter.
+revision checks. That recall considers twelve terms, so the reader queries it
+with each successive group of twelve candidate words, from both ends of the
+query inwards, reads the granted notes it returns, and stops once their
+authorized passages contain 24 candidates. Only candidates found in those
+passages are used, up to 24 in the same order. Without corpus statistics,
+matching passages are ranked by the number of distinct query terms they
+contain, then by the same BM25 formula over the passages of the recalled
+notes. Semantic indexing is available through the SQL adapter.
 
 ## Qualification
 
@@ -126,4 +148,5 @@ PostgreSQL URL to include the second backend. Exercise separate databases with
 and without pgvector. The suite uses deterministic embeddings and covers
 cross-space and cross-tenant access, block filtering, stale revisions, provider
 timeouts, bounded fallback, erasure, rebuild, transactional publication,
-lexical ranking and multilingual function words.
+lexical ranking, multilingual function words, term selection within the
+authorized passages, and skipping the query embedding without vectors.

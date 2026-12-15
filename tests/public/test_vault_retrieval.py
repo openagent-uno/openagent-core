@@ -11,7 +11,12 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from openagent_core import ExecutionContext, PrincipalRef
 from openagent_core.memory.vault.document_store import recall_terms
 from openagent_core.memory.vault.documents import RevisionConflict, SqlDocumentVault
-from openagent_core.memory.vault.retrieval import VaultRetrieval, VaultSource
+from openagent_core.memory.vault.retrieval import RecallDiagnostics, VaultRetrieval, VaultSource
+
+
+def words(prefix, count):
+    """Distinct alphabetic words that no tokenizer splits or changes."""
+    return [prefix + chr(97 + i // 26) + chr(97 + i % 26) for i in range(count)]
 
 
 class Policy:
@@ -234,6 +239,7 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancellation_and_corrupt_input_cannot_become_lexical_success(self):
         await self.add(self.actor, "a.md", "Astronomy")
+        await self.retrieval().index(self.actor)
         async def cancelled(_texts):
             raise asyncio.CancelledError
         with self.assertRaises(asyncio.CancelledError):
@@ -310,6 +316,87 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
     async def test_single_space_adapter_ranks_passages_matching_more_query_terms_first(self):
         await self.assert_cooccurring_terms_rank_first(self.single_space_retrieval())
 
+    async def assert_words_without_authorized_matches_leave_the_term_budget(self, retrieval):
+        # Thirty words at both ends of the question occur in no authorized
+        # passage. Six occur nowhere. Twenty-four, enough to fill the budget,
+        # occur in another tenant, in a note outside the grants and in an
+        # ungranted block of a granted note. The one word that matches an
+        # authorized passage sits in the middle.
+        absent, hidden = words("absent", 6), words("hidden", 24)
+        outsider = PrincipalRef("test", uuid4().hex, "viewer")
+        external = replace(self.actor, initiator=outsider, author=outsider,
+                           authority=outsider, audience=(outsider,))
+        await self.vault.write(external, "hidden.md", " ".join(hidden), expected_revision=0)
+        await self.vault.write(self.actor, "ungranted.md", " ".join(hidden), expected_revision=0)
+        await self.add(self.actor, "mixed.md", "<!-- block:open -->\nOpen text\n<!-- block:closed -->\n"
+                       + " ".join(hidden), frozenset({"open"}))
+        await self.add(self.actor, "target.md", "The heliograph signals at dawn.")
+        question = " ".join(absent[:3] + hidden[:12] + ["heliograph"] + hidden[12:] + absent[3:])
+        hits = await retrieval.recall(self.actor, question, limit=20)
+        self.assertEqual([hit["path"] for hit in hits], ["target.md"])
+        self.assertEqual(hits.diagnostics.lexical, 1)
+
+    async def test_words_without_authorized_matches_leave_the_term_budget(self):
+        await self.assert_words_without_authorized_matches_leave_the_term_budget(
+            self.retrieval(embed=None))
+
+    async def test_single_space_adapter_skips_words_without_authorized_matches(self):
+        await self.assert_words_without_authorized_matches_leave_the_term_budget(
+            self.single_space_retrieval())
+
+    async def assert_first_twenty_four_found_words_are_the_query(self, retrieval):
+        # Every glossary word occurs in an authorized passage. "heliograph"
+        # is the last word in both-ends order, so it is a query term only
+        # while at most twenty-three glossary words precede it.
+        glossary = words("gloss", 24)
+        await self.add(self.actor, "glossary.md", " ".join(glossary))
+        await self.add(self.actor, "target.md", "The heliograph signals at dawn.")
+        within = " ".join(glossary[:11] + ["heliograph"] + glossary[11:23])
+        beyond = " ".join(glossary[:12] + ["heliograph"] + glossary[12:])
+        paths = [hit["path"] for hit in await retrieval.recall(self.actor, within, limit=20)]
+        self.assertEqual(sorted(paths), ["glossary.md", "target.md"])
+        paths = [hit["path"] for hit in await retrieval.recall(self.actor, beyond, limit=20)]
+        self.assertEqual(paths, ["glossary.md"])
+
+    async def test_first_twenty_four_found_words_are_the_query(self):
+        await self.assert_first_twenty_four_found_words_are_the_query(self.retrieval(embed=None))
+
+    async def test_single_space_adapter_uses_the_first_twenty_four_found_words(self):
+        await self.assert_first_twenty_four_found_words_are_the_query(self.single_space_retrieval())
+
+    async def test_query_is_embedded_only_when_an_authorized_passage_has_a_vector(self):
+        await self.add(self.actor, "a.md", "Astronomy")
+
+        async def hangs(texts):
+            self.calls.append(texts)
+            await asyncio.sleep(30)
+
+        hits = await self.retrieval(embed=hangs, timeout=20).recall(self.actor, "astronomy")
+        self.assertEqual(self.calls, [])
+        self.assertEqual([hit["path"] for hit in hits], ["a.md"])
+        self.assertEqual(hits.diagnostics, RecallDiagnostics(
+            passages=1, embedded=0, unembedded=1, query_embedded=False, lexical=1, semantic=0))
+        self.assertEqual(await self.retrieval().index(self.actor), 1)
+        await self.add(self.actor, "b.md", "Rivers")
+        hits = await self.retrieval().recall(self.actor, "orbit")
+        self.assertEqual(self.calls[-1], ["orbit"])
+        self.assertEqual(hits.diagnostics, RecallDiagnostics(
+            passages=2, embedded=1, unembedded=1, query_embedded=True, lexical=0, semantic=1))
+        # A vector outside this recall's grants does not count.
+        self.refs.pop(0)
+        self.calls.clear()
+        hits = await self.retrieval().recall(self.actor, "rivers")
+        self.assertEqual(self.calls, [])
+        self.assertEqual([hit["path"] for hit in hits], ["b.md"])
+        self.assertEqual((hits.diagnostics.passages, hits.diagnostics.embedded), (1, 0))
+        lexical = await self.retrieval(embed=None).recall(self.actor, "rivers")
+        self.assertEqual(lexical.diagnostics, RecallDiagnostics(lexical=1))
+        portable = await self.single_space_retrieval().recall(self.actor, "rivers")
+        self.assertEqual(portable.diagnostics, RecallDiagnostics(lexical=1))
+        self.refs.clear()
+        self.assertEqual((await self.retrieval().recall(self.actor, "rivers")).diagnostics,
+                         RecallDiagnostics(passages=0, embedded=0, unembedded=0))
+
     async def test_optional_pgvector_path_and_bounded_portable_fallback(self):
         await self.add(self.actor, "guide.md", "Astronomy")
         retrieval = self.retrieval(scan_limit=0)
@@ -329,6 +416,13 @@ class PostgresPassageRetrieval(PassageRetrieval):
 
 
 class RecallTerms(unittest.TestCase):
+    def test_candidates_alternate_between_both_ends_of_the_query(self):
+        query = words("word", 80)
+        alternating = [term for pair in zip(query, reversed(query)) for term in pair]
+        self.assertEqual(recall_terms(" ".join(query)), alternating[:12])
+        self.assertEqual(recall_terms(" ".join(query), 64), alternating[:64])
+        self.assertEqual(recall_terms("orbit orbit lunar orbit", 64), ["orbit", "lunar"])
+
     def test_function_words_of_supported_languages_are_not_terms(self):
         questions = {
             "What happens if the invoice for March does not arrive?":

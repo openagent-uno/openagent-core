@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 
@@ -48,6 +48,44 @@ class VaultSource:
 
 SourceResolver = Callable[[ExecutionContext], Awaitable[Iterable[VaultSource]]]
 Embedder = Callable[[list[str]], Awaitable[Sequence[Sequence[float] | None] | None]]
+
+# Query words considered for full-text search, alternating between both ends,
+# and how many of those that occur in an authorized passage are matched.
+_CANDIDATE_TERMS = 64
+_QUERY_TERMS = 24
+# DocumentVault.recall considers at most this many terms of its query.
+_NATIVE_TERMS = 12
+
+
+@dataclass(frozen=True, slots=True)
+class RecallDiagnostics:
+    """Coverage of one recall over its authorized passages.
+
+    ``passages``, ``embedded`` and ``unembedded`` count the authorized
+    passages and those with and without a vector for the configured embedding
+    key. They are ``None`` when the recall does not measure them: without an
+    embedder, or with a document adapter that has no semantic index.
+    ``query_embedded`` reports whether the provider was asked for a query
+    vector. ``lexical`` and ``semantic`` count the candidates of each channel
+    before fusion.
+    """
+
+    passages: int | None = None
+    embedded: int | None = None
+    unembedded: int | None = None
+    query_embedded: bool = False
+    lexical: int = 0
+    semantic: int = 0
+
+
+class RecallHits(list):
+    """The ranked hits of a recall, a list of dicts, with its ``diagnostics``."""
+
+    __slots__ = ("diagnostics",)
+
+    def __init__(self, hits=(), diagnostics: RecallDiagnostics | None = None):
+        super().__init__(hits)
+        self.diagnostics = diagnostics if diagnostics is not None else RecallDiagnostics()
 
 
 def _normalize(vector):
@@ -212,8 +250,12 @@ class VaultRetrieval:
         ])
 
     async def recall(self, context: ExecutionContext, query: str, *, limit: int = 8,
-                     max_chars: int = 7000) -> list[dict]:
-        """Rank full-text and vector matches, returning scoped excerpts with revision identity."""
+                     max_chars: int = 7000) -> RecallHits:
+        """Rank full-text and vector matches, returning scoped excerpts with revision identity.
+
+        The result is a list of hits. Its ``diagnostics`` attribute reports
+        the semantic coverage of the authorized passages.
+        """
         if not isinstance(query, str) or not query.strip() or "\0" in query:
             raise ValueError("A non-empty text query is required")
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -222,22 +264,34 @@ class VaultRetrieval:
             raise ValueError("Invalid passage character budget")
         grants = await self._resolve(context)
         if not grants:
-            return []
+            return RecallHits((), RecallDiagnostics(passages=0, embedded=0, unembedded=0))
         store = self._store(context, grants)
-        terms = recall_terms(query)
+        terms = recall_terms(query, _CANDIDATE_TERMS)
         window = min(400, max(24, limit * 4))
-        if self.embed is not None and hasattr(store, "semantic"):
+        diagnostics = RecallDiagnostics()
+        embed = self.embed is not None and hasattr(store, "semantic")
+        if embed and hasattr(store, "coverage"):
+            coverage = await store.coverage(self.embedding_key)
+            diagnostics = replace(diagnostics, passages=coverage["passages"],
+                                  embedded=coverage["embedded"],
+                                  unembedded=coverage["passages"] - coverage["embedded"])
+            # Without a vector for this key no authorized passage can match
+            # the query vector, so neither call nor wait for the provider.
+            embed = coverage["embedded"] > 0
+        if embed:
             sample = query if len(query) <= 8192 else query[:4096] + " " + query[-4096:]
             lexical, (vector,) = await asyncio.gather(
-                store.lexical(terms, window), self._vectors([sample]))
+                store.lexical(terms, window, _QUERY_TERMS), self._vectors([sample]))
         else:
-            lexical, vector = await store.lexical(terms, window), None
+            lexical, vector = await store.lexical(terms, window, _QUERY_TERMS), None
         semantic = []
         if vector is not None:
             semantic = await store.semantic(self.embedding_key, vector, window,
                                             self.min_similarity, self.scan_limit)
+        diagnostics = replace(diagnostics, query_embedded=embed, lexical=len(lexical),
+                              semantic=len(semantic))
         results = _fuse((lexical, semantic), limit, max_chars)
-        return await self._finish(context, grants, store, results)
+        return RecallHits(await self._finish(context, grants, store, results), diagnostics)
 
 
 class _PortableReader:
@@ -266,30 +320,40 @@ class _PortableReader:
                     or not await self.vault.is_current_revision(self.context, ref.path, ref.revision)):
                 raise RevisionConflict("The selected document revision changed")
 
-    async def lexical(self, terms, limit):
+    async def lexical(self, terms, limit, budget=_QUERY_TERMS):
         if not terms:
             return []
         space = await self.vault.resolve_space(self.context)
-        records = await self.vault.recall(self.context, query=" ".join(terms), limit=min(limit, 8))
-        candidates = []
-        for item in records:
-            ref = self.grants.get((self.context.agent_id, space, item["path"]))
-            if ref is None or ref.revision != item["revision"]:
-                continue
-            row = await self._read(ref)
-            for part in passages(row["content"], row["title"] or ""):
-                if ref.block_ids is not None and part["block_id"] not in ref.block_ids:
+        candidates, read, found = [], set(), set()
+        # The native recall considers a dozen terms. Query it for each group
+        # of candidates, from the ends of the question inwards, and stop once
+        # the authorized passages read so far contain ``budget`` candidates.
+        for start in range(0, len(terms), _NATIVE_TERMS):
+            group = " ".join(terms[start:start + _NATIVE_TERMS])
+            for item in await self.vault.recall(self.context, query=group, limit=min(limit, 8)):
+                ref = self.grants.get((self.context.agent_id, space, item["path"]))
+                if ref is None or ref.revision != item["revision"] or ref.key in read:
                     continue
-                words = Counter(re.findall(r"[^\W_]+", part["search_text"].casefold()))
-                candidates.append((words, len(part["search_text"]), {**_record(row), **part}))
+                read.add(ref.key)
+                row = await self._read(ref)
+                for part in passages(row["content"], row["title"] or ""):
+                    if ref.block_ids is not None and part["block_id"] not in ref.block_ids:
+                        continue
+                    words = Counter(re.findall(r"[^\W_]+", part["search_text"].casefold()))
+                    found.update(term for term in terms if words[term])
+                    candidates.append((words, len(part["search_text"]), {**_record(row), **part}))
+            if len(found) >= budget:
+                break
+        # Only candidates that occur in an authorized passage take a place.
+        terms = [term for term in terms if term in found][:budget]
         # Frequencies cover only the passages of the recalled notes, so terms
         # that occur together in the matches would weigh less than a term
         # found alone. Rank by distinct query terms first; BM25 breaks ties.
         scores = _bm25([(words, size) for words, size, _ in candidates], terms)
-        ranked, distinct = [], set(terms)
+        ranked = []
         for index, ((words, _, _), score) in enumerate(zip(candidates, scores)):
-            if found := sum(1 for term in distinct if words[term]):
-                ranked.append((-found, -score, index))
+            if matches := sum(1 for term in terms if words[term]):
+                ranked.append((-matches, -score, index))
         return [{"id": index, **candidates[index][2]} for *_, index in sorted(ranked)[:limit]]
 
 

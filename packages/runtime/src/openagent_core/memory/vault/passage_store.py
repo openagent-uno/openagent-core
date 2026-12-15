@@ -155,18 +155,46 @@ class SqlPassageStore:
         if count != len(refs):
             raise RevisionConflict("The selected document revision changed")
 
-    async def lexical(self, terms, limit):
+    async def lexical(self, terms, limit, budget=24):
+        """Rank the passages containing any of the first ``budget`` usable terms.
+
+        ``terms`` are candidates in priority order. A candidate is usable only
+        if it occurs in a passage authorized for this operation, so words that
+        match nothing here, or only other tenants, documents or blocks, never
+        take a place in the budget.
+        """
         if not terms:
             return []
         if not self.postgres:
-            # FTS5 ranks matches with Okapi BM25.
-            query = f"""
+            # Select the terms over the same grants, then let FTS5 rank the
+            # matches with Okapi BM25. Terms are bound as quoted phrases.
+            select = f"""
+                , pool AS (SELECT key AS priority, value AS term FROM json_each(:pool))
+                SELECT q.term FROM pool q WHERE EXISTS (
+                    SELECT 1 {self.join}
+                    JOIN oa_vault_passage_fts ON oa_vault_passage_fts.rowid=p.id
+                    WHERE oa_vault_passage_fts MATCH '"' || q.term || '"'
+                ) ORDER BY q.priority LIMIT :budget
+            """
+            rank = f"""
                 SELECT {_HIT} {self.join}
                 JOIN oa_vault_passage_fts ON oa_vault_passage_fts.rowid=p.id
                 WHERE oa_vault_passage_fts MATCH :words ORDER BY rank, p.id LIMIT :limit
             """
-            words = " OR ".join(f'"{word}"' for word in terms)
-            return await self._rows(query, words=words, limit=limit)
+            async with self.engine.connect() as con:
+                found = (await con.execute(sa.text(self.cte + select), {
+                    **self.params, "pool": json.dumps(list(terms)), "budget": budget})).scalars().all()
+                if not found:
+                    return []
+                words = " OR ".join(f'"{word}"' for word in found)
+                return (await con.execute(sa.text(self.cte + rank), {
+                    **self.params, "words": words, "limit": limit})).mappings().all()
+        # One statement selects the terms and ranks the passages. Matching
+        # every candidate within the grants gives each lexeme's document
+        # frequency over the authorized passages. The first ``budget``
+        # candidate lexemes that occur, in priority order, are the query.
+        # Candidates are compared through the lexemes PostgreSQL derives from
+        # them, as for the passage text.
         # Okapi BM25 with FTS5's defaults and the length in characters. The
         # passage count and average length cover every authorized passage.
         # Every passage containing a term matches the OR query, so document
@@ -176,7 +204,11 @@ class SqlPassageStore:
         # of its normalizations keeps a long repetitive passage below a short
         # exact one. Only the query lexemes of each match are unnested.
         query = f"""
-            , corpus AS (
+            , pool AS (
+                SELECT e.lexeme, q.priority
+                FROM jsonb_to_recordset(CAST(:pool AS jsonb)) AS q(term text, priority int)
+                CROSS JOIN LATERAL unnest(to_tsvector('simple', q.term)) e
+            ), corpus AS (
                 SELECT count(*) AS total, avg(char_length(p.search_text)) AS average {self.join}
             ), matched AS MATERIALIZED (
                 SELECT {_HIT}, char_length(p.search_text) AS size,
@@ -185,20 +217,35 @@ class SqlPassageStore:
                 {self.join}
                 WHERE to_tsvector('simple', p.search_text) @@ to_tsquery('simple', :words)
             ), postings AS (
-                SELECT m.id, m.size, cardinality(e.positions) AS tf,
+                SELECT m.id, m.size, e.lexeme, cardinality(e.positions) AS tf,
                        count(*) OVER (PARTITION BY e.lexeme) AS df
                 FROM matched m CROSS JOIN LATERAL unnest(m.found) e
+            ), selected AS (
+                SELECT s.lexeme FROM pool s
+                WHERE s.lexeme IN (SELECT t.lexeme FROM postings t)
+                ORDER BY s.priority, s.lexeme LIMIT :budget
             ), scores AS (
                 SELECT t.id, sum(ln(1 + (c.total - t.df + 0.5) / (t.df + 0.5)) * t.tf * 2.2
                                  / (t.tf + 1.2 * (0.25 + 0.75 * t.size / c.average))) AS score
                 FROM postings t CROSS JOIN corpus c
+                WHERE t.lexeme IN (SELECT s.lexeme FROM selected s)
                 GROUP BY t.id
             )
             SELECT m.id, m.owner_agent, m.space, m.path, m.revision, m.block_id, m.title, m.excerpt
-            FROM matched m LEFT JOIN scores s ON s.id=m.id
-            ORDER BY coalesce(s.score, 0) DESC, m.id LIMIT :limit
+            FROM matched m JOIN scores s ON s.id=m.id
+            ORDER BY s.score DESC, m.id LIMIT :limit
         """
-        return await self._rows(query, words=" | ".join(terms), text=" ".join(terms), limit=limit)
+        pool = json.dumps([{"term": term, "priority": index} for index, term in enumerate(terms)])
+        return await self._rows(query, pool=pool, words=" | ".join(terms), text=" ".join(terms),
+                                budget=budget, limit=limit)
+
+    async def coverage(self, model):
+        """Count authorized passages and those with a vector for ``model``."""
+        rows = await self._rows(f"""
+            SELECT count(*) AS passages, count(e.passage_id) AS embedded {self.join}
+            LEFT JOIN oa_vault_embeddings e ON e.passage_id=p.id AND e.model=:model
+        """, model=model)
+        return {"passages": rows[0]["passages"], "embedded": rows[0]["embedded"]}
 
     async def pending(self, model, limit):
         return await self._rows(f"""
