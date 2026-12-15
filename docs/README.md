@@ -1,5 +1,9 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 6](releases/v1.2.0-beta.6.md) adds host-authorized
+document-space erasure and qualifies Artifacts SQL 0.1.1 in the same
+embedding build.
+
 [Private SQL session files](../packages/artifacts-sql/README.md) adds bounded transactional storage for verified output attachments.
 
 [Core 1.2.0 beta 5 candidate](releases/v1.2.0-beta.5.md) preserves
