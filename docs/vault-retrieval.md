@@ -118,6 +118,25 @@ whole notes leaves lowercasing to the database, which lowercases the query as
 it lowercased the note index. On PostgreSQL it also matches a word ending in a
 sigma in both spellings.
 
+PostgreSQL parses the whole query of explicit search as it parsed the notes,
+and requires every word, as earlier previews did. Its parser reads an HTML tag
+or comment, including a block marker such as `<!-- block:intro -->`, as one
+token, even across spaces, and leaves it out of the index and the query
+alike, so `<!-- block:intro --> Astronomy` finds a note with that marker and
+word. A query with a word-final sigma is also parsed with every such sigma
+spelled `σ` and `ς`. Respelling a letter moves no token boundary, so each
+distinct word of the query as written is required in any spelling found at its
+positions. `ts_rank` then weighs as many words as for the query as written,
+so the notes that earlier previews found keep their order, unless a note
+writes a word in both spellings, whose occurrences then all count. Notes that
+write a word only in the other spelling are ranked among them by the same
+measure. Any other query is the `plainto_tsquery` statement of earlier
+previews. SQLite FTS5 instead requires each whitespace-separated piece of the
+query as a phrase, and its index keeps the words of tags and comments: a
+piece without a word, such as `<!--`, matches no note, and
+`class="warn">careful` requires those three words in that order, as in
+earlier previews.
+
 Python lowercases a few capitals differently from the databases. It writes
 the Turkish `İ` as `i` followed by a combining dot above, where PostgreSQL
 and SQLite FTS5 write `i`. Recall therefore misses a question word with
@@ -134,12 +153,29 @@ only, and `initialize()` logs a warning, as it does in a database that is not
 UTF-8. Explicit search then matches other letters only in the case the note
 uses: `ΟΔΟΣ` does not find `οδος`, nor `CAFÉ` `café`. Recall, whose words
 Python lowercases, misses words that the notes write with such capitals, as
-earlier previews did. The rules were qualified with `LC_CTYPE` `en_US.UTF-8`
-and a default collation from libc or from ICU: PostgreSQL 17 lowercases
-full-text words by `LC_CTYPE` whatever the collation provider. Qualify other
-locales before relying on these rules. So too a PostgreSQL 18 database whose
-default collation is ICU or builtin: PostgreSQL 18 lowercases by the default
-collation provider instead.
+earlier previews did.
+
+PostgreSQL 17 lowercases full-text words through the C library of its host,
+by `LC_CTYPE`, whatever the collation provider. The rules were qualified on
+macOS 15.7 (Darwin 24.6 and its C library) with PostgreSQL 17.9, `LC_CTYPE`
+`en_US.UTF-8`, a default collation from libc or from ICU, and Python 3.12.
+Of the 1,836 uppercase and titlecase letters beyond ASCII in Python's Unicode
+data, that C library lowercases seven unlike Python: `Ύ` as `ώ` and `Ώ` as
+`Ϗ`, where Python writes `ύ` and `ώ`; it keeps the titlecase digraphs `ǅ`,
+`ǈ`, `ǋ` and `ǲ`, which Python writes `ǆ`, `ǉ`, `ǌ` and `ǳ`; and it writes
+`İ` as `i`, as described above. On PostgreSQL on such a host recall misses
+words written with these capitals, and explicit search finds such a word only
+where the query and the note write it alike: `Ύστερα` finds `Ύστερα`, but
+`ύστερα` does not. `initialize()` logs a warning, never an error, when
+PostgreSQL lowercases any of the first six unlike Python. It does not check
+`İ`, which only Python writes with a combining dot, nor any other letter.
+Other C libraries, such as glibc or musl, and other locales were not
+qualified: qualify `en_US.UTF-8`, or the locale in use, on the C library of
+the deployment OS before relying on these rules, for example by comparing
+`to_tsvector('simple', c)` with Python's `c.lower()` for every uppercase and
+titlecase letter `c`. So too a PostgreSQL 18 database whose default collation
+is ICU or builtin: PostgreSQL 18 lowercases by the default collation provider
+instead.
 
 Accents depend on the backend. PostgreSQL compares them as written in search
 and recall: `cafe` does not find `café`, and all-caps Greek, which drops its
@@ -237,6 +273,11 @@ column without a default, which changes only the catalog, and stores the
 lexemes of every passage that has none with one `UPDATE … WHERE lexemes IS
 NULL`. Running it again repeats only that `UPDATE`, which then changes nothing
 and reads the table once: 0.2 s for 66,200 passages on a local PostgreSQL 17.
+It alters the table only while the column is missing. Processes that run
+`initialize()` at once, also after the index was dropped beforehand, add the
+column once: the others wait for the first transaction to commit and skip the
+column. With vault.6, each of them that had also found the column missing
+failed with `column "lexemes" of relation "oa_vault_passages" already exists`.
 The first run parses every passage once. For those 66,200 passages it took
 8 to 10 s. It wrote a new version of every row, the table grew from 121 MB of
 heap and a 25 MB index to 190 MB of heap and 80 MB of out-of-line lexemes
@@ -284,13 +325,16 @@ block filtering, stale revisions, provider timeouts, bounded fallback,
 erasure, rebuild, transactional publication, lexical ranking, multilingual
 function words, lowercasing of `ß` and of lowercase and all-caps Greek with a
 final sigma on every backend, explicit search for `İ` and for words spelled
-as in the note on every database, the `initialize()` warning on a database
-that lowercases only ASCII, term selection within the authorized passages, the
-PostgreSQL plan for other tenants' matches and its identity under custom and
-generic plans, the stored PostgreSQL lexemes, the upgrade of a vault from an
-earlier preview, SQLite work that does not grow with matches times grants,
-the single-space reader's term order, native recall bound and exposure, and
-skipping the query embedding without vectors.
+as in the note on every database, explicit search with tags, comments and
+block markers in the query, the `initialize()` warnings on a database that
+lowercases only ASCII or some capitals unlike Python, term selection within
+the authorized passages, the PostgreSQL plan for other tenants' matches and
+its identity under custom and generic plans, the stored PostgreSQL lexemes,
+the upgrade of a vault from an earlier preview, four concurrent
+`initialize()` calls that each find the column missing, SQLite work that does
+not grow with matches times grants, the single-space reader's term order,
+native recall bound and exposure, and skipping the query embedding without
+vectors.
 `tests/public/test_mongodb_storage.py` checks MongoDB search with `ß` and a
 final sigma when `OPENAGENT_TEST_MONGODB_URI` names a disposable replica set.
 With `pymongo` installed and no server,
@@ -310,10 +354,15 @@ a tenth of them absent. It also times writing the passages of 1,000 notes.
 `docs/evidence/vault-lexical-ranking-2026-12-15.json` records, for vault.4,
 vault.5 and vault.6, the median and the maximum of the sixth to twelfth
 executions on a local PostgreSQL 17 and SQLite 3.50, on a machine shared with
-other work. This version, vault.7, changes only explicit search and keeps the
-recall statements of vault.6. Run on a new cluster together with vault.6, it
-ranked the same passages as vault.6 in all 360 PostgreSQL and 120 SQLite
-recalls, at the same latency. The file records that run too.
+other work. This version, vault.7, changes explicit search, adds the
+`initialize()` warnings and lets concurrent `initialize()` calls add the
+`lexemes` column, and keeps the recall statements of vault.6. Run on a new
+cluster together with vault.6, a first build of vault.7, from commit
+`c8930a47`, ranked the same passages as vault.6 in all 360 PostgreSQL and 120
+SQLite recalls, at the same latency. The final build, run on another new
+cluster in two rounds alternating with that first build, ranked the same
+passages as it in all of them in both rounds, at the same latency. The file
+records both runs.
 
 On PostgreSQL vault.6 took 170 to 180 ms for the Zipf-weighted
 questions over 22,000 passages in every mode, 135 to 150 ms for the selective

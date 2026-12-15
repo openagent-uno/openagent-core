@@ -518,17 +518,61 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item["path"] for item in page["hits"]], [path], query)
         self.assertEqual((await self.vault.search(self.actor, query="İZMİR ΟΔΟΣ"))["hits"], [])
 
-    async def test_initialize_warns_when_postgres_lowercases_only_ascii(self):
+    async def test_explicit_search_reads_markup_in_the_query_as_the_note_index_does(self):
+        # PostgreSQL parses an HTML tag or comment, such as a block marker, as
+        # one token that may span whitespace and leaves it out of the note
+        # index and of the query alike, so the words around it still find the
+        # note, also with a word-final sigma in either lowercase spelling, and
+        # the notes keep the order of earlier previews. FTS5 requires
+        # every whitespace-separated piece of the query as a phrase, and a
+        # piece without a word, such as "<!--", matches no note: on SQLite
+        # only the queries without one find their note, as in earlier previews.
+        await self.add(self.actor, "science.md",
+                       "# Science\n<!-- block:intro -->\nAstronomy studies orbits.")
+        await self.add(self.actor, "style.md", 'Use <span class="warn big">careful</span> wording.')
+        await self.add(self.actor, "road.md", "# Roads\n<!-- block:roads -->\nΗ οδος είναι κλειστή.")
+        await self.add(self.actor, "roads.md", "Η οδος, η οδος και η οδος είναι κλειστή.")
+        postgres = self.engine.dialect.name == "postgresql"
+        for query, paths, everywhere in (
+                ('<span class="warn big">careful</span>', ["style.md"], True),
+                ("<b>careful</b> wording", ["style.md"], False),
+                ("<!-- block:intro --> Astronomy", ["science.md"], False),
+                ("Astronomy <!-- block:intro -->", ["science.md"], False),
+                ('<span class="warn">careful</span>', ["style.md"], False),
+                ("<!-- block:roads --> οδοσ κλειστή", ["roads.md", "road.md"], False),
+                # A repeated word ranks as one word, by its occurrences.
+                ("<!-- block:roads --> οδοσ οδοσ", ["roads.md", "road.md"], False),
+                ('<span title="ΚΟΣΜΟΣ ΟΛΟΣ">οδοσ</span> κλειστή', ["roads.md", "road.md"], False)):
+            expected = paths if postgres or everywhere else []
+            found = await self.vault.search(self.actor, query=query)
+            self.assertEqual([item["path"] for item in found["hits"]], expected, query)
+            page = await self.vault.search_page(self.actor, query=query, limit=5)
+            self.assertEqual([item["path"] for item in page["hits"]], sorted(expected), query)
+
+    async def test_initialize_warns_when_postgres_lowercases_unlike_python(self):
         if self.engine.dialect.name != "postgresql":
             self.skipTest("PostgreSQL text search configuration")
+        # Recall lowercases its words in Python. A database whose LC_CTYPE is
+        # C or POSIX lowercases only ASCII letters, and the C library of some
+        # hosts, such as macOS, lowercases a few capitals unlike Python.
+        # Either way initialize() completes and logs one warning.
         async with self.engine.connect() as con:
             ctype = await con.scalar(sa.text(
                 "SELECT datctype FROM pg_database WHERE datname = current_database()"))
+            divergent = []
+            for capital in "ΎΏǅǈǋǲ":
+                lowered = await con.scalar(sa.text(
+                    "SELECT array_to_string(tsvector_to_array(to_tsvector('simple', :word)), ' ')"),
+                    {"word": capital})
+                if lowered != capital.lower():
+                    divergent.append(capital)
         logger = "openagent_core.memory.vault.documents"
-        if ctype in ("C", "POSIX"):
+        if ctype in ("C", "POSIX") or divergent:
             with self.assertLogs(logger, "WARNING") as logs:
                 await self.vault.initialize()
-            self.assertIn("LC_CTYPE", logs.output[0])
+            self.assertEqual(len(logs.output), 1, logs.output)
+            self.assertIn("LC_CTYPE" if ctype in ("C", "POSIX") else "differently from Python",
+                          logs.output[0])
         else:
             with self.assertNoLogs(logger, "WARNING"):
                 await self.vault.initialize()
@@ -727,6 +771,38 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("oa_vault_passage_search", indexes)
         self.assertEqual(await self.stored_lexemes("a.md"), [(True, True)])
         hits = await self.retrieval(embed=None).recall(self.actor, "Ποια οδος;")
+        self.assertEqual([hit["path"] for hit in hits], ["a.md"])
+
+    async def test_concurrent_initialize_adds_the_lexemes_column_once(self):
+        if self.engine.dialect.name != "postgresql":
+            self.skipTest("PostgreSQL passage lexemes")
+        # Without the index of earlier versions, which an operator may have
+        # dropped beforehand, nothing makes concurrent initializers wait for
+        # each other before they look for the column. Hold all four on their
+        # ALTER TABLE until each has found the column missing.
+        await self.add(self.actor, "a.md", "Lighthouse keeper")
+        async with self.engine.begin() as con:
+            await con.execute(sa.text("DROP INDEX IF EXISTS oa_vault_passage_search"))
+            await con.execute(sa.text("ALTER TABLE oa_vault_passages DROP COLUMN IF EXISTS lexemes"))
+        waiting = ("SELECT count(*) FROM pg_locks WHERE relation = 'oa_vault_passages'::regclass "
+                   "AND mode = 'AccessExclusiveLock' AND NOT granted")
+        async with self.engine.connect() as blocker, self.engine.connect() as monitor:
+            await blocker.execute(sa.text("LOCK TABLE oa_vault_passages IN ACCESS SHARE MODE"))
+            runs = [asyncio.create_task(self.vault.initialize()) for _ in range(4)]
+            try:
+                for _ in range(400):
+                    if await monitor.scalar(sa.text(waiting)) == len(runs):
+                        break
+                    await monitor.rollback()
+                    await asyncio.sleep(0.025)
+                else:
+                    self.fail("the initializers did not all wait to add the column")
+            finally:
+                await blocker.rollback()
+                results = await asyncio.gather(*runs, return_exceptions=True)
+        self.assertEqual([result for result in results if result is not None], [])
+        self.assertEqual(await self.stored_lexemes("a.md"), [(True, True)])
+        hits = await self.retrieval(embed=None).recall(self.actor, "lighthouse")
         self.assertEqual([hit["path"] for hit in hits], ["a.md"])
 
     async def test_sqlite_ranking_reads_the_grants_once_per_recall(self):

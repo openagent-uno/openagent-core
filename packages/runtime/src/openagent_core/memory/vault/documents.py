@@ -20,24 +20,52 @@ from ..document_exposure import saw_notes, note_sources
 from .document_dream import DocumentDreamQueue, is_document_dream
 from .document_store import RevisionConflict, document_scope, dream_enrollment_check, note_path, recall_terms
 
-# A sigma in any spelling that ends a word of an explicit search chunk.
+# A sigma in any spelling that ends a word of an explicit search query.
 _FINAL_SIGMA = re.compile(r"[σςΣ](?!\w)")
+# The words of an explicit search, as PostgreSQL parses and lowercases them
+# for the note index, each with its alternatives: the words at its positions
+# in every spelling of the query. Every distinct word of the query as written
+# is required, as plainto_tsquery requires it, so ts_rank compares the same
+# number of terms. Each word is quoted as a tsquery operand, with backslashes
+# and quotes doubled.
+_POSTGRES_SPELLINGS = """(
+    SELECT CAST(string_agg(alternatives, ' & ') AS tsquery) FROM (
+        SELECT '(' || string_agg(DISTINCT chr(39) || replace(replace(spelled.lexeme,
+               chr(92), chr(92) || chr(92)), chr(39), chr(39) || chr(39)) || chr(39), ' | ') || ')'
+               AS alternatives
+        FROM unnest(to_tsvector('simple', :query0)) AS written
+        CROSS JOIN LATERAL unnest(written.positions) AS token(slot)
+        JOIN (SELECT word.lexeme, place.slot FROM (VALUES {spellings}) AS spelling(query)
+              CROSS JOIN LATERAL unnest(to_tsvector('simple', spelling.query)) AS word
+              CROSS JOIN LATERAL unnest(word.positions) AS place(slot)) AS spelled
+          ON spelled.slot = token.slot
+        GROUP BY written.lexeme) AS words)"""
+# Capitals that Python lowercases one way and the C library of some hosts,
+# such as macOS, another, or not at all.
+_DIVERGENT_CAPITALS = "Ύ Ώ ǅ ǈ ǋ ǲ"
 
 
 async def _warn_without_unicode_lowercasing(connection):
-    """Log when PostgreSQL full-text search in this database lowercases only ASCII letters."""
+    """Log when PostgreSQL full-text search here lowercases only ASCII, or capitals unlike Python."""
     encoding = await connection.scalar(sa.text(
         "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()"))
     # Compare what the parser does rather than read LC_CTYPE: the result is
     # what search and recall depend on.
-    if encoding == "UTF8" and await connection.scalar(sa.text(
-            "SELECT to_tsvector('simple', :upper) = to_tsvector('simple', :lower)"),
-            {"upper": "ÄΣ", "lower": "äσ"}):
-        return
-    logging.getLogger(__name__).warning(
-        "Vault full-text search lowercases letters beyond ASCII only in a UTF-8 PostgreSQL "
-        "database whose LC_CTYPE is not C or POSIX. In this %s database, search and recall "
-        "may miss words written with capitals beyond ASCII.", encoding)
+    same = "SELECT to_tsvector('simple', :upper) = to_tsvector('simple', :lower)"
+    if encoding != "UTF8" or not await connection.scalar(sa.text(same), {"upper": "ÄΣ", "lower": "äσ"}):
+        logging.getLogger(__name__).warning(
+            "Vault full-text search lowercases letters beyond ASCII only in a UTF-8 PostgreSQL "
+            "database whose LC_CTYPE is not C or POSIX. In this %s database, search and recall "
+            "may miss words written with capitals beyond ASCII.", encoding)
+    elif not await connection.scalar(sa.text(same), {
+            "upper": _DIVERGENT_CAPITALS, "lower": _DIVERGENT_CAPITALS.lower()}):
+        # Recall lowercases its words in Python and the indexes are lowercased
+        # by PostgreSQL through the C library, which on such a host disagrees.
+        logging.getLogger(__name__).warning(
+            "PostgreSQL lowercases some of the capitals %s differently from Python in this "
+            "database, as the C library of macOS does. Recall misses words written with them, and "
+            "explicit search finds such a word only where the query and the note write it alike.",
+            _DIVERGENT_CAPITALS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,26 +456,29 @@ class SqlDocumentVault:
             raise ValueError("Invalid vault page size")
         params = {**scope, "limit": limit + int(paginate)}
         if self.engine.dialect.name == "postgresql":
-            # PostgreSQL lowercases the query words exactly as it lowercased
-            # the note index, so each chunk is bound as written: Python
-            # lowercases some letters differently, such as "İ", and a
-            # database with LC_CTYPE C lowercases only ASCII letters. The
-            # index lowercases a capital "Σ" to "σ" but keeps a lowercase
-            # final "ς". No word spans whitespace, so a whitespace-separated
-            # chunk with a word-final sigma is also matched with that sigma
-            # spelled "σ" and "ς", and the chunks are combined as
-            # plainto_tsquery combines its words.
-            matches = []
-            for index, chunk in enumerate(query.split()):
-                spellings = dict.fromkeys([chunk, *(_FINAL_SIGMA.sub(sigma, chunk) for sigma in "σς")])
-                alternatives = []
-                for variant, spelling in enumerate(spellings):
-                    key = f"query{index}_{variant}"
-                    params[key] = spelling
-                    alternatives.append(f"plainto_tsquery('simple',:{key})")
-                match = " || ".join(alternatives)
-                matches.append(f"({match})" if len(alternatives) > 1 else match)
-            words = "(" + " && ".join(matches) + ")"
+            # PostgreSQL parses and lowercases the query as it parsed and
+            # lowercased the note index, so the query is bound whole and as
+            # written. Python lowercases some letters differently, such as
+            # "İ", a database with LC_CTYPE C lowercases only ASCII letters,
+            # and the parser reads an HTML tag or comment, such as a block
+            # marker, as one token that may span whitespace and that the index
+            # drops: splitting the query on whitespace would turn its pieces
+            # into required words. The index lowercases a capital "Σ" to "σ"
+            # but keeps a lowercase final "ς", so a query with a word-final
+            # sigma is also parsed with every such sigma spelled "σ" and "ς".
+            # Respelling a letter moves no token boundary, so each word of the
+            # query as written matches in the spelling of any of them at its
+            # positions. Any other query is matched and ranked by the
+            # plainto_tsquery of earlier previews.
+            spellings = dict.fromkeys([query, *(_FINAL_SIGMA.sub(sigma, query) for sigma in "σς")])
+            if len(spellings) == 1:
+                params["query"] = query
+                words = "plainto_tsquery('simple',:query)"
+            else:
+                for index, spelling in enumerate(spellings):
+                    params[f"query{index}"] = spelling
+                words = _POSTGRES_SPELLINGS.format(
+                    spellings=",".join(f"(:query{index})" for index in range(len(spellings))))
             stmt = f"""
                 SELECT path,title,revision FROM oa_vault_notes
                 WHERE tenant=:tenant AND agent=:agent AND space=:space AND content IS NOT NULL

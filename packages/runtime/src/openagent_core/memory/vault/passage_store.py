@@ -81,8 +81,13 @@ async def initialize_passages(connection):
             lambda sync: {column["name"] for column in sa.inspect(sync).get_columns("oa_vault_passages")})
         if "lexemes" not in columns:
             # A nullable column without a default is added without rewriting
-            # the table.
-            await connection.execute(sa.text("ALTER TABLE oa_vault_passages ADD COLUMN lexemes tsvector"))
+            # the table. ALTER TABLE locks the table exclusively until commit
+            # even when the column exists, so it runs only when the column
+            # was missing. Concurrent initializers can all find it missing
+            # once the index above is gone: the first adds it, and IF NOT
+            # EXISTS lets the others, which wait for its commit, skip it.
+            await connection.execute(sa.text(
+                "ALTER TABLE oa_vault_passages ADD COLUMN IF NOT EXISTS lexemes tsvector"))
         # Passages written before this column, or by an earlier version during
         # a rolling upgrade, have none. Ranking derives their lexemes from the
         # text until they are stored, so this is a one-time cost, not a
