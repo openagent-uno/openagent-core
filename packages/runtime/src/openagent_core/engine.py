@@ -232,6 +232,7 @@ class AgentExecutor:
                             part["kind"] == "ui_block" for part in parsed.parts):
                         from .artifacts import (
                             SESSION_ARTIFACT_PREFIX, canonical_artifact_id, document_turn_originals,
+                            _resolve_document_output,
                             is_native_output, session_output_reference,
                         )
                         from .memory.document_exposure import has_document_exposure
@@ -263,14 +264,16 @@ class AgentExecutor:
                                 if artifact_marker:
                                     artifact_id = value["path"].removeprefix(SESSION_ARTIFACT_PREFIX)
                                     await require_unprotected_connector_execution("Session attachment delivery")
-                                    if not is_native_output(request.run_id,artifact_id):
+                                    if has_document_exposure():
+                                        original = await _resolve_document_output(runtime, context, request.run_id, artifact_id)
+                                    if original is None and not is_native_output(request.run_id,artifact_id):
                                         await runtime.authorize(context, "tool.call",
                                             ResourceRef("tool", context.tenant_id, "attachments/resend_session_attachment"),
                                             audience=context.audience)
                                     await runtime.authorize(context, "session.read",
                                         ResourceRef("session", context.tenant_id, context.session_id),
                                         audience=context.audience)
-                                    if has_document_exposure():
+                                    if original is None and has_document_exposure():
                                         matches = await document_turn_originals(db, runtime, context, artifact_id=artifact_id)
                                         if not matches:
                                             unavailable = True

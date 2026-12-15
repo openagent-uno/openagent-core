@@ -1,4 +1,4 @@
-"""Return an admitted user's immutable input while document publication is guarded."""
+"""Prove session attachment delivery under live document publication guards."""
 import asyncio
 import hashlib
 import json
@@ -82,6 +82,262 @@ class DocumentSessionAttachments(unittest.IsolatedAsyncioTestCase):
         guard = SessionProjectionGuard(lambda sid: inspector.authorize(self.context, sid, connection=conn))
         key = self.actor.key
         return conn, AccessContext("tenant", key, "user", "author", "", frozenset({key}), frozenset(), guard)
+
+    def bind_sink(self):
+        from openagent_core.artifacts import DocumentAttachmentSink
+        self.authorize_sink = AsyncMock(return_value=None)
+        self.read_file = AsyncMock(return_value=(b"generated", "report.txt", "text/plain"))
+        self.runtime.services.registry.bind(DocumentAttachmentSink, DocumentAttachmentSink(
+            repository=self.repository, read_file=self.read_file, authorize=self.authorize_sink))
+
+    async def test_document_output_binds_private_chat_and_cold_download_to_original_grants(self):
+        from openagent_core.memory.message_parts import canonical_parts_for_messages_on_connection
+        from openagent_core.memory.artifacts import attachment_refs_for_messages_on_connection
+
+        self.bind_sink()
+        ctx = self.context
+        run = await self.admit("generated")
+        saved = []
+
+        async def stream(*args, **kwargs):
+            await self.vault.read(ctx, "note.md")
+            for _ in range(2):
+                saved.append(await self.call("send_file_to_user", path="/fixture/report.txt"))
+            text = "Report " + saved[0]["marker"]
+            yield {"kind": "done", "text": text, "final_answer": {"text": text}}
+
+        self.agent.run_stream = stream
+        with execution_scope(self.runtime, ctx, run.run_id):
+            await self.executor.execute(run, ctx, self.runtime)
+        self.assertEqual(saved[0], saved[1])
+        ref = saved[0]["attachment"]
+        ident = ref["artifact_id"]
+        self.assertEqual(saved[0]["marker"], f"[FILE:artifact:{ident}]")
+        self.assertNotIn("/fixture/", json.dumps(saved))
+        self.assertNotIn("path", ref)
+        events = await self.store.events(run.run_id, 0)
+        done = next(event.payload for event in events if event.kind == "run.stream" and event.payload.get("kind") == "done")
+        self.assertEqual(done["final_answer"]["attachments"], [ref])
+        await self.store.transition(run.run_id, "success", output=done["text"])
+        conn, access = await self.page_access()
+        row = await (await conn.execute(
+            "SELECT id FROM session_messages WHERE run_id=? AND role='assistant' ORDER BY ordinal DESC", (run.run_id,))).fetchone()
+        async def page():
+            return await canonical_parts_for_messages_on_connection(conn, [row[0]], access=access)
+        self.assertIn(ident, json.dumps(await page()))
+        from openagent_core.workspace_administration import SessionInspection
+        inspector = SessionInspection(self.db, self.runtime.services.authorizer, runtime=self.runtime)
+        live = await inspector.live_runs(ctx, ctx.session_id)
+        replayed, = [event["payload"] for entry in live["runs"] if entry["id"] == run.run_id
+                     for event in entry["events"] if event["payload"].get("kind") == "done"]
+        self.assertEqual(replayed["final_answer"]["attachments"], [ref])
+        await link_attachments_to_latest_message(self.db, ctx.session_id, [ref], role="assistant",
+                                                 admitted_run=(ctx.tenant_id, run.run_id))
+        async def legacy_links():
+            return await attachment_refs_for_messages_on_connection(conn, [row[0]], access=access)
+        self.assertIn(ident, json.dumps(await legacy_links()))
+        self.assertEqual((await self.repository.read(ctx, artifact_id=ident)).content, b"generated")
+        self.assertEqual((await (await conn.execute(
+            "SELECT count(*) FROM artifact_links WHERE artifact_id=? AND relation='output_attachment' AND resource_type='session'",
+            (ident,))).fetchone())[0], 1)
+        self.assertEqual((await (await conn.execute(
+            "SELECT count(*) FROM artifact_links WHERE artifact_id=? AND relation='input_attachment'",
+            (ident,))).fetchone())[0], 0)
+        stranger = PrincipalRef("host", "tenant", "other")
+        with self.assertRaises((PermissionError, LookupError)):
+            await self.repository.read(replace(ctx, audience=(ctx.author, stranger)), artifact_id=ident)
+        await self.vault.forget(ctx, "note.md", expected_revision=1)
+        with self.assertRaises((PermissionError, LookupError)):
+            await self.repository.read(ctx, artifact_id=ident)
+        self.assertNotIn(ident, json.dumps(await page()))
+        self.assertNotIn(ident, json.dumps(await legacy_links()))
+
+    async def test_inline_text_uses_the_admitted_publisher_or_the_protected_repository_without_paths(self):
+        from openagent_core.artifacts import DocumentAttachmentSink
+
+        ctx = self.context
+        async def publish(context, content, **options):
+            return await self.repository.upload(context, content, session_id=context.session_id, **options)
+        host = SimpleNamespace(publish_content=AsyncMock(side_effect=publish),
+                               publish=AsyncMock(side_effect=AssertionError("unexpected path")))
+        registry = self.runtime.services.registry
+        registry.bind("attachments.publisher", host)
+        registry.bind(DocumentAttachmentSink, DocumentAttachmentSink(
+            repository=self.repository, authorize=AsyncMock(return_value=None)))
+        for protected in (False, True):
+            run = await self.admit("inline-" + str(protected))
+            body = "Résumé,π\n" + str(protected)
+            saved = []
+
+            async def stream(*args, **kwargs):
+                if protected:
+                    await self.vault.read(ctx, "note.md")
+                    with self.assertRaisesRegex(RuntimeError, "filename and UTF-8 text"):
+                        await self.call("send_file_to_user", path="/fixture/report.txt")
+                result = await self.call("send_file_to_user", filename="résumé.csv", text=body)
+                self.assertTrue(result["ok"])
+                self.assertNotIn("path", result["attachment"])
+                saved.append(result["attachment"])
+                yield {"kind": "done", "text": result["marker"], "final_answer": {"text": result["marker"]}}
+
+            self.agent.run_stream = stream
+            with execution_scope(self.runtime, ctx, run.run_id):
+                await self.executor.execute(run, ctx, self.runtime)
+            events = await self.store.events(run.run_id, 0)
+            done = next(e.payload for e in events if e.kind == "run.stream" and e.payload.get("kind") == "done")
+            ref, = done["final_answer"]["attachments"]
+            self.assertEqual(ref["artifact_id"], saved[0]["artifact_id"])
+            content = await self.repository.read(ctx, artifact_id=ref["artifact_id"])
+            self.assertEqual(content.content, body.encode("utf-8"))
+            self.assertEqual(content.filename, "résumé.csv")
+            self.assertEqual(content.mime_type, "text/csv")
+        host.publish_content.assert_awaited_once()
+        host.publish.assert_not_awaited()
+
+    async def test_inline_text_rejects_ambiguous_unsafe_or_oversized_requests_before_publication(self):
+        send = self.toolkit.async_functions["send_file_to_user"].entrypoint
+        for kwargs in ({"path": "/test", "filename": "safe.md", "text": "text"},
+                       {"filename": "../other.txt", "text": "content"},
+                       {"filename": "report.txt", "text": "a\0b"},
+                       {"filename": "other.html", "text": "content"},
+                       {"filename": "large.txt", "text": "π" * (256 * 1024 + 1)},
+                       {"filename": "incomplete.md"}, {"text": "no filename"}):
+            with self.assertRaises(ValueError):
+                await send(**kwargs)
+
+    async def test_document_output_rejects_impostor_sink(self):
+        from openagent_core.artifacts import DocumentAttachmentSink
+
+        ctx = self.context
+        run = await self.admit("privacy")
+        registry = self.runtime.services.registry
+        with execution_scope(self.runtime, ctx, run.run_id):
+            await self.vault.read(ctx, "note.md")
+            reader = AsyncMock()
+            registry.bind(DocumentAttachmentSink, SimpleNamespace(repository=self.repository,
+                read_file=reader, authorize=AsyncMock(return_value=None)))
+            with self.assertRaisesRegex(RuntimeError, "cannot retain"):
+                await self.call("send_file_to_user", path="/fixture/report.txt")
+            reader.assert_not_awaited()
+
+    async def test_document_output_rejects_untrusted_origin_connector_and_revoked_reader(self):
+        from openagent_core.content_privacy import ToolResultPrivacyPublisher
+
+        ctx = self.context
+        run = await self.admit("private")
+        registry = self.runtime.services.registry
+        with execution_scope(self.runtime, ctx, run.run_id):
+            await self.vault.read(ctx, "note.md")
+            self.bind_sink()
+            self.authorize_sink.side_effect = PermissionError("Untrusted origin")
+            with self.assertRaisesRegex(RuntimeError, "Untrusted origin"):
+                await self.call("send_file_to_user", path="/fixture/report.txt")
+            self.read_file.assert_not_awaited()
+            self.authorize_sink.side_effect = [None, PermissionError("Access revoked")]
+            with self.assertRaisesRegex(RuntimeError, "Access revoked"):
+                await self.call("send_file_to_user", path="/fixture/report.txt")
+            self.read_file.assert_awaited_once()
+            self.authorize_sink.side_effect = None
+            registry.bind(ToolResultPrivacyPublisher,
+                SimpleNamespace(origins_for_execution=AsyncMock(return_value=("protected origin",))))
+            with self.assertRaisesRegex(RuntimeError, "attested writer"):
+                await self.call("send_file_to_user", path="/fixture/report.txt")
+            self.read_file.assert_awaited_once()
+        conn = await self.db._ensure_connected()
+        self.assertIsNone(await (await conn.execute("SELECT 1 FROM artifact_links WHERE relation='output_attachment'")).fetchone())
+
+    async def test_document_output_requires_atomic_original_receipts_and_live_ledger(self):
+        self.bind_sink()
+        ctx = self.context
+        run = await self.admit("receipts")
+        conn = await self.db._ensure_connected()
+        with execution_scope(self.runtime, ctx, run.run_id):
+            await self.vault.read(ctx, "note.md")
+            with patch("openagent_core.memory.artifact_document_history.record_origin", new=AsyncMock()):
+                with self.assertRaisesRegex(RuntimeError, "Missing attachment document provenance"):
+                    await self.call("send_file_to_user", path="/fixture/report.txt")
+            self.assertIsNone(await (await conn.execute("SELECT 1 FROM artifacts WHERE sha256=?",
+                (hashlib.sha256(b"generated").hexdigest(),))).fetchone())
+            result = await self.call("send_file_to_user", path="/fixture/report.txt")
+        ident = result["attachment"]["artifact_id"]
+        self.assertEqual((await self.repository.read(ctx, artifact_id=ident)).content, b"generated")
+        await conn.execute("DELETE FROM oa_document_run_sources WHERE run_id=?", (run.run_id,))
+        await conn.commit()
+        with self.assertRaises((PermissionError, LookupError)):
+            await self.repository.read(ctx, artifact_id=ident)
+
+    async def test_generated_deduplication_preserves_every_source_and_rejects_a_wider_turn(self):
+        self.bind_sink()
+        ctx = self.context
+        other = replace(ctx, session_id="other-origin")
+        refs = []
+        for active in (ctx, other):
+            run = await self.admit("report-" + active.session_id, active)
+            with execution_scope(self.runtime, active, run.run_id):
+                await self.vault.read(active, "note.md")
+                refs.append((await self.call("send_file_to_user", path="/fixture/report.txt"))["attachment"])
+        ident = refs[0]["artifact_id"]
+        self.assertEqual(refs[1]["artifact_id"], ident)
+        self.assertNotEqual(refs[1]["artifact_link_id"], refs[0]["artifact_link_id"])
+        self.assertEqual((await self.repository.read(ctx, artifact_id=ident)).content, b"generated")
+        primary = "report-" + ctx.session_id
+        parts = [{"kind": "text", "text": "Preserved"}, {"kind": "attachment", "attachment": refs[0]}]
+        answer = {"text": "Preserved", "attachments": [refs[0]], "parts": parts}
+        await self.store.append_event(primary, "run.stream", {"kind": "done", **answer, "final_answer": answer})
+        await self.store.transition(primary, "success", output=answer["text"])
+
+        async def replay():
+            history = await self.runtime.events(primary, 0, ctx)
+            page = await self.runtime.events_page(primary, 0, ctx)
+            self.assertEqual(page.events, history)
+            self.assertEqual(history[-1].cursor, page.cursor)
+            done, = [e.payload for e in history if e.kind == "run.stream" and e.payload.get("kind") == "done"]
+            final = await self.runtime.final_answer(primary, ctx)
+            self.assertEqual(done["final_answer"], final.final_answer)
+            self.assertEqual(done["text"], "Preserved")
+            self.assertEqual(done["parts"][0], parts[0])
+            return done
+
+        self.assertIn(ident, json.dumps(await replay()))
+        self.denied.add(("session.read", other.session_id))
+        self.assertNotIn(ident, json.dumps(await replay()))
+        with self.assertRaises((LookupError, PermissionError)):
+            await self.repository.read(ctx, artifact_id=ident)
+        widened = replace(ctx, session_id="group", audience=(ctx.author, replace(ctx.author, subject_id="peer")))
+        group = await self.admit("public", widened)
+        with execution_scope(self.runtime, widened, group.run_id):
+            await self.vault.read(widened, "note.md")
+            with self.assertRaisesRegex(RuntimeError, "cannot retain"):
+                await self.call("send_file_to_user", path="/fixture/report.txt")
+        self.assertEqual(self.read_file.await_count, 2)
+
+    async def test_document_output_is_not_a_reusable_marker_or_a_human_input(self):
+        from openagent_core.artifacts import session_output_reference
+        self.bind_sink()
+        ctx = self.context
+        run = await self.admit("created")
+        with execution_scope(self.runtime, ctx, run.run_id):
+            await self.vault.read(ctx, "note.md")
+            result = await self.call("send_file_to_user", path="/fixture/report.txt")
+        ref = result["attachment"]
+        self.assertIsNone(await session_output_reference(self.db, tenant_id=ctx.tenant_id,
+            session_id=ctx.session_id, value=ref, link=True))
+        other = await self.admit("replay")
+
+        async def stream(*args, **kwargs):
+            await self.vault.read(ctx, "note.md")
+            self.assertFalse((await self.call("resend_session_attachment", artifact_id=ref["artifact_id"]))["ok"])
+            text = "Replay " + result["marker"] + " [FILE:/fixture/report.txt]"
+            yield {"kind": "done", "text": text, "final_answer": {"text": text}}
+
+        self.agent.run_stream = stream
+        with execution_scope(self.runtime, ctx, other.run_id):
+            await self.executor.execute(other, ctx, self.runtime)
+        events = await self.store.events(other.run_id, 0)
+        done = next(event.payload for event in events if event.kind == "run.stream" and event.payload.get("kind") == "done")
+        self.assertFalse(done.get("attachments"))
+        self.assertFalse(done["final_answer"].get("attachments"))
+        self.read_file.assert_awaited_once()
 
     async def test_paginated_native_attachments_select_only_the_delivered_files(self):
         from openagent_core.memory.message_parts import canonical_parts_for_messages_on_connection

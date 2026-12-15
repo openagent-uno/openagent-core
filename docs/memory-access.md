@@ -36,6 +36,17 @@ also checks session, message and tool links against the source ledger. A
 different presentation link to identical bytes preserves these requirements.
 The standalone HTTP gateway checks metadata, filename and bytes at delivery.
 
+For [generated files in a protected turn](attachments.md#generated-files-in-a-protected-document-turn),
+Core checks the original run's source tokens before committing the session
+output. A later conversation read checks all contributing sessions for each
+deduplicated object, including attachments on historical message links.
+A missing source receipt or revoked grant withholds the file from the page
+and from direct download. The live event and final-answer readers also omit
+these attachments from both ordered parts and attachment lists. Revoking
+an additional source of deduplicated bytes leaves otherwise authorized text
+and UI intact. The generic path and channel publishers remain unavailable
+to protected document turns.
+
 An embedded host reading these historical attachments through
 `ArtifactRepository` can pass its canonical `runtime` explicitly when it
 wraps provider or channel authorization. Its actor still needs ordinary

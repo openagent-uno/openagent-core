@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
-from typing import Any, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 from .contracts import ResourceRef, require_authorized
 
@@ -184,6 +184,9 @@ class ArtifactRepository:
 
     async def upload(self, context, content: bytes, *, filename: str, mime_type="application/octet-stream", session_id=None):
         """Persist supplied bytes under the verified actor, never a client path."""
+        return await self._upload(context, content, filename=filename, mime_type=mime_type, session_id=session_id)
+
+    async def _upload(self, context, content, *, filename, mime_type, session_id, document_receipt=None):
         from .memory.artifacts import (_connection, artifact_store_root, _copy_into_cas,
             _ensure_artifact_row, _ensure_link, _cas_path, _attachment_ref,
             safe_attachment_filename, attachment_kind)
@@ -219,20 +222,138 @@ class ArtifactRepository:
                     row = await _ensure_artifact_row(conn, ownership={"tenant_id":context.tenant_id,
                         "owner_principal_id":principal.key,"owner_handle_snapshot":principal.subject_id},
                         sha256=digest, size_bytes=size, mime=mime_type, filename=filename,
-                        direction="input", kind=attachment_kind(mime_type))
+                        direction="output" if document_receipt else "input", kind=attachment_kind(mime_type))
                     # An unlinked, deduplicated upload must not confer access to
                     # someone else's bytes. Linking is allowed only to a freshly
                     # authorized canonical session; otherwise keep owner-private.
                     if not session_id and row["owner_principal_id"] != principal.key:
                         raise PermissionError("Deduplicated uploads require an authorized session")
-                    link = await _ensure_link(conn,artifact=row,session_id=session_id or "",relation="input_attachment",
-                        display_name=filename,existing_link_id=None)
+                    existing = None
+                    if document_receipt:
+                        existing = await (await conn.execute(
+                            "SELECT id FROM artifact_links WHERE tenant_id=? AND artifact_id=? "
+                            "AND resource_type='session' AND resource_id=? AND relation='output_attachment' "
+                            "AND display_name=? LIMIT 1",
+                            (context.tenant_id, row["id"], session_id, filename))).fetchone()
+                    link = await _ensure_link(conn, artifact=row, session_id=session_id or "",
+                        relation="output_attachment" if document_receipt else "input_attachment",
+                        display_name=filename, existing_link_id=existing[0] if existing else None)
+                    if document_receipt:
+                        from .memory.artifact_document_history import require_document_receipt
+                        await require_document_receipt(conn, context, row["id"], document_receipt)
                     await conn.commit()
                 except BaseException:
                     await conn.rollback()
                     raise
             return _attachment_ref(row,path=_cas_path(root,digest),filename=filename,
                 kind=attachment_kind(mime_type),link_id=link)
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentAttachmentSink:
+    """Opt in to canonical SQLite delivery for an authenticated, private application turn.
+
+    Register under this class. The host must reject channels and non-interactive
+    origins in authorize(), including on recheck. Optionally allow binary
+    outputs from a private turn sandbox. Only Core writes to the repository.
+    """
+    repository: ArtifactRepository
+    authorize: Callable[[Any], Awaitable[None]]
+    read_file: Callable[[Any, str], Awaitable[tuple[bytes, str, str]]] | None = None
+
+
+async def _authorize_document_output(runtime, context, run_id):
+    from .memory.document_exposure import document_output_turn
+    from .memory.vault.privacy import require_unprotected_connector_execution
+    from .runtime import check_current_publication
+
+    turn = document_output_turn(runtime, context, run_id)
+    sink = runtime.service(DocumentAttachmentSink)
+    db = getattr(getattr(runtime.services.executor, "agent", None), "memory_db", None)
+    store = runtime.services.store
+    if (type(sink) is not DocumentAttachmentSink or type(sink.repository) is not ArtifactRepository
+            or sink.repository.db is not db or not getattr(db, "db_path", None)
+            or not getattr(store, "path", None) or Path(store.path).resolve() != Path(db.db_path).resolve()
+            or context.author.kind != "user" or context.author != context.initiator
+            or context.author != context.authority or context.audience != (context.author,)
+            or context.deferred or context.parent_run_id or context.delegation_id):
+        raise PermissionError("Attachment delivery cannot retain document-derived content")
+    await require_unprotected_connector_execution("Attachment delivery")
+    accepted = await store.accepted_request(run_id)
+    record = await store.get(run_id)
+    if (record is None or record.status != "running" or record.cancel_requested
+            or record.tenant_id != context.tenant_id or record.session_id != context.session_id
+            or accepted.request.run_id != run_id or accepted.request.session_id != context.session_id
+            or any(getattr(context, field) != getattr(accepted, field) for field in
+                   ("author", "initiator", "authority", "audience", "scopes", "ingress_id",
+                    "deferred", "delegation_id", "parent_run_id"))):
+        raise PermissionError("Attachment delivery requires the exact admitted turn")
+    if await sink.authorize(context) is not None:
+        raise PermissionError("Expected explicit host authorization of a private application turn")
+    session = ResourceRef("session", context.tenant_id, context.session_id)
+    await runtime.authorize(context, "session.read", session, audience=context.audience)
+    await runtime.authorize(context, "run.publish", session, audience=context.audience)
+    await runtime.authorize(context, "tool.call",
+        ResourceRef("tool", context.tenant_id, "attachments/send_file_to_user"), audience=context.audience)
+    await check_current_publication()
+    return sink, turn
+
+
+async def _publish_document_file(runtime, context, run_id, path, inline=None):
+    sink, turn = await _authorize_document_output(runtime, context, run_id)
+    if inline is not None:
+        content, filename, mime = inline
+    else:
+        if sink.read_file is None:
+            raise PermissionError("This turn cannot read a path. For a new text document, use filename and UTF-8 text.")
+        content, filename, mime = await sink.read_file(context, path)
+    await _authorize_document_output(runtime, context, run_id)
+    receipt = (run_id, frozenset(turn.tokens))
+    ref = await sink.repository._upload(context, content, filename=filename, mime_type=mime,
+        session_id=context.session_id, document_receipt=receipt)
+    ident = ref["artifact_id"]
+    proof = (ref["artifact_link_id"], ref["sha256"], receipt)
+    result = await _resolve_document_output(runtime, context, run_id, ident, proof=proof)
+    turn.outputs[ident] = proof
+    return result
+
+
+async def _resolve_document_output(runtime, context, run_id, ident, *, proof=None):
+    """A model marker alone cannot select an artifact, even in the same session."""
+    from .memory.artifacts import (_connection, _attachment_ref, attachment_kind,
+                                   public_attachment_ref, safe_attachment_filename)
+    from .memory.artifact_document_history import require_document_receipt, visible
+    from .memory.document_exposure import document_output_turn
+    from .memory.legacy_document_history import SessionProjectionGuard
+    from .workspace_administration import SessionInspection
+
+    turn = document_output_turn(runtime, context, run_id)
+    proof = proof or turn.outputs.get(ident)
+    if proof is None:
+        return None
+    sink, _ = await _authorize_document_output(runtime, context, run_id)
+    link, digest, receipt = proof
+    db = sink.repository.db
+    inspector = SessionInspection(db, runtime.services.authorizer, runtime=runtime)
+    async with _connection(db) as conn:
+        row = await (await conn.execute("""
+            SELECT a.*, l.display_name FROM artifacts a
+            JOIN artifact_links l ON l.tenant_id=a.tenant_id AND l.artifact_id=a.id
+            JOIN sessions_v2 s ON s.tenant_id=l.tenant_id AND s.id=l.resource_id
+            WHERE a.id=? AND a.tenant_id=? AND a.sha256=? AND a.storage_state='available'
+              AND a.deleted_at_ms IS NULL AND s.deleted_at_ms IS NULL AND s.agent_id=?
+              AND l.id=? AND l.resource_type='session' AND l.resource_id=?
+              AND l.relation='output_attachment'""",
+            (ident, context.tenant_id, digest, context.agent_id, link, context.session_id))).fetchone()
+        guard = SessionProjectionGuard(lambda sid: inspector.authorize(context, sid, connection=conn))
+        if row is None or not await visible(conn, row, guard):
+            raise PermissionError("Attachment source authorization is unavailable")
+        await require_document_receipt(conn, context, ident, receipt)
+        await guard.recheck()
+    await _authorize_document_output(runtime, context, run_id)
+    return public_attachment_ref(_attachment_ref(row, path=Path(),
+        filename=safe_attachment_filename(row["display_name"]), kind=attachment_kind(row["mime"]),
+        link_id=link))
 
 
 class AttachmentPublisher(Protocol):
@@ -320,6 +441,13 @@ def is_native_output(run_id, artifact_id):
 
 
 async def tool_delivery_marker(content: bytes, mime: str, filename: str, *, verify_bytes: bool = False) -> str | None:
+    verified = await _publish_tool_content(content, mime, filename, verify_bytes=verify_bytes)
+    if verified is None:
+        return None
+    return f"[FILE:{SESSION_ARTIFACT_PREFIX}{verified['artifact_id']}]"
+
+
+async def _publish_tool_content(content: bytes, mime: str, filename: str, *, verify_bytes: bool):
     from openagent_core.runtime import current_runtime, current_execution_context, current_run_id
     runtime, context = current_runtime(), current_execution_context()
     run_id = current_run_id()
@@ -361,9 +489,7 @@ async def tool_delivery_marker(content: bytes, mime: str, filename: str, *, veri
         import logging
         logging.getLogger(__name__).warning("Tool attachment publication unavailable (%s)", type(exc).__name__)
     await require_authorized(authorizer, context, "run.publish", resource, audience=context.audience)
-    if verified is None:
-        return None
-    return f"[FILE:{SESSION_ARTIFACT_PREFIX}{verified['artifact_id']}]"
+    return verified
 
 
 def tool_file_delivery(block: Any) -> dict[str, Any] | None:
@@ -576,6 +702,7 @@ async def find_session_attachments(db, *, tenant_id, session_id, query):
             "JOIN sessions_v2 s ON s.tenant_id=l.tenant_id AND s.id=l.resource_id "
             "WHERE l.tenant_id=? AND l.resource_type='session' AND l.resource_id=? "
             "AND s.deleted_at_ms IS NULL AND a.deleted_at_ms IS NULL AND a.storage_state='available' "
+            "AND json_type(a.metadata_json, '$.openagent_document_origins') IS NULL "
             "AND instr(lower(coalesce(l.display_name, a.id)), lower(?)) > 0) "
             "SELECT * FROM matches WHERE rank=1 ORDER BY created_at_ms DESC, id DESC LIMIT 21",
             (tenant_id, session_id, query))).fetchall()
@@ -589,7 +716,7 @@ async def find_session_attachments(db, *, tenant_id, session_id, query):
     }
 
 
-async def session_output_reference(db, *, tenant_id, session_id, value, link=False):
+async def session_output_reference(db, *, tenant_id, session_id, value, link=False, authorize_source=None):
     """Resolve only already-published CAS bytes linked to the authorized session.
 
     The caller checks session publication/read authorization before and after
@@ -627,10 +754,19 @@ async def session_output_reference(db, *, tenant_id, session_id, value, link=Fal
             "JOIN sessions_v2 s ON s.id=l.resource_id AND s.tenant_id=l.tenant_id "
             "WHERE a.tenant_id=? AND l.resource_type='session' AND l.resource_id=? "
             "AND s.deleted_at_ms IS NULL AND a.deleted_at_ms IS NULL AND a.storage_state='available' "
+            "AND (? OR json_type(a.metadata_json, '$.openagent_document_origins') IS NULL) "
             "AND a." + ("id" if artifact_id else "storage_key") + "=? ORDER BY CASE WHEN l.id=? THEN 0 ELSE 1 END,l.created_at_ms,l.id LIMIT 1",
-            (tenant_id, session_id, artifact_id or storage_key, value.get("artifact_link_id", "")))).fetchone()
+            (tenant_id, session_id, not link and authorize_source is not None,
+             artifact_id or storage_key, value.get("artifact_link_id", "")))).fetchone()
         if row is None:
             return None
+        if authorize_source is not None:
+            from .memory.artifact_document_history import visible
+            from .memory.legacy_document_history import SessionProjectionGuard
+            guard = SessionProjectionGuard(lambda sid: authorize_source(conn, sid))
+            if not await visible(conn, row, guard):
+                return None
+            await guard.recheck()
         filename = safe_attachment_filename(row["display_name"] or row["id"])
         link_id = row["link_id"]
         if link:

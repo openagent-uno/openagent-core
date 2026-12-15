@@ -5,6 +5,15 @@ one server writer. It does not make `send_file_to_user` or arbitrary filesystem
 paths privacy qualified. The ordinary marker tool refuses a protected-origin
 execution before inspecting a path or returning a delivery marker.
 
+In document-dependent private turns, hosts can separately register
+`DocumentAttachmentSink` on their canonical SQLite runtime. The tool can then
+deliver bounded UTF-8 text using `filename` and `text` without reading a path.
+Hosts supporting binary generation can provide the per-turn sandbox reader.
+Core records all document receipts on the session output and checks the
+originating grants before delivery, replay and download. A copied output
+marker never authorizes another turn. See the [attachment manual](../../../../../../../docs/attachments.md#generated-files-in-a-protected-document-turn)
+for the host contract and limits. Connector-protected turns remain blocked.
+
 `find_session_attachments` and `resend_session_attachment` can reuse an
 immutable user input in a document-exposed turn. The SQLite reader verifies
 the current admitted upload or an earlier visible user message with its

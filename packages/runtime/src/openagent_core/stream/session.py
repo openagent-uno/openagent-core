@@ -2173,7 +2173,7 @@ class StreamTurnRunner:
                 # The engine already consumed path markers and selected the
                 # authored final boundary. Re-resolve only its current-session
                 # refs; reparsing clean text here would erase every attachment.
-                frame = await SessionInspection(artifact_db, runtime.services.authorizer)._public_output_frame(
+                frame = await SessionInspection(artifact_db, runtime.services.authorizer, runtime=runtime)._public_output_frame(
                     context, session_id, canonical_output, response_policy=response_policy,
                     include_view_candidates=allow_inline_ui)
                 await can_publish_canonical()

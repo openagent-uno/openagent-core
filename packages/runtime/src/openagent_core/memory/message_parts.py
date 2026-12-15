@@ -509,8 +509,10 @@ async def canonical_parts_for_messages_on_connection(
     message_ids: Sequence[str],
     *,
     access: Any,
+    projection=None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Batch hydrate canonical parts with current artifact/View ACL checks."""
+    from .artifact_document_history import visible_linked_ids
 
     identifiers = [str(value) for value in message_ids if str(value)]
     if not identifiers:
@@ -539,6 +541,7 @@ async def canonical_parts_for_messages_on_connection(
             await conn.execute(
                 "SELECT p.*, l.id AS link_id, l.display_name, l.metadata_json, "
                 "a.id AS artifact_id, a.kind AS artifact_kind, a.mime, "
+                "a.tenant_id AS artifact_tenant, a.metadata_json AS artifact_origins, "
                 "a.original_filename, a.sha256, a.size_bytes, a.storage_state, "
                 "a.deleted_at_ms AS artifact_deleted_at, "
                 f"{block_column}, {view_columns}"
@@ -551,6 +554,7 @@ async def canonical_parts_for_messages_on_connection(
                 tuple(chunk),
             )
         ).fetchall()
+        allowed = await visible_linked_ids(conn, rows, access, projection)
         for row in rows:
             message_id = str(row["message_id"])
             kind = str(row["kind"])
@@ -569,14 +573,11 @@ async def canonical_parts_for_messages_on_connection(
                 continue
             if kind == "attachment":
                 if (
-                    row["artifact_id"] is None
+                    row["artifact_id"] not in allowed
                     or row["artifact_deleted_at"] is not None
                     or str(row["storage_state"] or "") != "available"
                 ):
                     continue
-                # The parent session ACL was checked by the messages endpoint;
-                # a message link is therefore sufficient and does not expose an
-                # artifact outside that already-authorized conversation.
                 try:
                     metadata = json.loads(str(row["metadata_json"] or "{}"))
                 except (TypeError, ValueError):

@@ -54,9 +54,41 @@ async def _add_origins(conn, artifact, key, receipts):
         raise PermissionError("Attachment document provenance exceeds its limit")
 
 
+async def require_document_receipt(conn, context, artifact_id, receipt):
+    """Require the run's original tokens on both sides of the CAS write."""
+    run, tokens = receipt
+    rows = await (await conn.execute("""
+        SELECT d.source_id FROM artifacts a, json_each(a.metadata_json, ?) origin
+        JOIN oa_document_run_sources d ON d.session_id=origin.value ->> '$[0]'
+            AND d.run_id=origin.value ->> '$[1]' AND d.source_id=origin.value ->> '$[2]'
+        JOIN session_runs r ON r.id=d.run_id AND r.session_id=d.session_id
+        WHERE a.tenant_id=? AND a.id=? AND r.tenant_id=a.tenant_id
+          AND r.agent_id=? AND r.session_id=? AND r.id=? AND r.status='running' LIMIT ?""",
+        ("$." + _ORIGINS, context.tenant_id, artifact_id, context.agent_id, context.session_id,
+         run, _MAX_SOURCES + 1))).fetchall()
+    if not tokens or not tokens.issubset({row[0] for row in rows}):
+        raise PermissionError("Missing attachment document provenance")
+
+
 async def visible(conn, artifact, projection):
     """Require every original session's receipts even for a deduplicated object."""
     return artifact["id"] in await visible_ids(conn, artifact["tenant_id"], [artifact], projection)
+
+
+async def visible_linked_ids(conn, rows, access, projection=None):
+    """Hydrate historical message links under the same live grants as downloads."""
+    groups = {}
+    for row in rows:
+        ident, tenant = row["artifact_id"], row["artifact_tenant"]
+        if ident and tenant and (access is None or tenant == access.tenant_id):
+            groups.setdefault(tenant, {})[ident] = {
+                "id": ident, "tenant_id": tenant, "metadata_json": row["artifact_origins"],
+            }
+    allowed = set()
+    for tenant, artifacts in groups.items():
+        allowed.update(await visible_ids(conn, tenant, artifacts.values(),
+            getattr(access, "projection", None) or projection))
+    return allowed
 
 
 async def visible_ids(conn, tenant, artifacts, projection):
@@ -129,3 +161,76 @@ async def visible_ids(conn, tenant, artifacts, projection):
     for start in range(0, len(all_sources), 300):
         allowed.update(await guard.visible(conn, all_sources[start:start + 300]))
     return {ident for ident, sources in candidates.items() if sources <= allowed}
+
+
+async def replay_events(runtime, context, record, rows):
+    """Keep replay cursors intact when a terminal attachment has been revoked."""
+    from dataclasses import replace
+
+    result = []
+    for event in rows:
+        if event.kind == "run.stream" and event.payload.get("kind") == "done":
+            payload = await replay_output(runtime, context, record, event.payload)
+            if payload is not event.payload:
+                event = replace(event, payload=payload)
+        result.append(event)
+    return tuple(result)
+
+
+async def replay_output(runtime, context, record, frame):
+    """Withhold revoked CAS references while preserving the run's own text and UI."""
+    from collections.abc import Mapping
+    from pathlib import Path
+    from ..artifacts import canonical_artifact_id
+    from ..workspace_administration import SessionInspection
+    from .artifacts import _connection
+
+    if not isinstance(frame, Mapping):
+        return frame
+    db = getattr(getattr(runtime.services.executor, "agent", None), "memory_db", None)
+    path = getattr(runtime.services.store, "path", None)
+    if not path or not getattr(db, "db_path", None) or Path(path).resolve() != Path(db.db_path).resolve():
+        return frame
+
+    def ident(item):
+        if isinstance(item, Mapping) and item.get("kind") == "attachment":
+            item = item.get("attachment")
+        if isinstance(item, Mapping) and canonical_artifact_id(item.get("artifact_id")):
+            return item["artifact_id"]
+
+    answer = frame.get("final_answer")
+    messages = (frame, answer) if isinstance(answer, Mapping) else (frame,)
+    wanted = {ident(item) for message in messages for key in ("attachments", "parts")
+              if isinstance(message.get(key), (list, tuple)) for item in message[key]}
+    wanted.discard(None)
+    if not wanted:
+        return frame
+    async with _connection(db) as conn:
+        rows = await (await conn.execute("""
+            SELECT a.id, a.tenant_id, a.metadata_json FROM artifacts a
+             WHERE a.tenant_id=? AND a.id IN (SELECT value FROM json_each(?))
+               AND a.deleted_at_ms IS NULL AND a.storage_state='available'
+               AND EXISTS (SELECT 1 FROM artifact_links l JOIN sessions_v2 s
+                           ON s.tenant_id=l.tenant_id AND s.id=l.resource_id
+                           WHERE l.tenant_id=a.tenant_id AND l.artifact_id=a.id
+                             AND l.resource_type='session' AND l.resource_id=?
+                             AND s.agent_id=? AND s.deleted_at_ms IS NULL)""",
+            (record.tenant_id, json.dumps(list(wanted)), record.session_id, context.agent_id))).fetchall()
+        inspector = SessionInspection(db, runtime.services.authorizer, runtime=runtime)
+        guard = SessionProjectionGuard(lambda sid: inspector.authorize(context, sid, connection=conn))
+        denied = wanted - await visible_ids(conn, record.tenant_id, rows, guard)
+        await guard.recheck()
+    if not denied:
+        return frame
+
+    def filtered(message):
+        result = dict(message)
+        for key in ("attachments", "parts"):
+            if isinstance(message.get(key), (list, tuple)):
+                result[key] = [item for item in message[key] if ident(item) not in denied]
+        return result
+
+    result = filtered(frame)
+    if isinstance(answer, Mapping):
+        result["final_answer"] = filtered(answer)
+    return result

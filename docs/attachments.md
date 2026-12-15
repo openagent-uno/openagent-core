@@ -223,8 +223,8 @@ Hosts with sandbox readers may explicitly register an
 current context, use the host-selected reader and return the session-linked ref
 from `ArtifactRepository.upload`. Core does not discover a device by tool name
 or grant filesystem access. The standard `send_file_to_user` tool uses this
-publisher; a Runtime without it reports capability unavailable without examining
-the path. Historical standalone Stream callers outside Runtime keep their
+publisher for ordinary turns. A Runtime without it reports capability unavailable
+without examining the path. Historical standalone Stream callers outside Runtime keep their
 existing delivery contract.
 
 Engine resolves delivered markers only against already-published CAS bytes in
@@ -263,8 +263,51 @@ names for identical bytes leave the artifact ID as its display name.
 
 This verification requires the runtime's own canonical SQLite database.
 Embedded hosts without verifiable input provenance get no matches or delivery
-marker through this path. Publishing a new path still uses the host's selected
-file publisher and its existing document and connector privacy checks.
+marker through this path.
+
+### Generated files in a protected document turn
+
+For a new text file, use `send_file_to_user(filename="report.md", text=body)`.
+The tool accepts a plain `.txt`, `.md`, `.csv` or `.json` filename and up to
+512 KiB of UTF-8 text. It rejects mixed path and text arguments. Ordinary
+turns use the host's `ContentAttachmentPublisher.publish_content` and verify
+the returned size and digest.
+
+An application host can also explicitly enable `send_file_to_user` in private,
+interactive document-dependent turns. Register a `DocumentAttachmentSink`
+with the existing SQLite repository on the runtime's canonical database.
+
+```python
+from openagent_core.artifacts import DocumentAttachmentSink
+from openagent_core.document_attachments import read_staged_document_file
+
+registry.bind(DocumentAttachmentSink, DocumentAttachmentSink(
+    repository=repository, authorize=authorize,
+    read_file=read_staged_document_file,  # optional, omit for inline text only
+))
+```
+
+The async `authorize(context)` must verify the live authenticated application
+origin and reject channels and other origins by raising `PermissionError`.
+Successful checks return `None`. Without `read_file`, the host enables only
+inline text generation. With the optional local reader, a rejected path
+returns an `output_directory` in the tool result. Generate the file directly
+in this ephemeral per-turn directory and retry with its absolute path. The reader
+accepts a regular file up to 32 MiB directly inside the scratch directory
+and rejects links. Other hosts can supply a reader with equivalent isolation
+returning `(bytes, display_name, mime_type)`. Core checks the host, admitted
+run, private audience and publication grants before and after reading. Delegated, deferred, child and connector-protected
+turns cannot use this path. A generic publisher alone cannot opt in.
+
+Core writes a session output link and the current document source receipts
+in one database transaction. The tool returns a public reference and an
+opaque `[FILE:artifact:…]` marker. The engine verifies the link, content
+digest, current execution and source grants again before delivery. A copied
+marker from a previous turn or a bare file path grants no access. Repeated
+delivery of the same bytes under the same name reuses the session output
+link. The file never becomes an admitted user input through this operation.
+See [memory access](memory-access.md#sqlite-attachments) for revocation and
+`test_document_session_attachments.py` for executable examples.
 
 Deterministic regressions in `test_workspace_administration.py` and
 `test_engine_executor.py` exercise a real Stream turn with prepared provider

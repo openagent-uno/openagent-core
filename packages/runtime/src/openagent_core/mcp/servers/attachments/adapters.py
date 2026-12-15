@@ -77,26 +77,65 @@ def build_runtime_toolkit() -> Any:
     """
     from openagent_core.mcp._runtime import Toolkit
 
-    async def send_file_to_user(path: str) -> dict:
-        """Send a file from the agent's filesystem to the user as a chat attachment.
+    async def send_file_to_user(path: str | None = None, filename: str | None = None, text: str | None = None) -> dict:
+        """Deliver a file to the user as a chat attachment.
 
-        Auto-detects whether to deliver the file as an image, video,
-        voice note, or generic document from its extension. Images
-        render inline in the desktop app; on Telegram/WhatsApp/Discord
-        the platform's native media type is used.
-
-        Returns a payload with a ``marker`` field (e.g.
-        ``[FILE:/tmp/report.pdf]``) that you MUST include verbatim in
-        your reply to the user — otherwise no attachment is delivered.
-        Quoting the path in prose without the marker attaches nothing.
+        For new text documents prefer filename and UTF-8 text together,
+        without a path. For existing or binary files use only path. If the
+        path is refused, regenerate text directly with filename and text,
+        or regenerate a binary in the private directory given in the error.
+        Include the returned marker verbatim in your final reply.
 
         Args:
-            path: Absolute path to the file on the agent's filesystem.
+            path: Absolute path to an authorized file.
+            filename: Plain filename ending in .txt, .md, .csv or .json.
+            text: Complete UTF-8 document contents, up to 512 KiB.
         """
+        from openagent_core.artifacts import (
+            SESSION_ARTIFACT_PREFIX, _publish_document_file, _publish_tool_content, remember_native_output,
+        )
+        from openagent_core.core.output_delivery import record_delivery
+        from openagent_core.memory.artifacts import public_attachment_ref, safe_attachment_filename
         from openagent_core.memory.vault.privacy import require_unprotected_execution
-        await require_unprotected_execution("Attachment delivery")
-        from openagent_core.runtime import current_runtime, current_execution_context
-        runtime, context = current_runtime(), current_execution_context()
+        from openagent_core.memory.document_exposure import has_document_exposure
+        from openagent_core.runtime import current_runtime, current_execution_context, current_run_id
+
+        runtime, context, run_id = current_runtime(), current_execution_context(), current_run_id()
+        protected = has_document_exposure()
+        if not protected:
+            await require_unprotected_execution("Attachment delivery")
+        inline = None
+        if filename is not None or text is not None:
+            if (path is not None or not isinstance(text, str) or not isinstance(filename, str)
+                    or ":" in filename or safe_attachment_filename(filename) != filename):
+                raise ValueError("Provide either path alone or a plain filename and UTF-8 text")
+            mime = {".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv",
+                    ".json": "application/json"}.get(Path(filename).suffix.lower())
+            if not mime or len(text) > 512 * 1024 or "\0" in text:
+                raise ValueError("Provide a .txt, .md, .csv or .json text document up to 512 KiB")
+            content = text.encode("utf-8")
+            if len(content) > 512 * 1024:
+                raise ValueError("UTF-8 text exceeds 512 KiB")
+            inline = (content, filename, mime)
+        elif not isinstance(path, str) or not path:
+            raise ValueError("Provide path or both filename and UTF-8 text")
+        if protected or inline is not None:
+            if protected:
+                from openagent_core.document_attachments import OutputDirectoryRequired
+                try:
+                    ref = await _publish_document_file(runtime, context, run_id, path, inline)
+                except OutputDirectoryRequired as exc:
+                    return {"ok": False, "error": str(exc), "output_directory": exc.directory}
+            else:
+                verified = await _publish_tool_content(content, mime, filename, verify_bytes=True)
+                if verified is None:
+                    return {"ok": False, "error": "This host cannot publish inline text documents."}
+                ref = public_attachment_ref(verified)
+                remember_native_output(run_id, ref["artifact_id"])
+            marker = f"[FILE:{SESSION_ARTIFACT_PREFIX}{ref['artifact_id']}]"
+            record_delivery(marker)
+            return {"ok": True, "marker": marker, "attachment": ref,
+                "instruction": "Include the marker verbatim in the final reply to deliver this attachment."}
         publisher = runtime.service("attachments.publisher") if runtime is not None else None
         if publisher is not None:
             if context is None:
@@ -109,7 +148,6 @@ def build_runtime_toolkit() -> Any:
             if verified is None or not isinstance(ref.get("path"), str):
                 raise ValueError("The host publisher did not return a session-linked artifact")
             marker = f"[FILE:{ref['path']}]"
-            from openagent_core.core.output_delivery import record_delivery
             record_delivery(marker)
             return {"ok": True, "marker": marker, "attachment": verified,
                 "instruction": "Include the marker verbatim in the final reply to deliver this attachment."}
@@ -117,7 +155,6 @@ def build_runtime_toolkit() -> Any:
             return {"ok": False, "error": "Attachment delivery capability is unavailable on this host."}
         result = _send_file_impl(path)
         if result.get("ok"):
-            from openagent_core.core.output_delivery import record_delivery
             record_delivery(result["marker"])
         return result
 

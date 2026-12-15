@@ -1003,8 +1003,10 @@ async def latest_message_sequence(db: Any, session_id: str, *, role: str) -> int
 async def attachment_refs_for_messages_on_connection(
     conn: Any,
     message_ids: Sequence[str],
+    *, access=None, projection=None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Hydrate public, path-free AttachmentRefs for normalized messages."""
+    from .artifact_document_history import visible_linked_ids
 
     identifiers = [str(value) for value in message_ids if str(value)]
     if not identifiers:
@@ -1017,6 +1019,7 @@ async def attachment_refs_for_messages_on_connection(
             await conn.execute(
                 "SELECT l.resource_id AS message_id, l.id AS artifact_link_id, "
                 "l.ordinal, l.display_name, l.metadata_json, a.id AS artifact_id, "
+                "a.tenant_id AS artifact_tenant, a.metadata_json AS artifact_origins, "
                 "a.kind, a.mime, a.original_filename, a.sha256, a.size_bytes "
                 "FROM artifact_links l JOIN artifacts a ON a.id=l.artifact_id "
                 "AND a.tenant_id=l.tenant_id WHERE l.resource_type='message' "
@@ -1025,7 +1028,10 @@ async def attachment_refs_for_messages_on_connection(
                 tuple(chunk),
             )
         ).fetchall()
+        allowed = await visible_linked_ids(conn, rows, access, projection)
         for row in rows:
+            if row["artifact_id"] not in allowed:
+                continue
             try:
                 meta = json.loads(str(row["metadata_json"] or "{}"))
             except (TypeError, ValueError):

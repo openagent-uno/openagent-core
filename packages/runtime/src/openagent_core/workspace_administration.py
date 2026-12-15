@@ -166,15 +166,21 @@ class SessionInspection:
             conn, (row["session_id"] for row in result), remember=False)
         return {"sessions":[row for row in result if row["session_id"] in allowed]}
 
+    async def _public_attachment(self, context, session_id, value):
+        from .artifacts import session_output_reference
+
+        return await session_output_reference(self.db, tenant_id=context.tenant_id,
+            session_id=session_id, value=value,
+            authorize_source=lambda conn, sid: self.authorize(context, sid, connection=conn))
+
     async def _public_input_refs(self, context, session_id, values):
         from .session_transcript import public_transcript_attachments
-        from .artifacts import session_output_reference
         result = []
         for value in values if isinstance(values,(list,tuple)) else ():
             if not isinstance(value,dict):
                 continue
             if value.get("artifact_id"):
-                ref = await session_output_reference(self.db,tenant_id=context.tenant_id,session_id=session_id,value=value)
+                ref = await self._public_attachment(context, session_id, value)
                 if ref is not None:
                     result.append(ref)
             else:
@@ -187,7 +193,6 @@ class SessionInspection:
         response_policy = response_policy or ResponsePolicy.for_turn(context)
         if not isinstance(frame,dict) or frame.get("kind") != "done":
             return frame
-        from .artifacts import session_output_reference
         from .stream.content_parts import parse_response_content
         parts = frame.get("parts")
         if not isinstance(parts,list):
@@ -212,7 +217,7 @@ class SessionInspection:
                     public.append({"kind": "ui_block", "block": safe} if safe else
                                   {"kind": "text", "text": block["fallback"]})
             elif part.get("kind")=="attachment":
-                ref=await session_output_reference(self.db,tenant_id=context.tenant_id,session_id=session_id,value=part.get("attachment"))
+                ref = await self._public_attachment(context, session_id, part.get("attachment"))
                 if ref is not None and response_policy.permits(ref.get("type", "file")):
                     public.append({"kind":"attachment","attachment":ref})
         from .stream.final_answer import reauthorize_answer
@@ -229,8 +234,7 @@ class SessionInspection:
             # read must reauthorize its own refs, never reattach transcript
             # input/tool previews to an otherwise text-only final answer.
             for value in values[:256]:
-                ref = await session_output_reference(self.db,tenant_id=context.tenant_id,
-                    session_id=session_id,value=value)
+                ref = await self._public_attachment(context, session_id, value)
                 if ref is None or not response_policy.permits(ref.get("type", "file")):
                     unavailable = True
                 else:
@@ -294,6 +298,7 @@ class SessionInspection:
         """Exact tenant/session/run linkage; no positional prompt guessing."""
         from .session_transcript import public_transcript_attachments
         from .memory.artifacts import attachment_refs_for_messages_on_connection
+        from .memory.legacy_document_history import SessionProjectionGuard
         from .memory.message_parts import canonical_parts_for_messages_on_connection
         conn = await self.db._ensure_connected()
         from .responses import ResponsePolicy, display_text, for_reader
@@ -350,11 +355,11 @@ class SessionInspection:
                         if m["role"] in {"user", "assistant"} and m["status"] != "streaming"
                         and json.loads(m["raw_envelope_json"]).get("from_history") is not True}
             identifiers = [m["id"] for m in normalized]
-            refs = await attachment_refs_for_messages_on_connection(conn, identifiers)
-            # The host authorizer has checked this exact session. CAS parts
-            # inherit that message link; without a native AccessContext,
-            # custom views remain hidden rather than acquiring inferred ACLs.
-            ordered = await canonical_parts_for_messages_on_connection(conn, identifiers, access=None)
+            # Deduplicated files can carry receipts from more than this session.
+            guard = SessionProjectionGuard(lambda sid: self.authorize(context, sid, connection=conn))
+            refs = await attachment_refs_for_messages_on_connection(conn, identifiers, projection=guard)
+            ordered = await canonical_parts_for_messages_on_connection(conn, identifiers, access=None, projection=guard)
+            await guard.recheck()
             for message in normalized:
                 parts = ordered.get(message["id"])
                 if parts is None and message["id"] not in refs:

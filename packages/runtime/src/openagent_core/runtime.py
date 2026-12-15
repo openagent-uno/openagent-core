@@ -1166,19 +1166,24 @@ class Runtime:
         return record
 
     async def events(self, run_id: str, after: int, context: ExecutionContext) -> tuple[RunEvent,...]:
-        await self.authorize_replay(run_id, context)
+        from .memory.artifact_document_history import replay_events
+        record = await self.authorize_replay(run_id, context)
         rows = await self.services.store.events(run_id,after)
+        rows = await replay_events(self, context, record, rows)
         await self.authorize_replay(run_id, context)
         return rows
 
     async def events_page(self, run_id: str, after: int, context: ExecutionContext, *, limit: int = 1000) -> RunEventPage:
+        from .memory.artifact_document_history import replay_events
         RunEventPage.validate(after, limit)
-        await self.authorize_replay(run_id, context)
+        record = await self.authorize_replay(run_id, context)
         store = self.services.store
         window = getattr(store, "event_window", None)
         rows = await window(run_id, after, limit + 1) if window else await store.events(run_id, after)
+        page = RunEventPage.from_window(rows, after, limit)
+        events = await replay_events(self, context, record, page.events)
         await self.authorize_replay(run_id, context)
-        return RunEventPage.from_window(rows, after, limit)
+        return RunEventPage(events, page.cursor, page.has_more)
 
     async def retained_run_projection(self, run_id: str, context: ExecutionContext, *,
                                       after: int | None = None, limit: int = 1000) -> tuple[RunRecord, RunEventPage | None]:
@@ -1233,6 +1238,8 @@ class Runtime:
                     if event.payload.get("kind") == "done":
                         answer = event.payload.get("final_answer")
                         break
+            from .memory.artifact_document_history import replay_output
+            answer = await replay_output(self, context, record, answer)
             await self.authorize_replay(run_id, context)
         return RunFinalAnswer(run_id, run_id, dict(answer) if isinstance(answer, Mapping) else None)
 
