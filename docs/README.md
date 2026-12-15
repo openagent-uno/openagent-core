@@ -1,6 +1,9 @@
 # OpenAgent core documentation
 
-[Core 1.2.0 beta 4 candidate](releases/v1.2.0-beta.4.md) reauthorizes the
+[Core 1.2.0 beta 5 candidate](releases/v1.2.0-beta.5.md) preserves
+literal brackets in verified source credit.
+
+[Core 1.2.0 beta 4 release](releases/v1.2.0-beta.4.md) reauthorizes the
 exact read before source credit enters final answers and durable replay.
 
 [Core 1.2.0 beta 2](releases/v1.2.0-beta.2.md) adds authenticated private
