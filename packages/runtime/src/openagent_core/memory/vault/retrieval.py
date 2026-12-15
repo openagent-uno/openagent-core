@@ -271,7 +271,7 @@ class _PortableReader:
             return []
         space = await self.vault.resolve_space(self.context)
         records = await self.vault.recall(self.context, query=" ".join(terms), limit=min(limit, 8))
-        matches = []
+        candidates = []
         for item in records:
             ref = self.grants.get((self.context.agent_id, space, item["path"]))
             if ref is None or ref.revision != item["revision"]:
@@ -281,18 +281,23 @@ class _PortableReader:
                 if ref.block_ids is not None and part["block_id"] not in ref.block_ids:
                     continue
                 words = Counter(re.findall(r"[^\W_]+", part["search_text"].casefold()))
-                if any(words[term] for term in terms):
-                    matches.append((words, len(part["search_text"]), {**_record(row), **part}))
-        scores = _bm25([(words, size) for words, size, _ in matches], terms)
-        ranked = sorted((-score, index) for index, score in enumerate(scores))
-        return [{"id": index, **matches[index][2]} for _, index in ranked[:limit]]
+                candidates.append((words, len(part["search_text"]), {**_record(row), **part}))
+        # Frequencies cover only the passages of the recalled notes, so terms
+        # that occur together in the matches would weigh less than a term
+        # found alone. Rank by distinct query terms first; BM25 breaks ties.
+        scores = _bm25([(words, size) for words, size, _ in candidates], terms)
+        ranked, distinct = [], set(terms)
+        for index, ((words, _, _), score) in enumerate(zip(candidates, scores)):
+            if found := sum(1 for term in distinct if words[term]):
+                ranked.append((-found, -score, index))
+        return [{"id": index, **candidates[index][2]} for *_, index in sorted(ranked)[:limit]]
 
 
 def _bm25(documents, terms, k1=1.2, b=0.75):
-    """Score (term counts, length) pairs with the PostgreSQL adapter's Okapi BM25.
+    """Score (term counts, length) pairs with Okapi BM25 over the given passages.
 
-    Terms that occur in fewer matches weigh more, repeated terms saturate
-    and long passages are discounted relative to the average match.
+    Terms that occur in fewer passages weigh more, repeated terms saturate
+    and long passages are discounted relative to the average passage.
     """
     if not documents:
         return []

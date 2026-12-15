@@ -274,10 +274,7 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         for common in ("b-plans.md", "c-tiers.md", "e-pricing.md"):
             self.assertLess(paths.index("d-policy.md"), paths.index(common))
 
-    async def test_short_exact_passage_outranks_long_repetitive_passage(self):
-        await self.assert_ranked_by_rarity_and_length(self.retrieval(embed=None))
-
-    async def test_single_space_adapter_ranks_passages_by_rarity_and_length(self):
+    def single_space_retrieval(self):
         class LocalReader:
             authorizer = self.policy
             read = self.vault.read
@@ -285,8 +282,33 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
             resolve_space = staticmethod(self.vault.resolve_space)
             is_current_revision = self.vault.is_current_revision
 
-        retrieval = VaultRetrieval(LocalReader(), resolve_sources=self.sources)
-        await self.assert_ranked_by_rarity_and_length(retrieval)
+        return VaultRetrieval(LocalReader(), resolve_sources=self.sources)
+
+    async def test_short_exact_passage_outranks_long_repetitive_passage(self):
+        await self.assert_ranked_by_rarity_and_length(self.retrieval(embed=None))
+
+    async def test_single_space_adapter_ranks_passages_by_rarity_and_length(self):
+        await self.assert_ranked_by_rarity_and_length(self.single_space_retrieval())
+
+    async def assert_cooccurring_terms_rank_first(self, retrieval):
+        # Two query terms occur together in many passages and the third alone
+        # in a few others. Most of the corpus matches neither.
+        rules = "".join(f"\n## Rule {i}\nKubernetes ingress rule {i} sends host {i} to service {i}.\n"
+                        for i in range(8))
+        limits = "".join(f"\n## Limit {i}\nThe web console session timeout is {i} minutes.\n"
+                         for i in range(3))
+        beds = "".join(f"\n## Bed {i}\nThe garden hose number {i} waters bed {i}.\n" for i in range(60))
+        await self.add(self.actor, "console.md", "# Console\n" + limits)
+        await self.add(self.actor, "garden.md", "# Garden\n" + beds)
+        await self.add(self.actor, "ingress.md", "# Routing\n" + rules)
+        hits = await retrieval.recall(self.actor, "kubernetes ingress timeout", limit=20)
+        self.assertEqual([hit["path"] for hit in hits], ["ingress.md"] * 8 + ["console.md"] * 3)
+
+    async def test_passages_matching_more_query_terms_rank_first(self):
+        await self.assert_cooccurring_terms_rank_first(self.retrieval(embed=None))
+
+    async def test_single_space_adapter_ranks_passages_matching_more_query_terms_first(self):
+        await self.assert_cooccurring_terms_rank_first(self.single_space_retrieval())
 
     async def test_optional_pgvector_path_and_bounded_portable_fallback(self):
         await self.add(self.actor, "guide.md", "Astronomy")
@@ -316,7 +338,7 @@ class RecallTerms(unittest.TestCase):
             "¿Qué pasa si la factura de marzo no llega?": {"pasa", "factura", "marzo", "llega"},
             "Que se passe-t-il si la facture de mars n'arrive pas ?":
                 {"passe", "facture", "mars", "arrive"},
-            "Was passiert, wenn die Rechnung für März und April nicht ankommt?":
+            "Was passiert, wenn meine Rechnung für März und April nicht ankommt?":
                 {"passiert", "rechnung", "märz", "april", "ankommt"},
             "O que acontece se a fatura de março não chegar?":
                 {"acontece", "fatura", "março", "chegar"},
@@ -326,4 +348,18 @@ class RecallTerms(unittest.TestCase):
                 self.assertEqual(set(recall_terms(question)), expected)
 
     def test_words_with_content_meaning_in_another_language_remain_terms(self):
-        self.assertEqual(set(recall_terms("Can my son use the Plus plan?")), {"son", "use", "plus", "plan"})
+        questions = {
+            "Can my son use the Plus plan?": {"son", "use", "plus", "plan"},
+            "What about the EU?": {"eu"},
+            "SIM?": {"sim"},
+            "How do I pour it?": {"pour"},
+            "Does the MIT license apply?": {"mit", "license", "apply"},
+            "Can the app die on startup?": {"app", "die", "startup"},
+            "Pago por mes o por año?": {"pago", "mes", "año"},
+            "Tengo tres cuentas": {"tres", "cuentas"},
+            "Lo stato del rimborso?": {"stato", "rimborso"},
+            "Where is the quest log?": {"quest", "log"},
+        }
+        for question, expected in questions.items():
+            with self.subTest(question=question):
+                self.assertEqual(set(recall_terms(question)), expected)

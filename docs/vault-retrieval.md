@@ -96,11 +96,13 @@ Full-text search and cosine similarity produce independent candidate lists.
 Full-text search drops function words and conversational glue in English,
 Italian, Spanish, French, German and Portuguese, keeps up to twelve terms from
 both ends of the query, and matches passages containing any of them. Words
-that are content words in one of these languages, such as `son` or `plus`,
-remain terms. Matches are ranked with Okapi BM25 (k1 1.2, b 0.75): SQLite
-through FTS5, PostgreSQL in SQL over the matching passages. Rarer terms weigh
-more, repeated terms saturate, and long passages are discounted relative to
-the average match, so a short exact passage outranks a long repetitive one.
+that are also common content words, numbers or acronyms in one of these
+languages, such as `son`, `plus`, `die`, `mes`, `sim` or `eu`, remain terms.
+Matches are ranked with Okapi BM25 (k1 1.2, b 0.75) and corpus statistics:
+SQLite through FTS5 over its whole index, PostgreSQL in SQL over all
+authorized passages. Rarer terms weigh more, repeated terms saturate, and
+long passages are discounted relative to the average passage, so a short
+exact passage outranks a long repetitive one.
 The query is embedded once. PostgreSQL uses pgvector's exact cosine operator
 when the extension is installed and accessible. Vectors use portable real
 arrays so hosts can enable the extension later. Without the extension, small
@@ -111,8 +113,10 @@ or provider timeout preserves lexical results. Cancellation and permission
 failures propagate. Capture provider health and retry scheduling in the host.
 
 Other document adapters retain their native single-space lexical recall and
-revision checks. Their matching passages are ranked with the same BM25
-formula. Semantic indexing is available through the SQL adapter.
+revision checks. Without corpus statistics, their matching passages are
+ranked by the number of distinct query terms they contain, then by the same
+BM25 formula over the passages of the recalled notes. Semantic indexing is
+available through the SQL adapter.
 
 ## Qualification
 
