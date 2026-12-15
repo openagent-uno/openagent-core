@@ -85,12 +85,15 @@ Treat a failed mandatory read as a failed precondition for generation.
 ## Provisioning and indexing
 
 Run `await vault.initialize()` during provisioning. This creates derived
-passage and embedding tables, the PostgreSQL GIN or SQLite FTS5 index, and
-backfills older live revisions in bounded batches. SQL writers require access
-to the passage table and its generated key sequence, plus the embedding table.
-Writes, replacements, deletions and erasure update the derived data within the
-same document transaction. A forced index sync rebuilds passages. New text is
-searchable immediately.
+passage and embedding tables and the SQLite FTS5 index, stores the lexemes of
+PostgreSQL passages that have none, and backfills older live revisions in
+bounded batches. SQL writers require access to the passage table and its
+generated key sequence, plus the embedding table. Writes, replacements,
+deletions and erasure update the derived data within the same document
+transaction. On PostgreSQL the statement that writes a passage also stores
+its lexemes in the `lexemes` column, the `to_tsvector('simple', …)` of its
+text normalized like the query words (below). A forced index sync rebuilds
+passages. New text is searchable immediately.
 
 A trusted host worker runs `await reader.index(context, limit=64)` with a
 freshly authorized source resolver. The method returns the number of vectors
@@ -107,8 +110,8 @@ folding it to `ss` would leave German words without a match. The Greek final
 sigma is the exception. Lowercase text keeps `ς`, but PostgreSQL lowercases a
 capital `Σ` to `σ` in every position, so an all-caps word such as `ΟΔΟΣ`
 would never match `οδος`. Every `ς` therefore becomes `σ` in the query words,
-in the passage text PostgreSQL parses and in the
-single-space reader, as SQLite FTS5 folds it. The SQL adapter's native
+in the text from which PostgreSQL derives the stored passage lexemes and in
+the single-space reader, as SQLite FTS5 folds it. The SQL adapter's native
 recall over whole notes matches a word ending in `σ` in both spellings on
 PostgreSQL. Accents are compared as written: all-caps Greek, which drops
 them, matches the unaccented lowercase spelling on every backend.
@@ -136,15 +139,22 @@ authorized passages. Rarer terms weigh more, repeated terms saturate, and
 long passages are discounted relative to the average passage, so a short
 exact passage outranks a long repetitive one.
 
-The PostgreSQL statement starts from the authorized passages and reduces each
-one, once, to the candidate words it contains. It has no text-search
-predicate, so the full-text index cannot drive it, and it needs only the
-B-tree lookups of the granted notes and their passages, which YugabyteDB YSQL
-also provides. The statement text is constant, and after a few executions a
-pooled connection may reuse a generic plan that knows neither the grants nor
-the words. That plan does the same work as a custom one: it never reads other
-tenants' matches, and its cost grows with the number of authorized passages,
-not with the matches in the whole database.
+The PostgreSQL statement starts from the authorized passages and reduces the
+stored lexemes of each one, once, to the candidate words it contains. A
+passage written without lexemes, by an earlier version, is parsed from its
+text instead. The statement has no text-search predicate and the passages
+have no text index: it needs only the B-tree lookups of the granted notes and
+their passages, which YugabyteDB YSQL also provides. The statement text is
+constant, and after a few executions a pooled connection may reuse a generic
+plan that knows neither the grants nor the words. That plan does the same work
+as a custom one: it never reads other tenants' matches, and its cost grows
+with the number of authorized passages, not with the matches in the whole
+database.
+Reading stored lexemes instead of parsing every authorized passage on each
+recall makes it five to nine times faster.
+Storing and reading them needs a `tsvector` column, `to_tsvector`,
+`translate`, `setweight`, `ts_filter` and `coalesce`, which YugabyteDB YSQL
+inherits from PostgreSQL.
 
 The query is embedded once, and only when at least one authorized passage has
 a vector for the configured embedding key. Otherwise the provider is neither
@@ -177,6 +187,42 @@ recall returns, and granted notes that do not match, never become turn
 provenance. As with the SQL adapter, exposure is recorded for exactly the
 notes whose passages the recall returns.
 
+## Upgrading a PostgreSQL vault from an earlier preview
+
+Earlier previews created an expression GIN index, `oa_vault_passage_search`,
+that ranking no longer reads, and stored no lexemes. In its provisioning
+transaction `initialize()` drops that index, adds the nullable `lexemes`
+column without a default, which changes only the catalog, and stores the
+lexemes of every passage that has none with one `UPDATE … WHERE lexemes IS
+NULL`. Running it again repeats only that `UPDATE`, which then changes nothing
+and reads the table once: 0.2 s for 66,200 passages on a local PostgreSQL 17.
+The first run parses every passage once. For those 66,200 passages it took
+8 to 10 s. It wrote a new version of every row, the table grew from 121 MB of
+heap and a 25 MB index to 190 MB of heap and 80 MB of out-of-line lexemes
+until `VACUUM` made the old versions reusable, and `VACUUM FULL` brought the
+whole table, with its lexemes and indexes, to 164 MB. The cost grows with the passages,
+120 to 150 µs each on that machine, so a vault of a million passages needs a
+few minutes. The transaction holds an exclusive lock on the passage table from
+the index drop until it commits, so recalls and writes wait for it. On a large
+vault, either run `initialize()` in a maintenance window or prepare the table
+beforehand without that lock: drop the index concurrently, add the column and
+store the lexemes in short transactions, for example by ranges of `id`:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS oa_vault_passage_search;
+ALTER TABLE oa_vault_passages ADD COLUMN IF NOT EXISTS lexemes tsvector;
+UPDATE oa_vault_passages
+SET lexemes = to_tsvector('simple', translate(search_text, 'ς', 'σ'))
+WHERE id > :low AND id <= :high AND lexemes IS NULL;
+```
+
+`initialize()` then finds nothing left to change. Run it before starting
+writers of this version, whose statement writes the column. Writers of an
+earlier version leave it empty during a rolling upgrade. Their passages are
+still ranked correctly, from their text and at the earlier cost, until the
+next `initialize()` stores their lexemes. Ranked results are the same with or
+without stored lexemes.
+
 ## Qualification
 
 Run `python -m pytest tests/public/test_vault_retrieval.py tests/public/test_document_vault.py`.
@@ -187,7 +233,8 @@ cross-space and cross-tenant access, block filtering, stale revisions, provider
 timeouts, bounded fallback, erasure, rebuild, transactional publication,
 lexical ranking, multilingual function words, lowercasing of `ß`, lowercase
 and all-caps Greek with a final sigma on every backend, term selection within
-the authorized passages, the PostgreSQL plan for other tenants' matches,
+the authorized passages, the PostgreSQL plan for other tenants' matches, the
+stored PostgreSQL lexemes, the upgrade of a vault from an earlier preview,
 SQLite work that does not grow with matches times grants, the single-space
 reader's term order, native recall bound and exposure, and skipping the query
 embedding without vectors.

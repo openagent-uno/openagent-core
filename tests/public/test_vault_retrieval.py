@@ -572,6 +572,70 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("oa_vault_passage_search", set(indexes(plan[0]["Plan"])))
         self.assertEqual([row["path"] for row in rows], ["mine.md"])
 
+    async def stored_lexemes(self, path):
+        """Whether each passage of ``path`` stores the lexemes of its normalized text."""
+        async with self.engine.connect() as con:
+            return (await con.execute(sa.text(
+                "SELECT p.lexemes IS NOT NULL, "
+                "p.lexemes = to_tsvector('simple', translate(p.search_text, 'ς', 'σ')) "
+                "FROM oa_vault_passages p JOIN oa_vault_notes n ON n.id=p.note_id "
+                "WHERE n.tenant=:tenant AND n.path=:path ORDER BY p.ordinal"),
+                {"tenant": self.actor.tenant_id, "path": path})).all()
+
+    async def test_postgres_ranking_reads_the_lexemes_stored_with_each_passage(self):
+        if self.engine.dialect.name != "postgresql":
+            self.skipTest("PostgreSQL passage lexemes")
+        # The statement that writes a passage stores its lexemes, from text
+        # normalized like the query terms, and ranking reads them instead of
+        # parsing every authorized passage again.
+        await self.add(self.actor, "a.md", "Η ΟΔΟΣ ΕΙΝΑΙ ΚΛΕΙΣΤΗ.")
+        await self.add(self.actor, "b.md", "Die Straße ist gesperrt.")
+        self.assertEqual(await self.stored_lexemes("a.md"), [(True, True)])
+        retrieval = self.retrieval(embed=None)
+        mine = {"tenant": self.actor.tenant_id}
+        async with self.engine.begin() as con:
+            await con.execute(sa.text(
+                "UPDATE oa_vault_passages SET lexemes=to_tsvector('simple', 'heliograph') "
+                "WHERE note_id=(SELECT id FROM oa_vault_notes WHERE tenant=:tenant AND path='a.md')"),
+                mine)
+        self.assertEqual([hit["path"] for hit in await retrieval.recall(self.actor, "heliograph")],
+                         ["a.md"])
+        self.assertEqual(await retrieval.recall(self.actor, "οδος"), [])
+        # Passages that an earlier version wrote without lexemes rank from
+        # their text until initialize() stores them.
+        async with self.engine.begin() as con:
+            await con.execute(sa.text(
+                "UPDATE oa_vault_passages SET lexemes=NULL WHERE note_id IN "
+                "(SELECT id FROM oa_vault_notes WHERE tenant=:tenant)"), mine)
+        self.assertEqual([hit["path"] for hit in await retrieval.recall(self.actor, "ΟΔΟΣ")], ["a.md"])
+        self.assertEqual([hit["path"] for hit in await retrieval.recall(self.actor, "straße")],
+                         ["b.md"])
+        await self.vault.initialize()
+        self.assertEqual(await self.stored_lexemes("a.md"), [(True, True)])
+        self.assertEqual(await self.stored_lexemes("b.md"), [(True, True)])
+
+    async def test_initialize_upgrades_postgres_passages_of_earlier_versions(self):
+        if self.engine.dialect.name != "postgresql":
+            self.skipTest("PostgreSQL passage lexemes")
+        # Earlier versions stored no lexemes and created an expression GIN
+        # index on the passage text, which no statement reads and every
+        # passage write maintained.
+        await self.add(self.actor, "a.md", "Η ΟΔΟΣ ΕΙΝΑΙ ΚΛΕΙΣΤΗ.")
+        async with self.engine.begin() as con:
+            await con.execute(sa.text("ALTER TABLE oa_vault_passages DROP COLUMN IF EXISTS lexemes"))
+            await con.execute(sa.text(
+                "CREATE INDEX IF NOT EXISTS oa_vault_passage_search ON oa_vault_passages "
+                "USING GIN (to_tsvector('simple', search_text))"))
+        await self.vault.initialize()
+        await self.vault.initialize()
+        async with self.engine.connect() as con:
+            indexes = set((await con.execute(sa.text(
+                "SELECT indexname FROM pg_indexes WHERE tablename='oa_vault_passages'"))).scalars())
+        self.assertNotIn("oa_vault_passage_search", indexes)
+        self.assertEqual(await self.stored_lexemes("a.md"), [(True, True)])
+        hits = await self.retrieval(embed=None).recall(self.actor, "Ποια οδος;")
+        self.assertEqual([hit["path"] for hit in hits], ["a.md"])
+
     async def test_sqlite_ranking_reads_the_grants_once_per_recall(self):
         if self.engine.dialect.name != "sqlite":
             self.skipTest("SQLite statement plan")

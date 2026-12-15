@@ -38,6 +38,20 @@ embeddings = sa.Table(
 )
 
 
+# PostgreSQL stores the lexemes of every passage in a tsvector column,
+# ``lexemes``, which the statement that writes the passage fills. Ranking reads
+# them instead of parsing each authorized passage on every recall. The text is
+# normalized like the query terms (document_store.lexical_form): 'simple'
+# lowercases a capital "Σ" to "σ" but keeps a lowercase final "ς".
+_LEXEMES = "to_tsvector('simple', translate({}, 'ς', 'σ'))"
+_POSTGRES_INSERT = sa.text(f"""
+    INSERT INTO oa_vault_passages(note_id, revision, ordinal, block_id, title, excerpt,
+                                  search_text, lexemes)
+    VALUES (:note_id, :revision, :ordinal, :block_id, :title, :excerpt, :search_text,
+            {_LEXEMES.format(":search_text")})
+""")
+
+
 async def refresh_passages(connection, note_id, revision, content, title):
     # Some SQLite hosts disable FK enforcement, so explicitly remove vectors.
     previous = sa.select(passage_rows.c.id).where(passage_rows.c.note_id == note_id)
@@ -47,9 +61,10 @@ async def refresh_passages(connection, note_id, revision, content, title):
         return
     if revision is None:
         revision = await connection.scalar(sa.select(notes.c.revision).where(notes.c.id == note_id))
+    insert = _POSTGRES_INSERT if connection.dialect.name == "postgresql" else passage_rows.insert()
     rows = enumerate(passages(content, title))
     while batch := list(islice(rows, 128)):
-        await connection.execute(passage_rows.insert(), [
+        await connection.execute(insert, [
             {"note_id": note_id, "revision": revision, "ordinal": ordinal, **item}
             for ordinal, item in batch
         ])
@@ -58,10 +73,24 @@ async def refresh_passages(connection, note_id, revision, content, title):
 async def initialize_passages(connection):
     """Install full-text search and backfill notes that predate passage indexing."""
     if connection.dialect.name == "postgresql":
-        await connection.execute(sa.text("""
-            CREATE INDEX IF NOT EXISTS oa_vault_passage_search ON oa_vault_passages
-            USING GIN (to_tsvector('simple', search_text))
-        """))
+        # Ranking reads the stored lexemes of the authorized passages and no
+        # text index. Earlier previews created an expression GIN index that no
+        # statement reads any longer but every passage write maintained.
+        await connection.execute(sa.text("DROP INDEX IF EXISTS oa_vault_passage_search"))
+        columns = await connection.run_sync(
+            lambda sync: {column["name"] for column in sa.inspect(sync).get_columns("oa_vault_passages")})
+        if "lexemes" not in columns:
+            # A nullable column without a default is added without rewriting
+            # the table.
+            await connection.execute(sa.text("ALTER TABLE oa_vault_passages ADD COLUMN lexemes tsvector"))
+        # Passages written before this column, or by an earlier version during
+        # a rolling upgrade, have none. Ranking derives their lexemes from the
+        # text until they are stored, so this is a one-time cost, not a
+        # condition for correct results. Once every passage has its lexemes,
+        # the statement only scans the table.
+        await connection.execute(sa.text(
+            f"UPDATE oa_vault_passages SET lexemes={_LEXEMES.format('search_text')} "
+            "WHERE lexemes IS NULL"))
     else:
         await connection.execute(sa.text("""
             CREATE VIRTUAL TABLE IF NOT EXISTS oa_vault_passage_fts
@@ -213,9 +242,9 @@ class SqlPassageStore:
         # work follows the authorized passages under any plan. Candidates are
         # compared through the lexemes PostgreSQL derives from them, as for
         # the passage text. The first ``budget`` candidate lexemes that occur,
-        # in priority order, are the query. Both sides spell every final
-        # sigma "σ" (document_store.lexical_form): 'simple' lowercases a
-        # capital "Σ" to "σ" but keeps a lowercase final "ς".
+        # in priority order, are the query.
+        # Each passage's lexemes are stored when it is written; a passage
+        # written by an earlier version without them is parsed here.
         # Okapi BM25 with FTS5's defaults and the length in characters. The
         # passage count, average length and document frequencies cover every
         # authorized passage. Rarer terms weigh more, repeated terms saturate
@@ -226,10 +255,10 @@ class SqlPassageStore:
             , pool AS (
                 SELECT e.lexeme, q.priority
                 FROM jsonb_to_recordset(CAST(:pool AS jsonb)) AS q(term text, priority int)
-                CROSS JOIN LATERAL unnest(to_tsvector('simple', translate(q.term, 'ς', 'σ'))) e
+                CROSS JOIN LATERAL unnest({_LEXEMES.format("q.term")}) e
             ), authorized AS MATERIALIZED (
                 SELECT p.id, char_length(p.search_text) AS size,
-                       ts_filter(setweight(to_tsvector('simple', translate(p.search_text, 'ς', 'σ')), 'A',
+                       ts_filter(setweight(coalesce(p.lexemes, {_LEXEMES.format("p.search_text")}), 'A',
                                            (SELECT array_agg(s.lexeme) FROM pool s)), '{{a}}') AS found
                 {self.join}
             ), corpus AS (
