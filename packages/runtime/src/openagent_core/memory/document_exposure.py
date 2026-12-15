@@ -18,6 +18,8 @@ class _Turn:
     seen: set = field(default_factory=set)
     tokens: set = field(default_factory=set)
     guarded: bool = False
+    outputs: dict = field(default_factory=dict)
+    staging: object | None = None
 
 
 @contextmanager
@@ -30,11 +32,14 @@ def document_turn(runtime, context, run_id):
     ):
         yield
         return
-    token = _active.set(_Turn(runtime, context, run_id) if run_id is not None else None)
+    turn = _Turn(runtime, context, run_id) if run_id is not None else None
+    token = _active.set(turn)
     try:
         yield
     finally:
         _active.reset(token)
+        if turn and turn.staging is not None:
+            turn.staging.close()
 
 
 def note_sources(scope):
@@ -204,6 +209,18 @@ async def authorize_document_history(runtime, viewer, *, run_id=None, session_id
     turn = _active.get()
     if turn is not None and turn.runtime is runtime:
         await _inherit(vault, turn, tokens)
+
+
+def document_output_turn(runtime, context, run_id):
+    from ..runtime import current_execution_context, current_runtime, current_run_id
+
+    turn = _active.get()
+    if (turn is None or not turn.tokens or not turn.guarded or turn.runtime is not runtime
+            or turn.context is not context or turn.run_id != run_id or not run_id
+            or current_execution_context() is not context or current_runtime() is not runtime
+            or current_run_id() != run_id):
+        raise PermissionError("Attachment delivery requires a live protected turn")
+    return turn
 
 
 def has_document_exposure():
