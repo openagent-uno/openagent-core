@@ -128,7 +128,10 @@ spelled `σ` and `ς`. Respelling a letter moves no token boundary, so each
 distinct word of the query as written is required in any spelling found at its
 positions. `ts_rank` then weighs as many words as for the query as written,
 so the notes that earlier previews found keep their order, unless a note
-writes a word in both spellings, whose occurrences then all count. Notes that
+writes a word in both spellings. `ts_rank` then reads the two spellings as two
+different query words standing close together, so such a note, for example an
+all-caps heading above the same word in lowercase, can rank above a note where
+the query words are adjacent. Notes that
 write a word only in the other spelling are ranked among them by the same
 measure. Any other query is the `plainto_tsquery` statement of earlier
 previews. SQLite FTS5 instead requires each whitespace-separated piece of the
