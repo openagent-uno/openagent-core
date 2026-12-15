@@ -222,9 +222,9 @@ Hosts with sandbox readers may explicitly register an
 `attachments.publisher`. Its async `publish(context, path)` must authorize the
 current context, use the host-selected reader and return the session-linked ref
 from `ArtifactRepository.upload`. Core does not discover a device by tool name
-or grant filesystem access. The standard `send_file_to_user` tool uses this
-publisher for ordinary turns. A Runtime without it reports capability unavailable
-without examining the path. Historical standalone Stream callers outside Runtime keep their
+or grant filesystem access. For ordinary path-based sends, `send_file_to_user` uses
+this publisher. Without it, Runtime reports the capability unavailable before
+examining the path. Standalone Stream callers outside Runtime keep their
 existing delivery contract.
 
 Engine resolves delivered markers only against already-published CAS bytes in
@@ -265,6 +265,29 @@ This verification requires the runtime's own canonical SQLite database.
 Embedded hosts without verifiable input provenance get no matches or delivery
 marker through this path.
 
+### Choosing a delivery mode
+
+Decide what the user should receive before choosing a tool. Automatic document
+recall can make a turn depend on protected sources even when the user has
+only asked for a file.
+
+| Requested result | Tool call | Required authority |
+| --- | --- | --- |
+| The original bytes | `find_session_attachments(query)` then `resend_session_attachment(artifact_id)` | Current session read and publication rights. Protected turns also require an eligible original input. |
+| A new short text export | `send_file_to_user(filename="counts.csv", text="item,count\nblue,7\n")` | A content publisher for ordinary turns or an authorized document sink for protected turns. |
+| An archive, binary or larger export | `send_file_to_user(path=absolute_path)` | An authorized file reader. Protected turns require an isolated reader on the document sink. |
+
+Keep path and inline arguments separate. A failed call that supplies an
+`output_directory` is a staging instruction. Write the new export there in
+the same turn, then call the tool with the resulting path. Keep that location
+out of public messages and history. If authorization fails, stop. Switching
+to a different publisher would bypass the source checks.
+
+Include the exact returned marker in the final answer. Only a selected
+attachment in the authorized answer is ready for rendering. See
+[omitted markers and bounded correction](final-answer.md#prepared-files-omitted-by-the-final-answer)
+for how an attested answer can be corrected without rerunning the export.
+
 ### Generated files in a protected document turn
 
 For a new text file, use `send_file_to_user(filename="report.md", text=body)`.
@@ -276,6 +299,10 @@ the returned size and digest.
 An application host can also explicitly enable `send_file_to_user` in private,
 interactive document-dependent turns. Register a `DocumentAttachmentSink`
 with the existing SQLite repository on the runtime's canonical database.
+Use the concrete `DocumentAttachmentSink` and `ArtifactRepository` types.
+The repository must share the executor's memory database instance and
+resolve to the session store's database file. A second connection to the
+same filename is insufficient.
 
 ```python
 from openagent_core.artifacts import DocumentAttachmentSink
@@ -289,7 +316,8 @@ registry.bind(DocumentAttachmentSink, DocumentAttachmentSink(
 
 The async `authorize(context)` must verify the live authenticated application
 origin and reject channels and other origins by raising `PermissionError`.
-Successful checks return `None`. Without `read_file`, the host enables only
+Successful checks return `None`. The authenticated author must be the
+initiator, authority and sole recipient. Without `read_file`, the host enables only
 inline text generation. With the optional local reader, a rejected path
 returns an `output_directory` in the tool result. Generate the file directly
 in this ephemeral per-turn directory and retry with its absolute path. The reader

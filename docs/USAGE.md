@@ -285,6 +285,14 @@ not install the tools or authenticate the application's users. Tools may also
 be called directly without this host. See its [README](../packages/capability-host/README.md)
 and the [Tools usage guide](https://github.com/openagent-uno/openagent-tools/blob/main/docs/USAGE.md).
 
+## Sending a file in a reply
+
+For an existing upload, a new text export or a binary file, follow the
+[delivery mode guide](attachments.md#choosing-a-delivery-mode). Hosts that
+enable automatic document recall should also configure the
+[private document sink](attachments.md#generated-files-in-a-protected-document-turn)
+if they want to support generated attachments in those turns.
+
 ### Binary files returned by tools
 
 A tool can offer a bounded embedded MCP resource with a base64 `blob` and

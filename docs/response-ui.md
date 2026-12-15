@@ -27,6 +27,15 @@ Resolve files against the returned segment and current session before display.
 Dismissed, revoked, missing and unavailable files must be removed from the
 approved set. Omit tool previews and input attachments from that set.
 
+Render a file once at its position in `parts`. Use the selected attachment
+references to resolve those parts. On reopen, obtain a fresh authorized
+answer and rebuild that set. A previously resolved URL or a tool's delivery
+marker cannot authorize a download. Keep the other visible parts when a
+single attachment becomes unavailable. If access to the entire conversation
+is denied, discard its displayed content. See
+[attachment delivery](attachments.md#choosing-a-delivery-mode) and
+[document source checks](memory-access.md#sqlite-attachments).
+
 ```ts
 import {orderedResponseParts} from '@openagent/response-ui'
 import {mountResponse} from '@openagent/response-ui/dom'
