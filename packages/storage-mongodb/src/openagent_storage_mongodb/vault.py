@@ -15,7 +15,6 @@ from openagent_core.memory.vault.document_store import (
     RevisionConflict,
     document_scope,
     dream_enrollment_check,
-    lexical_form,
     note_path,
     recall_terms,
 )
@@ -24,6 +23,14 @@ from openagent_core.memory.vault.privacy import require_unprotected_execution
 from openagent_core.runtime import current_run_id
 
 from .db import MongoTransactions, check_limit, now_ms, stable_key
+
+try:
+    from openagent_core.memory.vault.document_store import lexical_form
+except ImportError:
+    # Runtimes before 1.2.0b1+vault.6 satisfy this distribution's pin but
+    # have no lexical_form. Lowercase as it does, with every "ς" spelled "σ".
+    def lexical_form(text: str) -> str:
+        return text.lower().replace("ς", "σ")
 
 PROJECTION = {"_id": 0, "path": 1, "revision": 1, "title": 1}
 SCOPE_INDEX = [("tenant", 1), ("agent", 1), ("space", 1)]

@@ -97,9 +97,14 @@ Standalone composition uses its SQLite-backed services.
   work that never started from work with an uncertain external effect.
 - The vault uses indexed lexical search on MongoDB Community and keeps
   revisions, backlinks and deletion in the owning space. Search and recall
-  lowercase query words like the SQL adapters instead of case-folding them,
-  so `Straße` keeps its `ß`, and spell a final sigma `σ`; explicit search,
-  which also requires each word literally, accepts it in either spelling.
+  lowercase query words in Python like SQL recall instead of case-folding
+  them, so `Straße` keeps its `ß`, and spell a final sigma `σ`; explicit
+  search, which also requires each word literally, accepts it in either
+  spelling and compares accents as written, while recall uses only the text
+  index, which ignores diacritics. A word with the capital `İ` is missed, as
+  in SQL recall (see [vault retrieval](vault-retrieval.md)). The adapter
+  also imports with the earlier `1.2.0b1+vault` runtimes that its
+  `openagent-core==1.2.0b1` requirement admits.
   Forgetting a note
   invalidates its receipts and removes derived revisions, restoring independent
   earlier versions when available. SQL-specific historical import and
