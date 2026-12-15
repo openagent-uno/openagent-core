@@ -104,8 +104,12 @@ _SQLITE_GRANTS = """
            json_extract(value,'$.revision') AS revision, json_extract(value,'$.blocks') AS blocks
     FROM json_each(:grants)
 """
+# Each grant names one note, found through the unique note key. SQLite
+# otherwise reads the tenant's notes first and scans every grant for each of
+# them. CROSS JOIN, which PostgreSQL does not accept with ON, keeps the grants
+# in its outer loop.
 _NOTES = """
-    FROM allowed g JOIN oa_vault_notes n
+    FROM allowed g {} oa_vault_notes n
       ON n.tenant=:tenant AND n.agent=g.owner_agent AND n.space=g.space AND n.path=g.path
      AND n.revision=g.revision AND n.content IS NOT NULL
 """
@@ -130,9 +134,10 @@ class SqlPassageStore:
         self.params = _params(tenant, grants)
         self.postgres = engine.dialect.name == "postgresql"
         self.cte = "WITH allowed AS (" + (_POSTGRES_GRANTS if self.postgres else _SQLITE_GRANTS) + ") "
+        self.notes = _NOTES.format("JOIN" if self.postgres else "CROSS JOIN")
         member = ("g.blocks ? p.block_id" if self.postgres
                   else "p.block_id IN (SELECT value FROM json_each(g.blocks))")
-        self.join = _NOTES + """
+        self.join = self.notes + """
             JOIN oa_vault_passages p ON p.note_id=n.id AND p.revision=n.revision
         """ + f" AND (g.blocks IS NULL OR {member}) "
 
@@ -143,13 +148,13 @@ class SqlPassageStore:
     async def documents(self):
         return await self._rows(
             "SELECT n.agent AS owner_agent, n.space, n.path, n.revision, n.title, n.content "
-            + _NOTES + " ORDER BY n.agent, n.space, n.path"
+            + self.notes + " ORDER BY n.agent, n.space, n.path"
         )
 
     async def assert_current(self, refs):
         if not refs:
             return
-        query = self.cte + "SELECT count(*) " + _NOTES
+        query = self.cte + "SELECT count(*) " + self.notes
         async with self.engine.connect() as con:
             count = await con.scalar(sa.text(query), _params(self.params["tenant"], refs))
         if count != len(refs):
@@ -168,18 +173,26 @@ class SqlPassageStore:
         if not self.postgres:
             # Select the terms over the same grants, then let FTS5 rank the
             # matches with Okapi BM25. Terms are bound as quoted phrases.
+            # FTS5 finds the matches of every tenant. Joining each match to
+            # the grants would read all of them again for every match.
+            # Instead each match is looked up among the ids of the authorized
+            # passages, which SQLite collects once per statement, driven by
+            # the grants, into an index.
+            granted = f"m.id IN (SELECT p.id {self.join})"
             select = f"""
                 , pool AS (SELECT key AS priority, value AS term FROM json_each(:pool))
                 SELECT q.term FROM pool q WHERE EXISTS (
-                    SELECT 1 {self.join}
-                    JOIN oa_vault_passage_fts ON oa_vault_passage_fts.rowid=p.id
-                    WHERE oa_vault_passage_fts MATCH '"' || q.term || '"'
+                    SELECT 1 FROM oa_vault_passage_fts
+                    JOIN oa_vault_passages m ON m.id=oa_vault_passage_fts.rowid
+                    WHERE oa_vault_passage_fts MATCH '"' || q.term || '"' AND {granted}
                 ) ORDER BY q.priority LIMIT :budget
             """
             rank = f"""
-                SELECT {_HIT} {self.join}
-                JOIN oa_vault_passage_fts ON oa_vault_passage_fts.rowid=p.id
-                WHERE oa_vault_passage_fts MATCH :words ORDER BY rank, p.id LIMIT :limit
+                SELECT m.id, o.agent AS owner_agent, o.space, o.path, o.revision, m.block_id,
+                       m.title, m.excerpt
+                FROM oa_vault_passage_fts JOIN oa_vault_passages m ON m.id=oa_vault_passage_fts.rowid
+                JOIN oa_vault_notes o ON o.id=m.note_id
+                WHERE oa_vault_passage_fts MATCH :words AND {granted} ORDER BY rank, m.id LIMIT :limit
             """
             async with self.engine.connect() as con:
                 found = (await con.execute(sa.text(self.cte + select), {

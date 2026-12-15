@@ -116,7 +116,12 @@ match. A word that matches no authorized passage cannot score, so it never
 takes a place from one that does, and words found only in other tenants,
 documents outside the grants or ungranted blocks do not count. PostgreSQL
 selects the terms in the ranking statement itself; SQLite selects them in a
-preceding statement over the same grants.
+preceding statement over the same grants. SQLite reads the grants once, finds
+each granted note through its unique key, and checks every FTS5 match, which
+may belong to any tenant, against the ids of the authorized passages, which it
+collects into an index once per statement. Its work grows with the grants,
+the authorized passages and the matches, but not with the matches times the
+grants.
 Matches are ranked with Okapi BM25 (k1 1.2, b 0.75) and corpus statistics:
 SQLite through FTS5 over its whole index, PostgreSQL in SQL over all
 authorized passages. Rarer terms weigh more, repeated terms saturate, and
@@ -174,8 +179,9 @@ cross-space and cross-tenant access, block filtering, stale revisions, provider
 timeouts, bounded fallback, erasure, rebuild, transactional publication,
 lexical ranking, multilingual function words, lowercasing of `ß` and a final
 `ς`, term selection within the authorized passages, the PostgreSQL plan for
-other tenants' matches, the single-space reader's term order, native recall
-bound and exposure, and skipping the query embedding without vectors.
+other tenants' matches, SQLite work that does not grow with matches times
+grants, the single-space reader's term order, native recall bound and
+exposure, and skipping the query embedding without vectors.
 
 `benchmarks/vault_lexical_plans.py` measures the PostgreSQL statement on one
 pooled connection with forced custom plans, forced generic plans and the

@@ -564,6 +564,46 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("oa_vault_passage_search", set(indexes(plan[0]["Plan"])))
         self.assertEqual([row["path"] for row in rows], ["mine.md"])
 
+    async def test_sqlite_ranking_reads_the_grants_once_per_recall(self):
+        if self.engine.dialect.name != "sqlite":
+            self.skipTest("SQLite statement plan")
+        # Another tenant holds many more passages with the query word, which
+        # FTS5 returns along with the granted ones. Joining every match to
+        # the grants must not read all grants again for each match, so a
+        # recall over ten times the grants does about the same work.
+        other = uuid4().hex
+        async with self.engine.begin() as con:
+            for tenant, prefix, count in ((other, "other", 1500), (self.actor.tenant_id, "mine", 300)):
+                for index in range(count):
+                    note = await con.scalar(sa.text(
+                        "INSERT INTO oa_vault_notes(tenant, agent, space, path, revision, title, "
+                        "content) VALUES (:tenant, 'reader', 'private', :path, 1, 'T', 'Lighthouse') "
+                        "RETURNING id"), {"tenant": tenant, "path": f"{prefix}{index}.md"})
+                    await con.execute(sa.text(
+                        "INSERT INTO oa_vault_passages(note_id, revision, ordinal, block_id, title, "
+                        "excerpt, search_text) VALUES (:note, 1, 0, 'body', 'T', :text, :text)"),
+                        {"note": note, "text": f"Lighthouse keeper {index}"})
+        grants = [VaultSource("reader", "private", f"mine{index}.md", 1) for index in range(300)]
+        async with self.engine.connect() as con:
+            driver = (await con.get_raw_connection()).driver_connection
+        work = []
+
+        def step():
+            work[-1] += 1
+            return 0
+
+        retrieval = self.retrieval(embed=None)
+        for count in (30, 300):
+            self.refs = grants[:count]
+            work.append(0)
+            await driver.set_progress_handler(step, 100)
+            try:
+                hits = await retrieval.recall(self.actor, "lighthouse", limit=5)
+            finally:
+                await driver.set_progress_handler(None, 0)
+            self.assertEqual(len(hits), 5)
+        self.assertLess(work[1], 3 * work[0], work)
+
 
 @unittest.skipUnless(os.getenv("OPENAGENT_TEST_POSTGRES_URL"), "requires dedicated test PostgreSQL")
 class PostgresPassageRetrieval(PassageRetrieval):
