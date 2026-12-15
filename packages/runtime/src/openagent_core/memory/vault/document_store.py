@@ -142,101 +142,79 @@ async def require_dream_run_enrollment(runtime, context):
         await check(scope)
 
 
+# Function words and conversational glue in English, Italian, Spanish,
+# French, German and Portuguese. They occur in nearly every passage of their
+# language, so as recall terms they only reward long text. Words that are
+# also common content words in one of these languages ("son", "hat", "war",
+# "plus", "car", "comment", "os", "ai", "man", "mal", "bin") stay terms.
+# Entries are casefolded; single characters are never terms.
+_FUNCTION_WORDS = frozenset("""
+    about after all also am an and any are as at be been before being both but
+    by can could did do does doing done each either for from had has have having
+    he her here hers him his how if in into is it its itself just me mine more
+    most much my myself neither no nor not now of on only or other our ours own
+    same she should since so some such than that the their theirs them then
+    there these they this those though through to too until us very was we were
+    what whatever when where whether which while who whom whose why will with
+    within without would yet you your yours yourself please tell hello hi hey
+    thank thanks dear regards don doesn didn isn aren wasn weren hasn haven
+    hadn couldn shouldn wouldn ve re ll im
+
+    il lo la gli le un uno una di da in con su per tra fra del dello della dei
+    degli delle al allo alla agli alle dal dallo dalla dai dagli dalle nel
+    nello nella nei negli nelle sul sullo sulla sui sugli sulle dell all dall
+    nell sull io tu lui lei noi voi loro mi ti ci vi si ne ce mio mia miei mie
+    tuo tua tuoi tue suo sua suoi sue nostro nostra nostri nostre vostro vostra
+    vostri vostre questo questa questi queste quello quella quelli quelle quel
+    quest che chi cui non ma se perché perche anche ancora già gia più piu
+    molto poi però pero oppure come dove quando quale quali quanto quanta
+    quanti quante cosa sono sei siamo siete era ero erano essere stato stata ho
+    hai ha abbiamo avete hanno avere posso puoi può puo possiamo vorrei voglio
+    sapere ciao salve buongiorno buonasera grazie
+
+    el los las unos unas de del al en con por para sin sobre entre hasta desde
+    ni que qué quien quién quienes cual cuál cuales cuáles cuando cuándo donde
+    dónde como cómo porque porqué cuanto cuánto pero mas más muy ya también
+    tambien aunque sí yo tú él ella ellos ellas usted ustedes nosotros nosotras
+    vosotros nos le les mis tus su sus nuestro nuestra nuestros nuestras
+    vuestro vuestra este esta esto estos estas ese esa eso esos esas aquel
+    aquella es soy eres somos está están estoy estás estaba fue ser estar he
+    hemos han hay haber tengo tiene tienen puedo puede pueden quiero quisiera
+    hola gracias saludos
+
+    les une des du au aux dans sous par pour avec sans chez vers et ou où mais
+    donc qu qui quoi quel quelle quels quelles dont pourquoi quand combien ce
+    cet cette ces ça ca cela ceci elle ils elles on nous vous je moi toi leur
+    leurs mon ma mes ton ta tes sa ses notre votre vos ne pas très tres aussi
+    encore déjà deja est suis sont sommes êtes etes était etait été ete être
+    etre avons avez ont avoir peux peut pouvez puis veux voudrais bonjour
+    bonsoir merci salut svp
+
+    der die das den dem des ein eine einen einem einer eines und oder aber denn
+    doch sondern dass ob wenn weil als wie was wo wer wen wem wann warum wieso
+    welche welcher welches welchen nicht kein keine keinen keinem keiner ist
+    sind bist sein seid waren wird werden wurde wurden habe haben hast hatte
+    kann können kannst könnte muss müssen soll sollte möchte ich du er sie es
+    wir ihr mich mir dich dir euch sich ihm ihn ihnen mein meine meinen meinem
+    meiner dein deine seine ihre unser unsere mit von zu zum zur auf aus bei
+    nach für über unter vor um bis durch gegen ohne seit noch nur schon sehr
+    hier dort ja nein bitte danke hallo
+
+    um uma uns umas do dos das no na nas ao aos às quem quais onde pelo pela
+    pelos pelas com sem até mais muito já não nao sim eu ele eles você voce
+    vocês voces nós lhe lhes meu minha meus minhas teu seu sua seus suas nosso
+    nossa nossos nossas isto essa isso aquele aquilo são sao sou estão estao
+    tem têm tenho ter pode podem quero gostaria olá ola obrigado obrigada oi
+""".split())
+
+
 def recall_terms(query: str) -> list[str]:
     # Bound work even for an unstructured prompt. Questions on either end
     # remain eligible when the host has no dedicated query selector.
     sample = query if len(query) <= 8192 else query[:4096] + " " + query[-4096:]
     words = re.findall(r"[^\W_]+", sample.casefold())
-    # Interrogatives and common conversational glue rarely identify notes.
     # Single-character tokens still work through explicit vault search.
-    stop = {
-        "the",
-        "and",
-        "that",
-        "this",
-        "which",
-        "where",
-        "when",
-        "what",
-        "how",
-        "you",
-        "your",
-        "are",
-        "can",
-        "could",
-        "have",
-        "with",
-        "for",
-        "from",
-        "would",
-        "please",
-        "tell",
-        "about",
-        "che",
-        "cosa",
-        "come",
-        "dove",
-        "quale",
-        "quali",
-        "quando",
-        "con",
-        "per",
-        "una",
-        "uno",
-        "dei",
-        "del",
-        "della",
-        "delle",
-        "degli",
-        "nel",
-        "nella",
-        "sono",
-        "puoi",
-        "sapere",
-        "vorrei",
-        "mio",
-        "mia",
-        "miei",
-        "mie",
-        "nostro",
-        "nostra",
-        "ho",
-        "alla",
-        "la",
-        "il",
-        "le",
-        "lo",
-        "gli",
-        "un",
-        "in",
-        "di",
-        "da",
-        "al",
-        "su",
-        "si",
-        "mi",
-        "perché",
-        "is",
-        "it",
-        "on",
-        "of",
-        "to",
-        "at",
-        "or",
-        "be",
-        "we",
-        "us",
-        "my",
-        "me",
-        "if",
-        "as",
-        "do",
-        "an",
-        "by",
-        "so",
-        "am",
-    }
-    words = [w for w in words if 2 <= len(w) <= 64 and w not in stop]
+    words = [w for w in words if 2 <= len(w) <= 64 and w not in _FUNCTION_WORDS]
     # Alternate ends to keep both subject and trailing question in the term
     # budget. Exact terms are always bound parameters, never FTS operators.
     terms = []

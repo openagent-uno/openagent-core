@@ -158,22 +158,44 @@ class SqlPassageStore:
     async def lexical(self, terms, limit):
         if not terms:
             return []
-        if self.postgres:
-            query = f"""
-                SELECT {_HIT} {self.join}
-                WHERE to_tsvector('simple', p.search_text) @@ to_tsquery('simple', :words)
-                ORDER BY ts_rank_cd(to_tsvector('simple', p.search_text), to_tsquery('simple', :words)) DESC,
-                         p.id LIMIT :limit
-            """
-            words = " | ".join(terms)
-        else:
+        if not self.postgres:
+            # FTS5 ranks matches with Okapi BM25.
             query = f"""
                 SELECT {_HIT} {self.join}
                 JOIN oa_vault_passage_fts ON oa_vault_passage_fts.rowid=p.id
                 WHERE oa_vault_passage_fts MATCH :words ORDER BY rank, p.id LIMIT :limit
             """
             words = " OR ".join(f'"{word}"' for word in terms)
-        return await self._rows(query, words=words, limit=limit)
+            return await self._rows(query, words=words, limit=limit)
+        # Okapi BM25 over the matching passages with FTS5's defaults and the
+        # length in characters. Rarer terms weigh more, repeated terms saturate
+        # and long passages are discounted relative to the average match.
+        # ts_rank_cd instead adds up every occurrence of an OR term, and none
+        # of its normalizations keeps a long repetitive passage below a short
+        # exact one. Only the query lexemes of each match are unnested.
+        query = f"""
+            , matched AS MATERIALIZED (
+                SELECT {_HIT}, char_length(p.search_text) AS size,
+                       ts_filter(setweight(to_tsvector('simple', p.search_text), 'A',
+                                           tsvector_to_array(to_tsvector('simple', :text))), '{{a}}') AS found
+                {self.join}
+                WHERE to_tsvector('simple', p.search_text) @@ to_tsquery('simple', :words)
+            ), postings AS (
+                SELECT m.id, m.size, cardinality(e.positions) AS tf,
+                       count(*) OVER (PARTITION BY e.lexeme) AS df
+                FROM matched m CROSS JOIN LATERAL unnest(m.found) e
+            ), scores AS (
+                SELECT t.id, sum(ln(1 + (c.total - t.df + 0.5) / (t.df + 0.5)) * t.tf * 2.2
+                                 / (t.tf + 1.2 * (0.25 + 0.75 * t.size / c.average))) AS score
+                FROM postings t
+                CROSS JOIN (SELECT count(*) AS total, avg(size) AS average FROM matched) c
+                GROUP BY t.id
+            )
+            SELECT m.id, m.owner_agent, m.space, m.path, m.revision, m.block_id, m.title, m.excerpt
+            FROM matched m LEFT JOIN scores s ON s.id=m.id
+            ORDER BY coalesce(s.score, 0) DESC, m.id LIMIT :limit
+        """
+        return await self._rows(query, words=" | ".join(terms), text=" ".join(terms), limit=limit)
 
     async def pending(self, model, limit):
         return await self._rows(f"""

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 import math
@@ -271,7 +271,7 @@ class _PortableReader:
             return []
         space = await self.vault.resolve_space(self.context)
         records = await self.vault.recall(self.context, query=" ".join(terms), limit=min(limit, 8))
-        results = []
+        matches = []
         for item in records:
             ref = self.grants.get((self.context.agent_id, space, item["path"]))
             if ref is None or ref.revision != item["revision"]:
@@ -280,8 +280,30 @@ class _PortableReader:
             for part in passages(row["content"], row["title"] or ""):
                 if ref.block_ids is not None and part["block_id"] not in ref.block_ids:
                     continue
-                words = set(re.findall(r"[^\W_]+", part["search_text"].casefold()))
-                count = len(words.intersection(terms))
-                if count:
-                    results.append({"id": len(results), "overlap": count, **_record(row), **part})
-        return sorted(results, key=lambda item: -item["overlap"])[:limit]
+                words = Counter(re.findall(r"[^\W_]+", part["search_text"].casefold()))
+                if any(words[term] for term in terms):
+                    matches.append((words, len(part["search_text"]), {**_record(row), **part}))
+        scores = _bm25([(words, size) for words, size, _ in matches], terms)
+        ranked = sorted((-score, index) for index, score in enumerate(scores))
+        return [{"id": index, **matches[index][2]} for _, index in ranked[:limit]]
+
+
+def _bm25(documents, terms, k1=1.2, b=0.75):
+    """Score (term counts, length) pairs with the PostgreSQL adapter's Okapi BM25.
+
+    Terms that occur in fewer matches weigh more, repeated terms saturate
+    and long passages are discounted relative to the average match.
+    """
+    if not documents:
+        return []
+    average = sum(size for _, size in documents) / len(documents)
+    weights = {}
+    for term in set(terms):
+        frequency = sum(term in words for words, _ in documents)
+        weights[term] = math.log(1 + (len(documents) - frequency + 0.5) / (frequency + 0.5))
+    scores = []
+    for words, size in documents:
+        norm = k1 * (1 - b + b * size / average)
+        scores.append(sum(weight * words[term] * (k1 + 1) / (words[term] + norm)
+                          for term, weight in weights.items() if words[term]))
+    return scores

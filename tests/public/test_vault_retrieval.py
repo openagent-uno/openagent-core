@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from openagent_core import ExecutionContext, PrincipalRef
+from openagent_core.memory.vault.document_store import recall_terms
 from openagent_core.memory.vault.documents import RevisionConflict, SqlDocumentVault
 from openagent_core.memory.vault.retrieval import VaultRetrieval, VaultSource
 
@@ -256,6 +257,37 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await retrieval.recall(self.actor, "lakes"), [])
         self.assertEqual((await retrieval.read_blocks(self.actor))[0]["block_id"], "yes")
 
+    async def assert_ranked_by_rarity_and_length(self, retrieval):
+        # "plan" occurs everywhere and "refund" rarely. The catalog repeats
+        # "plan" and mentions "refund" once, a heading-only passage holds just
+        # "plan", and the answer is one short sentence.
+        await self.add(self.actor, "a-catalog.md", "Each plan lists the plan name, the plan "
+                       "price and the plan renewal date. " * 12 + "Refund rules live elsewhere.")
+        await self.add(self.actor, "b-plans.md", "Compare the plan tiers.")
+        await self.add(self.actor, "c-tiers.md", "Upgrade a plan anytime.")
+        await self.add(self.actor, "d-policy.md", "Refund requests need the original receipt and order number.")
+        await self.add(self.actor, "e-pricing.md", "## Plan\n### Monthly\nBilled every month.")
+        await self.add(self.actor, "z-refunds.md", "Refund a cancelled plan within 14 days.")
+        hits = await retrieval.recall(self.actor, "Is there a refund for my plan?")
+        self.assertEqual(hits[0]["excerpt"], "Refund a cancelled plan within 14 days.")
+        paths = [hit["path"] for hit in hits]
+        for common in ("b-plans.md", "c-tiers.md", "e-pricing.md"):
+            self.assertLess(paths.index("d-policy.md"), paths.index(common))
+
+    async def test_short_exact_passage_outranks_long_repetitive_passage(self):
+        await self.assert_ranked_by_rarity_and_length(self.retrieval(embed=None))
+
+    async def test_single_space_adapter_ranks_passages_by_rarity_and_length(self):
+        class LocalReader:
+            authorizer = self.policy
+            read = self.vault.read
+            recall = self.vault.recall
+            resolve_space = staticmethod(self.vault.resolve_space)
+            is_current_revision = self.vault.is_current_revision
+
+        retrieval = VaultRetrieval(LocalReader(), resolve_sources=self.sources)
+        await self.assert_ranked_by_rarity_and_length(retrieval)
+
     async def test_optional_pgvector_path_and_bounded_portable_fallback(self):
         await self.add(self.actor, "guide.md", "Astronomy")
         retrieval = self.retrieval(scan_limit=0)
@@ -272,3 +304,26 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(os.getenv("OPENAGENT_TEST_POSTGRES_URL"), "requires dedicated test PostgreSQL")
 class PostgresPassageRetrieval(PassageRetrieval):
     url = os.getenv("OPENAGENT_TEST_POSTGRES_URL")
+
+
+class RecallTerms(unittest.TestCase):
+    def test_function_words_of_supported_languages_are_not_terms(self):
+        questions = {
+            "What happens if the invoice for March does not arrive?":
+                {"happens", "invoice", "march", "arrive"},
+            "Che cosa succede se il pagamento di marzo non arriva?":
+                {"succede", "pagamento", "marzo", "arriva"},
+            "¿Qué pasa si la factura de marzo no llega?": {"pasa", "factura", "marzo", "llega"},
+            "Que se passe-t-il si la facture de mars n'arrive pas ?":
+                {"passe", "facture", "mars", "arrive"},
+            "Was passiert, wenn die Rechnung für März und April nicht ankommt?":
+                {"passiert", "rechnung", "märz", "april", "ankommt"},
+            "O que acontece se a fatura de março não chegar?":
+                {"acontece", "fatura", "março", "chegar"},
+        }
+        for question, expected in questions.items():
+            with self.subTest(question=question):
+                self.assertEqual(set(recall_terms(question)), expected)
+
+    def test_words_with_content_meaning_in_another_language_remain_terms(self):
+        self.assertEqual(set(recall_terms("Can my son use the Plus plan?")), {"son", "use", "plus", "plan"})
