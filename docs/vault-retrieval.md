@@ -268,7 +268,8 @@ column, so their writes leave it empty. Do not run their `initialize()`
 afterwards: it would create the unused index again. Their passages are still
 ranked correctly, from their text and at the earlier cost, until the next
 `initialize()` stores their lexemes. Ranked results are the same with or
-without stored lexemes.
+without stored lexemes. A vault that vault.6 provisioned already has the
+column, and vault.7 changes no schema.
 
 ## Qualification
 
@@ -306,18 +307,21 @@ passages of 10. Five sets of twelve questions ask twelve words drawn with
 Zipf weights, as in ordinary prose; eight rare and four absent words; twelve
 absent words; and 120 or 20 words drawn uniformly from the 8,000 most common,
 a tenth of them absent. It also times writing the passages of 1,000 notes.
-`docs/evidence/vault-lexical-ranking-2026-12-15.json` records, for this
-version and the two previous previews, the median and the maximum of the
-sixth to twelfth executions on a local PostgreSQL 17 and SQLite 3.50, on a
-machine shared with other work.
+`docs/evidence/vault-lexical-ranking-2026-12-15.json` records, for vault.4,
+vault.5 and vault.6, the median and the maximum of the sixth to twelfth
+executions on a local PostgreSQL 17 and SQLite 3.50, on a machine shared with
+other work. This version, vault.7, changes only explicit search and keeps the
+recall statements of vault.6. Run on a new cluster together with vault.6, it
+ranked the same passages as vault.6 in all 360 PostgreSQL and 120 SQLite
+recalls, at the same latency. The file records that run too.
 
-On PostgreSQL this version took 170 to 180 ms for the Zipf-weighted
+On PostgreSQL vault.6 took 170 to 180 ms for the Zipf-weighted
 questions over 22,000 passages in every mode, 135 to 150 ms for the selective
 ones, 130 to 135 ms for absent words and 165 to 260 ms for the uniform ones.
-Over 200 passages it took 2 to 4 ms. It ranked the same passages as the
-previous preview in all 360 recalls. That preview parsed every authorized
-passage on each recall and took 1.0 to 1.4 s over 22,000 passages and 11 to
-30 ms over 200 in every mode. The twelve-word statement before it, with a
+Over 200 passages it took 2 to 4 ms. It ranked the same passages as vault.5
+in all 360 recalls. vault.5 parsed every authorized passage on each recall
+and took 1.0 to 1.4 s over 22,000 passages and 11 to 30 ms over 200 in every
+mode. The twelve-word statement of vault.4, with a
 text-search predicate, depended on the words and the plan. Zipf-weighted
 questions took 1.67 s with custom plans and 4.8 to 5.3 s once the plan was
 generic, with executions of up to 6.8 s. Selective and absent words took
@@ -326,12 +330,12 @@ unreleased statement with a text-search predicate and 64 candidate words took
 25.9 s for 120-word questions once the automatic mode switched to a generic
 plan.
 
-On SQLite this version took 73 ms for the Zipf-weighted questions over
+On SQLite vault.6 took 73 ms for the Zipf-weighted questions over
 22,000 passages, 47 ms for the selective ones and 59 to 64 ms for the uniform
-ones. Both previous previews joined every match to the grants and took 5.4 to
+ones. vault.4 and vault.5 joined every match to the grants and took 5.4 to
 6.7 s, 78 to 96 ms and 1.2 to 2.7 s. FTS5 still finds the matches of every
-tenant: over 200 passages common words took 23 to 80 ms, as in the previous
-preview, against 7 to 28 ms for the twelve terms of the preview before it.
+tenant: over 200 passages common words took 23 to 80 ms, as with vault.5,
+against 7 to 28 ms for the twelve terms of vault.4.
 
 Writing the passages of 1,000 notes of 22 sections took a median of 3.2 s
 on PostgreSQL with stored lexemes and 4.8 s with the earlier GIN index over
