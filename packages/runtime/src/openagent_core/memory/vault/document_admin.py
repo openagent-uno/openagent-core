@@ -1,8 +1,16 @@
 """Management operations over the same authorized document service used by agents."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from ...administration import ManagementContext
 from ...vault_administration import _boolean, _json, _limit, _search_lines
 from .model import GateConfig
 from .parser import FrontmatterSyntaxError
 from .parser import extract_wikilinks, load_frontmatter_yaml, split_frontmatter
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncConnection
 
 
 class DocumentVaultAdministration:
@@ -16,7 +24,6 @@ class DocumentVaultAdministration:
         self.execution = execution
 
     async def authorize(self, context, action):
-        from ...administration import ManagementContext
         from ...contracts import ResourceRef, require_authorized
         if not isinstance(context, ManagementContext):
             raise TypeError("A verified management context is required")
@@ -24,6 +31,34 @@ class DocumentVaultAdministration:
             raise PermissionError("Different vault authority")
         target = ResourceRef("agent", context.tenant_id, context.agent_id)
         await require_authorized(self.authorizer, context, action, target)
+
+    async def erase_space(
+        self, context: ManagementContext, *, connection: AsyncConnection | None = None,
+    ) -> None:
+        """Erase one SQL vault space after the host has fenced its writers."""
+        from ...contracts import ExecutionContext, ResourceRef, require_authorized
+        from ...runtime import current_execution_context
+        from .document_store import resolve_document_scope
+        from .documents import SqlDocumentVault
+
+        if not isinstance(context, ManagementContext) or not isinstance(self.execution, ExecutionContext):
+            raise TypeError("Verified management and vault execution contexts are required")
+        if (current_execution_context() is not None or self.execution.deferred
+                or context.authority != self.execution.authority
+                or context.agent_id != self.execution.agent_id):
+            raise PermissionError("Direct host authority for the bound vault is required")
+        if not isinstance(self.store, SqlDocumentVault):
+            raise NotImplementedError("Space erasure requires the SQL document vault")
+        scope = await resolve_document_scope(self.execution, self.store.resolve_space)
+        target = ResourceRef("vault-space", scope["tenant"], scope["space"])
+
+        async def authorize():
+            if await resolve_document_scope(self.execution, self.store.resolve_space) != scope:
+                raise PermissionError("The selected vault space changed")
+            await require_authorized(self.authorizer, context, "vault.erase", target)
+
+        await authorize()
+        await self.store._erase_space(scope, authorize, connection)
 
     async def execute(self, context, operation, *, path=None, query=None, body=None):
         query = {} if query is None else query

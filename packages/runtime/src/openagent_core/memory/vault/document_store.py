@@ -82,10 +82,8 @@ def note_path(value: str, *, allow_generated=False) -> str:
     return value
 
 
-async def document_scope(
+async def resolve_document_scope(
     context: ExecutionContext,
-    action: str,
-    authorizer: Authorizer,
     resolve_space: Callable[[ExecutionContext], Awaitable[str]],
 ) -> dict[str, str]:
     from .document_jobs import check_dream_space
@@ -100,7 +98,17 @@ async def document_scope(
     ):
         raise ValueError("Invalid vault space identity")
     check_dream_space(context, fields)
-    target = ResourceRef("vault-space", context.tenant_id, space)
+    return fields
+
+
+async def document_scope(
+    context: ExecutionContext,
+    action: str,
+    authorizer: Authorizer,
+    resolve_space: Callable[[ExecutionContext], Awaitable[str]],
+) -> dict[str, str]:
+    fields = await resolve_document_scope(context, resolve_space)
+    target = ResourceRef("vault-space", context.tenant_id, fields["space"])
     if is_document_dream(context):
         runtime = current_runtime()
         if (

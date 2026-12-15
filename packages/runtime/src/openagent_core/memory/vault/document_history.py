@@ -102,7 +102,7 @@ async def _advance(con, scope, digest, serial):
     )
 
 
-async def lock_head(con, scope):
+async def lock_space(con, scope):
     if con.dialect.name == "postgresql":
         from sqlalchemy.dialects.postgresql import insert
     else:
@@ -112,7 +112,7 @@ async def lock_head(con, scope):
         .values(**scope, serial=0)
         .on_conflict_do_nothing(index_elements=list(scope))
     )
-    row = (
+    return (
         await con.execute(
             sa.update(heads)
             .filter_by(**scope)
@@ -120,6 +120,10 @@ async def lock_head(con, scope):
             .returning(heads.c.head, heads.c.serial)
         )
     ).one()
+
+
+async def lock_head(con, scope):
+    row = await lock_space(con, scope)
     if row.head is not None:
         return tuple(row)
     prior = (
