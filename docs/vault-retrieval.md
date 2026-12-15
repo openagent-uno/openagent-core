@@ -142,14 +142,23 @@ or provider timeout preserves lexical results. Cancellation and permission
 failures propagate. Capture provider health and retry scheduling in the host.
 
 Other document adapters retain their native single-space lexical recall and
-revision checks. That recall considers twelve terms, so the reader queries it
-with each successive group of twelve candidate words, from both ends of the
-query inwards, reads the granted notes it returns, and stops once their
-authorized passages contain 24 candidates. Only candidates found in those
-passages are used, up to 24 in the same order. Without corpus statistics,
-matching passages are ranked by the number of distinct query terms they
-contain, then by the same BM25 formula over the passages of the recalled
+revision checks. That recall considers twelve terms. The reader asks it at
+most three times per recall, each time about the next twelve candidates, in
+priority order, that could still be among the first 24 found in an authorized
+passage, and reads the granted notes it returns. Candidates already found in
+the passages read need no question, and the reader stops early once no
+candidate is open, so a note that holds words from deep inside the query never
+ends the search before the words that precede them. Only candidates found in
+those passages are used, up to 24 in priority order. Without corpus
+statistics, matching passages are ranked by the number of distinct query terms
+they contain, then by the same BM25 formula over the passages of the recalled
 notes. Semantic indexing is available through the SQL adapter.
+
+The native recalls and the note reads behind them only rank. They record no
+exposure in the admitted turn, so notes outside the grants that the native
+recall returns, and granted notes that do not match, never become turn
+provenance. As with the SQL adapter, exposure is recorded for exactly the
+notes whose passages the recall returns.
 
 ## Qualification
 
@@ -160,5 +169,6 @@ and without pgvector. The suite uses deterministic embeddings and covers
 cross-space and cross-tenant access, block filtering, stale revisions, provider
 timeouts, bounded fallback, erasure, rebuild, transactional publication,
 lexical ranking, multilingual function words, term selection within the
-authorized passages, the PostgreSQL plan for other tenants' matches, and
+authorized passages, the PostgreSQL plan for other tenants' matches, the
+single-space reader's term order, native recall bound and exposure, and
 skipping the query embedding without vectors.

@@ -4,12 +4,14 @@ import json
 from dataclasses import replace
 import os
 import unittest
+from unittest import mock
 from uuid import uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from openagent_core import ExecutionContext, PrincipalRef
+from openagent_core.memory import document_exposure
 from openagent_core.memory.vault.document_store import recall_terms
 from openagent_core.memory.vault.documents import RevisionConflict, SqlDocumentVault
 from openagent_core.memory.vault.retrieval import RecallDiagnostics, VaultRetrieval, VaultSource
@@ -364,6 +366,73 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_space_adapter_uses_the_first_twenty_four_found_words(self):
         await self.assert_first_twenty_four_found_words_are_the_query(self.single_space_retrieval())
+
+    async def assert_later_candidates_found_early_do_not_end_the_search(self, retrieval):
+        # The note matching the first word of an 80-word question also holds
+        # the twenty-four candidates at priorities 40 to 63. Only another note
+        # holds the candidate at priority 13, so the first twenty-four
+        # candidates found in authorized passages include it.
+        question = words("probe", 80)
+        priority = recall_terms(" ".join(question), 64)
+        await self.add(self.actor, "big.md", " ".join([priority[0], *priority[40:]]))
+        await self.add(self.actor, "key.md", priority[13])
+        hits = await retrieval.recall(self.actor, " ".join(question), limit=20)
+        self.assertEqual([hit["path"] for hit in hits], ["big.md", "key.md"])
+
+    async def test_later_candidates_found_early_do_not_end_the_search(self):
+        await self.assert_later_candidates_found_early_do_not_end_the_search(
+            self.retrieval(embed=None))
+
+    async def test_single_space_adapter_searches_candidates_before_later_ones_it_found(self):
+        await self.assert_later_candidates_found_early_do_not_end_the_search(
+            self.single_space_retrieval())
+
+    async def test_single_space_adapter_bounds_native_recalls_and_exposes_only_results(self):
+        # Six granted notes each hold one candidate from a different dozen,
+        # so the authorized passages never contain twenty-four candidates.
+        # The native recall also returns a note outside the grants and a
+        # granted note whose matching words are in an ungranted block.
+        question = words("topic", 80)
+        priority = recall_terms(" ".join(question), 64)
+        for index in range(6):
+            await self.add(self.actor, f"n{index}.md", priority[index * 12])
+        await self.vault.write(self.actor, "ungranted.md", " ".join(priority), expected_revision=0)
+        await self.add(self.actor, "closed.md", "<!-- block:open -->\nOpen\n<!-- block:closed -->\n"
+                       + " ".join(priority), frozenset({"open"}))
+        recalls, reads, exposed = [], [], []
+
+        async def receipts(scope, keys):
+            exposed.extend(path for path, _ in keys)
+            return tuple(f"token-{path}-{revision}" for path, revision in keys)
+
+        async def admitted(*_args):
+            return None
+
+        vault = self.vault
+
+        class CountingReader:
+            authorizer = self.policy
+            resolve_space = staticmethod(vault.resolve_space)
+            is_current_revision = vault.is_current_revision
+            note_receipts = staticmethod(receipts)
+
+            async def recall(self, context, *, query, limit=3):
+                recalls.append(query)
+                return await vault.recall(context, query=query, limit=limit)
+
+            async def read(self, context, path, *, revision=None):
+                reads.append(path)
+                return await vault.read(context, path, revision=revision)
+
+        retrieval = VaultRetrieval(CountingReader(), resolve_sources=self.sources)
+        vault.note_receipts = receipts
+        with mock.patch.object(document_exposure, "_inherit", admitted), \
+                document_exposure.document_turn(object(), self.actor, "run"):
+            hits = await retrieval.recall(self.actor, " ".join(question), limit=20)
+        self.assertEqual([hit["path"] for hit in hits], ["n0.md", "n1.md", "n2.md"])
+        self.assertEqual(len(recalls), 3)
+        self.assertLessEqual(len(reads), 3 * 8)
+        self.assertEqual(sorted(exposed), ["n0.md", "n1.md", "n2.md"])
 
     async def test_query_is_embedded_only_when_an_authorized_passage_has_a_vector(self):
         await self.add(self.actor, "a.md", "Astronomy")

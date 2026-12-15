@@ -11,7 +11,7 @@ import re
 
 from ...contracts import ExecutionContext
 from ...dream_evidence import is_document_dream
-from ..document_exposure import saw_notes
+from ..document_exposure import saw_notes, unreleased_reads
 from .document_store import DocumentVault, RevisionConflict, document_scope, note_path, recall_terms
 from .passages import BLOCK_ID, document_blocks, passages
 
@@ -53,8 +53,10 @@ Embedder = Callable[[list[str]], Awaitable[Sequence[Sequence[float] | None] | No
 # and how many of those that occur in an authorized passage are matched.
 _CANDIDATE_TERMS = 64
 _QUERY_TERMS = 24
-# DocumentVault.recall considers at most this many terms of its query.
+# DocumentVault.recall considers at most this many terms of its query. The
+# single-space reader asks it at most this many times per recall.
 _NATIVE_TERMS = 12
+_NATIVE_RECALLS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,26 +326,33 @@ class _PortableReader:
         if not terms:
             return []
         space = await self.vault.resolve_space(self.context)
-        candidates, read, found = [], set(), set()
-        # The native recall considers a dozen terms. Query it for each group
-        # of candidates, from the ends of the question inwards, and stop once
-        # the authorized passages read so far contain ``budget`` candidates.
-        for start in range(0, len(terms), _NATIVE_TERMS):
-            group = " ".join(terms[start:start + _NATIVE_TERMS])
-            for item in await self.vault.recall(self.context, query=group, limit=min(limit, 8)):
-                ref = self.grants.get((self.context.agent_id, space, item["path"]))
-                if ref is None or ref.revision != item["revision"] or ref.key in read:
-                    continue
-                read.add(ref.key)
-                row = await self._read(ref)
-                for part in passages(row["content"], row["title"] or ""):
-                    if ref.block_ids is not None and part["block_id"] not in ref.block_ids:
+        candidates, read, found, asked = [], set(), set(), set()
+        # The native recall considers a dozen terms. Ask it, a bounded number
+        # of times, about the next candidates in priority order that could
+        # still be among the first ``budget`` found in an authorized passage.
+        # Candidates found in the passages read so far need no question, and
+        # the reader stops once no candidate is open. The native results and
+        # the notes read here only rank; the caller records exposure for the
+        # passages it returns.
+        with unreleased_reads():
+            for _ in range(_NATIVE_RECALLS):
+                group = _open_terms(terms, found, asked, budget)[:_NATIVE_TERMS]
+                if not group:
+                    break
+                asked.update(group)
+                for item in await self.vault.recall(self.context, query=" ".join(group),
+                                                    limit=min(limit, 8)):
+                    ref = self.grants.get((self.context.agent_id, space, item["path"]))
+                    if ref is None or ref.revision != item["revision"] or ref.key in read:
                         continue
-                    words = Counter(re.findall(r"[^\W_]+", part["search_text"].casefold()))
-                    found.update(term for term in terms if words[term])
-                    candidates.append((words, len(part["search_text"]), {**_record(row), **part}))
-            if len(found) >= budget:
-                break
+                    read.add(ref.key)
+                    row = await self._read(ref)
+                    for part in passages(row["content"], row["title"] or ""):
+                        if ref.block_ids is not None and part["block_id"] not in ref.block_ids:
+                            continue
+                        words = Counter(re.findall(r"[^\W_]+", part["search_text"].casefold()))
+                        found.update(term for term in terms if words[term])
+                        candidates.append((words, len(part["search_text"]), {**_record(row), **part}))
         # Only candidates that occur in an authorized passage take a place.
         terms = [term for term in terms if term in found][:budget]
         # Frequencies cover only the passages of the recalled notes, so terms
@@ -355,6 +364,23 @@ class _PortableReader:
             if matches := sum(1 for term in terms if words[term]):
                 ranked.append((-matches, -score, index))
         return [{"id": index, **candidates[index][2]} for *_, index in sorted(ranked)[:limit]]
+
+
+def _open_terms(terms, found, asked, budget):
+    """Candidates not yet asked about that could still be among the first ``budget`` found.
+
+    ``terms`` are in priority order. Once ``budget`` candidates are known to
+    occur, later candidates can no longer take a place.
+    """
+    open_terms, count = [], 0
+    for term in terms:
+        if term in found:
+            count += 1
+            if count == budget:
+                break
+        elif term not in asked:
+            open_terms.append(term)
+    return open_terms
 
 
 def _bm25(documents, terms, k1=1.2, b=0.75):
