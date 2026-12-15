@@ -176,3 +176,18 @@ lexical ranking, multilingual function words, lowercasing of `ß` and a final
 `ς`, term selection within the authorized passages, the PostgreSQL plan for
 other tenants' matches, the single-space reader's term order, native recall
 bound and exposure, and skipping the query embedding without vectors.
+
+`benchmarks/vault_lexical_plans.py` measures the PostgreSQL statement on one
+pooled connection with forced custom plans, forced generic plans and the
+automatic mode, which may switch to a generic plan from the sixth execution.
+On a local PostgreSQL 17 with 66,200 passages in four tenants, 120-word
+queries over the 22,000 passages of 1,000 granted notes took a median of
+1.11 s from the sixth execution in all three modes, and 12 to 15 ms over 200
+passages. Twenty-word queries took 1.04 to 1.12 s and about 11 ms. The
+previous statement, with a text-search predicate and 64 candidate words, took
+1.59 s with custom plans and 25.9 s once the automatic mode switched to a
+generic plan, with executions of up to 58 s, and 232 ms instead of 15 ms with
+generic plans over 200 passages. The twelve-word statement before it took
+about 1 s in every mode, with single generic executions of up to 10.8 s. The
+cost of a recall still grows with its authorized passages, each of which is
+read once.
