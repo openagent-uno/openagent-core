@@ -191,10 +191,10 @@ _FUNCTION_WORDS = frozenset("""
     pouvez puis veux voudrais bonjour bonsoir merci salut svp
 
     der das dem des ein eine einen einem einer eines und oder aber denn doch
-    sondern dass ob wenn weil als wie was wo wer wen wem wann warum wieso
+    sondern dass daß ob wenn weil als wie was wo wer wen wem wann warum wieso
     welche welcher welches welchen nicht kein keine keinen keinem keiner ist
     sind bist sein seid waren wird werden wurde wurden habe haben hast hatte
-    kann können kannst könnte muss müssen soll sollte möchte ich du er sie es
+    kann können kannst könnte muss muß müssen soll sollte möchte ich du er sie es
     wir ihr mich mir dich dir euch sich ihm ihn ihnen mein meine meinen meinem
     meiner dein deine seine ihre unser unsere von zu zum zur auf aus bei nach
     für über unter vor um bis durch gegen ohne seit noch nur schon sehr hier
@@ -208,15 +208,26 @@ _FUNCTION_WORDS = frozenset("""
 """.split())
 
 
+def lexical_form(text: str) -> str:
+    """Lowercase ``text`` the way the vault compares full-text words.
+
+    Lowercase rather than case-fold: PostgreSQL's 'simple' configuration and
+    SQLite FTS5 keep "ß", so folding it to "ss" would leave German words
+    without a match. The Greek final sigma is the exception. Lowercase text
+    keeps "ς", but PostgreSQL lowercases a capital "Σ" to "σ" in every
+    position, so an all-caps word would never match its lowercase spelling.
+    Every final "ς" becomes "σ" on both sides, as FTS5 folds it, and the
+    PostgreSQL passage lexemes are derived from text normalized the same way.
+    """
+    return text.lower().replace("ς", "σ")
+
+
 def recall_terms(query: str, limit: int = 12) -> list[str]:
     """Return up to ``limit`` distinct query words, alternating between both ends."""
     # Bound work even for an unstructured prompt. Questions on either end
     # remain eligible when the host has no dedicated query selector.
     sample = query if len(query) <= 8192 else query[:4096] + " " + query[-4096:]
-    # Lowercase only. PostgreSQL keeps "ß" and the final "ς" in lowercase
-    # text and FTS5 keeps "ß", so case folding them to "ss" and "σ" would
-    # leave those words without a match.
-    words = re.findall(r"[^\W_]+", sample.lower())
+    words = re.findall(r"[^\W_]+", lexical_form(sample))
     # Single-character tokens still work through explicit vault search.
     words = [w for w in words if 2 <= len(w) <= 64 and w not in _FUNCTION_WORDS]
     # Alternate ends to keep both subject and trailing question in the term

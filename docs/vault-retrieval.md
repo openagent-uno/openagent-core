@@ -102,13 +102,21 @@ configuration key. Writes check the current passage and revision after
 inference. The database connection is released during provider calls.
 
 Full-text search and cosine similarity produce independent candidate lists.
-Query words are lowercased, not case-folded: both indexes keep `ß`, and
-PostgreSQL keeps a final `ς`, so folding them to `ss` and `σ` would leave
-those words without a match.
+Query words are lowercased, not case-folded: both indexes keep `ß`, so
+folding it to `ss` would leave German words without a match. The Greek final
+sigma is the exception. Lowercase text keeps `ς`, but PostgreSQL lowercases a
+capital `Σ` to `σ` in every position, so an all-caps word such as `ΟΔΟΣ`
+would never match `οδος`. Every `ς` therefore becomes `σ` in the query words,
+in the passage text PostgreSQL parses and in the
+single-space reader, as SQLite FTS5 folds it. The SQL adapter's native
+recall over whole notes matches a word ending in `σ` in both spellings on
+PostgreSQL. Accents are compared as written: all-caps Greek, which drops
+them, matches the unaccented lowercase spelling on every backend.
 Full-text search drops function words and conversational glue in English,
-Italian, Spanish, French, German and Portuguese. Words that are also common
-content words, numbers or acronyms in one of these languages, such as `son`,
-`plus`, `die`, `mes`, `sim` or `eu`, remain terms. It takes up to 64 distinct
+Italian, Spanish, French, German and Portuguese, including the older German
+spellings `daß` and `muß`. Words that are also common content words, numbers
+or acronyms in one of these languages, such as `son`, `plus`, `die`, `mes`,
+`sim` or `eu`, remain terms. It takes up to 64 distinct
 remaining words, alternating between both ends of the query, and keeps only
 those that occur in at least one passage authorized for this recall. The first
 24 of them in that order are the query, and passages containing any of them
@@ -177,11 +185,14 @@ PostgreSQL URL to include the second backend. Exercise separate databases with
 and without pgvector. The suite uses deterministic embeddings and covers
 cross-space and cross-tenant access, block filtering, stale revisions, provider
 timeouts, bounded fallback, erasure, rebuild, transactional publication,
-lexical ranking, multilingual function words, lowercasing of `ß` and a final
-`ς`, term selection within the authorized passages, the PostgreSQL plan for
-other tenants' matches, SQLite work that does not grow with matches times
-grants, the single-space reader's term order, native recall bound and
-exposure, and skipping the query embedding without vectors.
+lexical ranking, multilingual function words, lowercasing of `ß`, lowercase
+and all-caps Greek with a final sigma on every backend, term selection within
+the authorized passages, the PostgreSQL plan for other tenants' matches,
+SQLite work that does not grow with matches times grants, the single-space
+reader's term order, native recall bound and exposure, and skipping the query
+embedding without vectors.
+`tests/public/test_mongodb_storage.py` checks MongoDB search with `ß` and a
+final sigma when `OPENAGENT_TEST_MONGODB_URI` names a disposable replica set.
 
 `benchmarks/vault_lexical_plans.py` measures the PostgreSQL statement on one
 pooled connection with forced custom plans, forced generic plans and the

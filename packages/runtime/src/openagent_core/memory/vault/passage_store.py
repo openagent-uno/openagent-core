@@ -213,7 +213,9 @@ class SqlPassageStore:
         # work follows the authorized passages under any plan. Candidates are
         # compared through the lexemes PostgreSQL derives from them, as for
         # the passage text. The first ``budget`` candidate lexemes that occur,
-        # in priority order, are the query.
+        # in priority order, are the query. Both sides spell every final
+        # sigma "σ" (document_store.lexical_form): 'simple' lowercases a
+        # capital "Σ" to "σ" but keeps a lowercase final "ς".
         # Okapi BM25 with FTS5's defaults and the length in characters. The
         # passage count, average length and document frequencies cover every
         # authorized passage. Rarer terms weigh more, repeated terms saturate
@@ -224,10 +226,10 @@ class SqlPassageStore:
             , pool AS (
                 SELECT e.lexeme, q.priority
                 FROM jsonb_to_recordset(CAST(:pool AS jsonb)) AS q(term text, priority int)
-                CROSS JOIN LATERAL unnest(to_tsvector('simple', q.term)) e
+                CROSS JOIN LATERAL unnest(to_tsvector('simple', translate(q.term, 'ς', 'σ'))) e
             ), authorized AS MATERIALIZED (
                 SELECT p.id, char_length(p.search_text) AS size,
-                       ts_filter(setweight(to_tsvector('simple', p.search_text), 'A',
+                       ts_filter(setweight(to_tsvector('simple', translate(p.search_text, 'ς', 'σ')), 'A',
                                            (SELECT array_agg(s.lexeme) FROM pool s)), '{{a}}') AS found
                 {self.join}
             ), corpus AS (

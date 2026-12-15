@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from openagent_core import ExecutionContext, PrincipalRef
 from openagent_core.memory import document_exposure
-from openagent_core.memory.vault.document_store import recall_terms
+from openagent_core.memory.vault.document_store import lexical_form, recall_terms
 from openagent_core.memory.vault.documents import RevisionConflict, SqlDocumentVault
 from openagent_core.memory.vault.retrieval import RecallDiagnostics, VaultRetrieval, VaultSource
 
@@ -437,15 +437,23 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
     async def assert_words_are_lowercased_as_the_indexes_do(self, retrieval):
         await self.add(self.actor, "strasse.md", "Die Straße ist gesperrt.")
         await self.add(self.actor, "odos.md", "Η οδός είναι κλειστή.")
+        # All-caps Greek drops the accents and ends a word in a capital
+        # sigma, which PostgreSQL lowercases to "σ", not to a final "ς".
+        await self.add(self.actor, "odos-caps.md", "Η ΟΔΟΣ ΕΙΝΑΙ ΚΛΕΙΣΤΗ.")
         hits = await retrieval.recall(self.actor, "Welche STRAßE?")
         self.assertEqual([hit["path"] for hit in hits], ["strasse.md"])
         hits = await retrieval.recall(self.actor, "Ποια οδός;")
         self.assertEqual([hit["path"] for hit in hits], ["odos.md"])
+        for question in ("Ποια οδος;", "ΠΟΙΑ ΟΔΟΣ;"):
+            hits = await retrieval.recall(self.actor, question)
+            self.assertEqual([hit["path"] for hit in hits], ["odos-caps.md"], question)
 
     async def test_words_are_lowercased_as_the_indexes_do(self):
         await self.assert_words_are_lowercased_as_the_indexes_do(self.retrieval(embed=None))
-        recalled = await self.vault.recall(self.actor, query="Straße")
-        self.assertEqual([item["path"] for item in recalled], ["strasse.md"])
+        for query, path in (("Straße", "strasse.md"), ("οδός", "odos.md"),
+                            ("οδος", "odos-caps.md"), ("ΟΔΟΣ", "odos-caps.md")):
+            recalled = await self.vault.recall(self.actor, query=query)
+            self.assertEqual([item["path"] for item in recalled], [path], query)
 
     async def test_single_space_adapter_lowercases_words_as_the_indexes_do(self):
         await self.assert_words_are_lowercased_as_the_indexes_do(self.single_space_retrieval())
@@ -618,9 +626,11 @@ class RecallTerms(unittest.TestCase):
         self.assertEqual(recall_terms(" ".join(query), 64), alternating[:64])
         self.assertEqual(recall_terms("orbit orbit lunar orbit", 64), ["orbit", "lunar"])
 
-    def test_words_are_lowercased_without_case_folding(self):
+    def test_words_are_lowercased_without_case_folding_except_the_final_sigma(self):
         self.assertEqual(recall_terms("STRAßE Straße"), ["straße"])
-        self.assertEqual(recall_terms("Η οδός είναι κλειστή"), ["οδός", "κλειστή", "είναι"])
+        self.assertEqual(recall_terms("Η οδός είναι κλειστή"), ["οδόσ", "κλειστή", "είναι"])
+        self.assertEqual(recall_terms("ΟΔΟΣ οδος οδοσ"), ["οδοσ"])
+        self.assertEqual(lexical_form("ΣΑΣ σας Straße"), "σασ σασ straße")
 
     def test_function_words_of_supported_languages_are_not_terms(self):
         questions = {
@@ -633,6 +643,7 @@ class RecallTerms(unittest.TestCase):
                 {"passe", "facture", "mars", "arrive"},
             "Was passiert, wenn meine Rechnung für März und April nicht ankommt?":
                 {"passiert", "rechnung", "märz", "april", "ankommt"},
+            "Ich glaube, daß ich zahlen muß.": {"glaube", "zahlen"},
             "O que acontece se a fatura de março não chegar?":
                 {"acontece", "fatura", "março", "chegar"},
         }

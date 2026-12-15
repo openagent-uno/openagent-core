@@ -341,31 +341,49 @@ class SqlDocumentVault:
         if not terms:
             return []
         postgres = self.engine.dialect.name == "postgresql"
-        source = "oa_vault_notes n"
-        predicate = "to_tsvector('simple', n.content) @@ plainto_tsquery('simple', :term)"
-        if not postgres:
-            source = "oa_vault_search JOIN oa_vault_notes n ON n.id=oa_vault_search.rowid"
-            predicate = "oa_vault_search MATCH :term"
-        scoped = (f" FROM {source} WHERE n.tenant=:tenant AND n.agent=:agent AND n.space=:space "
-                  f"AND n.content IS NOT NULL AND {predicate}")
         args = {**scope, "limit": limit}
+        matches = []
+        for index, term in enumerate(terms):
+            key = f"term{index}"
+            if postgres:
+                args[key] = term
+                match = f"plainto_tsquery('simple', :{key})"
+                if term.endswith("σ"):
+                    # The note index lowercases a capital "Σ" to "σ" but keeps
+                    # a lowercase final "ς", and recall terms fold "ς" to "σ".
+                    # Match a word ending in a sigma in both spellings.
+                    args[key + "f"] = term[:-1] + "ς"
+                    match = f"({match} || plainto_tsquery('simple', :{key}f))"
+            else:
+                args[key] = f'"{term}"'
+                match = ":" + key
+            matches.append(match)
+        if postgres:
+            source = "oa_vault_notes n"
+            predicate = "to_tsvector('simple', n.content) @@ ({})"
+            every = " && ".join(matches)
+        else:
+            source = "oa_vault_search JOIN oa_vault_notes n ON n.id=oa_vault_search.rowid"
+            predicate = "oa_vault_search MATCH {}"
+            args["every"] = " AND ".join(f'"{term}"' for term in terms)
+            every = ":every"
+
+        def scoped(match):
+            return (f" FROM {source} WHERE n.tenant=:tenant AND n.agent=:agent AND n.space=:space "
+                    f"AND n.content IS NOT NULL AND {predicate.format(match)}")
+
         # When enough documents match every term, their path order already
         # determines the top results. Buffer a small index window so a small
         # output limit does not favor scanning every path for a rare word.
-        exact_term = " ".join(terms) if postgres else " AND ".join(f'"{term}"' for term in terms)
         exact = ("WITH exact AS MATERIALIZED (SELECT n.path,n.title,n.revision"
-                 + scoped + " ORDER BY n.path LIMIT 128) "
+                 + scoped(every) + " ORDER BY n.path LIMIT 128) "
                  "SELECT path,title,revision FROM exact ORDER BY path LIMIT :limit")
         async with self.engine.connect() as con:
-            rows = (await con.execute(sa.text(exact), {**args, "term": exact_term})).mappings().all()
+            rows = (await con.execute(sa.text(exact), args)).mappings().all()
             if len(terms) > 1 and len(rows) < limit:
                 # Rank documents before limiting. A per-term path cutoff can
                 # discard the only note with several matches from every list.
-                postings = []
-                for index, term in enumerate(terms):
-                    key = f"term{index}"
-                    postings.append("SELECT n.id" + scoped.replace(":term", ":" + key))
-                    args[key] = term if postgres else f'"{term}"'
+                postings = ["SELECT n.id" + scoped(match) for match in matches]
                 statement = ("WITH hits AS (" + " UNION ALL ".join(postings) + "), "
                              "scores AS (SELECT id,count(*) AS overlap FROM hits GROUP BY id) "
                              "SELECT n.path,n.title,n.revision FROM scores "

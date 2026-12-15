@@ -15,6 +15,7 @@ from openagent_core.memory.vault.document_store import (
     RevisionConflict,
     document_scope,
     dream_enrollment_check,
+    lexical_form,
     note_path,
     recall_terms,
 )
@@ -222,7 +223,10 @@ class MongoDocumentVault(MongoTransactions):
             query["$and"] = [
                 {
                     "content": {
-                        "$regex": r"(*UCP)(?<!\w)" + re.escape(term) + r"(?!\w)",
+                        # Terms spell a final sigma "σ"; the text may use "ς".
+                        "$regex": r"(*UCP)(?<!\w)"
+                        + re.escape(term).replace("σ", "[σς]")
+                        + r"(?!\w)",
                         "$options": "i",
                     }
                 }
@@ -254,7 +258,9 @@ class MongoDocumentVault(MongoTransactions):
     def _search_terms(query):
         if not isinstance(query, str) or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid vault search")
-        return tuple(dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())))
+        # Normalize like recall terms. Case folding would turn "ß" into "ss",
+        # which neither the text index nor the literal word match.
+        return tuple(dict.fromkeys(re.findall(r"[^\W_]+", lexical_form(query))))
 
     async def search(self, context, *, query, limit=20):
         hits, _ = await self._search(context, self._search_terms(query), limit=limit)

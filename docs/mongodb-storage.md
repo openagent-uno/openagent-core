@@ -96,7 +96,11 @@ Standalone composition uses its SQLite-backed services.
   events together. Expired workers cannot publish writes. Recovery distinguishes
   work that never started from work with an uncertain external effect.
 - The vault uses indexed lexical search on MongoDB Community and keeps
-  revisions, backlinks and deletion in the owning space. Forgetting a note
+  revisions, backlinks and deletion in the owning space. Search and recall
+  lowercase query words like the SQL adapters instead of case-folding them,
+  so `Straße` keeps its `ß`, and spell a final sigma `σ`; explicit search,
+  which also requires each word literally, accepts it in either spelling.
+  Forgetting a note
   invalidates its receipts and removes derived revisions, restoring independent
   earlier versions when available. SQL-specific historical import and
   administration have separate entry points.

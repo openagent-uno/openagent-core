@@ -12,7 +12,8 @@ import re
 from ...contracts import ExecutionContext
 from ...dream_evidence import is_document_dream
 from ..document_exposure import saw_notes, unreleased_reads
-from .document_store import DocumentVault, RevisionConflict, document_scope, note_path, recall_terms
+from .document_store import (DocumentVault, RevisionConflict, document_scope, lexical_form,
+                             note_path, recall_terms)
 from .passages import BLOCK_ID, document_blocks, passages
 
 
@@ -351,7 +352,7 @@ class _PortableReader:
                     for part in passages(row["content"], row["title"] or ""):
                         if ref.block_ids is not None and part["block_id"] not in ref.block_ids:
                             continue
-                        words = Counter(re.findall(r"[^\W_]+", part["search_text"].lower()))
+                        words = Counter(re.findall(r"[^\W_]+", lexical_form(part["search_text"])))
                         found.update(term for term in terms if words[term])
                         candidates.append((words, len(part["search_text"]), {**_record(row), **part}))
         # Only candidates that occur in an authorized passage take a place.
