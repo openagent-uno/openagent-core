@@ -136,9 +136,13 @@ work with the structured credit may use its original detail directly. The
 separate HTTPS URL supplies the credit's destination.
 
 Core reads this hook after the managed invocation has passed publication
-authorization and the result has been stored. Credits apply to the current
-execution and audience. User-installed registrations, reported tool errors,
-and other run contexts cannot contribute through this hook. Core deduplicates
+authorization and the result has been stored. Both attribution hooks receive
+the executor's original result object, including when an attachment offer is
+projected to a session delivery marker. The model, tool observers and durable
+history receive the projected result, with offered binary bytes removed.
+Credits apply to the current execution and audience. User-installed
+registrations, reported tool errors, and other run contexts cannot contribute
+through this hook. Core deduplicates
 displayed credits and bounds them to eight per invocation and 32 per run,
 with at most 64 credited invocations in one run. It rechecks each credited
 invocation separately, including those that display identical credit. It
