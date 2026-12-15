@@ -113,6 +113,52 @@ without claiming previous narration was posted unless delivery was actually
 confirmed. The final boundary remains the model's actual terminal message;
 Core never selects an earlier paragraph by language or prose heuristics.
 
+## Credits from a tool result
+
+A host-managed executor can define the synchronous
+`verified_result_attributions(name, arguments, result, context)` hook.
+Return a tuple of `openagent_core.ResultAttribution` values or mappings for a
+successful result that must carry credit, or `()` when no credit applies.
+Each entry provides a plain-text `label`, a public HTTPS `url` and an optional
+`detail` describing the projection. A mapping has only these keys, so an
+independent adapter can implement the hook without importing Core. Core checks
+URL syntax without contacting the URL. The trusted adapter ensures the URL is
+public and consistent with the source contract, and supplies credit without
+account links, credentials or recipient identifiers. Tool payload fields and
+remote metadata alone do not declare credit.
+
+Core reads this hook after the managed invocation has passed publication
+authorization and the result has been stored. Credits apply to the current
+execution and audience. User-installed registrations, reported tool errors,
+and other run contexts cannot contribute through this hook. Core deduplicates
+displayed credits and bounds them to eight per invocation and 32 per run,
+with at most 64 credited invocations in one run. It rechecks each credited
+invocation separately, including those that display identical credit. It
+rejects out-of-contract credits before returning the result to the model.
+
+When discovery alone cannot detect a replacement of the binding, the same
+managed executor can also implement
+`async reauthorize_result_attributions(name, arguments, result, context)`.
+The hook runs with the original result and context at the point Core admits
+the credit and again before completing the run. The executor rechecks the
+host-owned binding of that specific invocation and raises `PermissionError`
+if the result is no longer authorized. Keep transport receipts and binding
+references private to the executor. The hook adds to the usual publication
+and catalog checks.
+Embeddings can check `CapabilityCatalog.supports_result_attribution_reauthorization`
+before enabling an adapter that requires this hook.
+
+On the `AgentExecutor` path, Core revalidates the credited bindings before
+completing the run. It appends their plain-text credit to the canonical done
+frame and its attested final answer when present. The terminal output and
+durable replay carry the credit even if the model's prose omitted it. The
+journal stores the separately authorized credit for successful runs.
+History reconstructed from deltas places it once after the tools and
+assistant text while preserving the original message order. A missing model boundary stays null;
+an errored or cancelled run has no attested final answer. Successful runs
+without credits retain the existing wire format and text. Custom executors
+and direct, non-admitted streams retain their own presentation paths.
+
 Deterministic regressions in `tests/public/test_final_answer.py` and
 `tests/public/test_final_answer_media_scope.py` cover the real
 NativeProvider/runtime tool loop with scripted provider IO, separate parent and

@@ -13,8 +13,12 @@ from .provider_history import ProviderHistory, ProviderHistoryMessage
 from .provider_admission import ProviderAccount, ProviderRoute, ProviderAdmission
 from .run_models import RunModelLease, RunModelRequestHeaders, RunModelResolver, current_run_model
 from .deliveries import ConfirmedDelivery
+from .result_attribution import ResultAttribution
 from .capabilities import (CapabilityCatalog, CapabilitySource, ToolExecutor,
     ToolDefinition, ToolDescriptor, FunctionSource, CapabilityUnavailable, TransientToolTransportError, NetworkEgressDenied)
+from .capability_decisions import (CapabilityDecision, CapabilityDecisionHost, CapabilityDecisionOption,
+    CapabilityDecisionPrompt, CapabilityDecisionRequest, CapabilityDecisionResponse, CapabilityDecisionUnavailable,
+    authorize_live_capability_decision, request_capability_decision, request_tool_capability_decision)
 from .extensions import EngineExtensions
 from .tool_scope import capability_scope
 from .discovery import DISCOVERY_PRESENTATION_API_VERSION, DiscoveryPresentation
@@ -29,13 +33,16 @@ from .modules import (MODULE_API_VERSION, MODULE_SURFACES, CapabilityContributio
 
 from .operation_requirements import OperationResumeOptions
 
-__version__ = '1.2.0b1'
+__version__ = '1.2.0b4'
 __all__ = ['Runtime','RuntimeSettings','RuntimeServices','RunContextBinding','ProviderHistory','ProviderHistoryMessage','ProviderAccount','ProviderRoute','ProviderAdmission','PrincipalRef','ExecutionContext',
     'CapabilityLease','ResourceRef','RunRequest','RunAdmissionReadiness','RunAdmissionPending','WorkerLeaseExpired','deferred_admission_requested','AcceptedRunRequest','RunRecord','RunEvent','RunEventPage','RunFinalAnswer','RunReplayReader','Authorizer','ConfirmedDelivery',
     'AutomationRunKind','AutomationRunCancellationStore',
-    'RunModelLease','RunModelRequestHeaders','RunModelResolver','current_run_model',
+    'RunModelLease','RunModelRequestHeaders','RunModelResolver','current_run_model','ResultAttribution',
     'IdentityDirectory','RuntimeStore','SessionRef','SessionStore','ModelCatalog','ModelCatalogManagement','DocumentVault','CredentialResolver','DelegationService',
     'CapabilityCatalog','capability_scope','CapabilitySource','ToolExecutor','ToolDefinition','ToolDescriptor',
+    'CapabilityDecision','CapabilityDecisionHost','CapabilityDecisionOption','CapabilityDecisionPrompt',
+    'CapabilityDecisionRequest','CapabilityDecisionResponse','CapabilityDecisionUnavailable',
+    'authorize_live_capability_decision','request_capability_decision','request_tool_capability_decision',
     'FunctionSource','CapabilityUnavailable','TransientToolTransportError','NetworkEgressDenied','IdempotencyConflict','EngineExtensions',
     'DISCOVERY_PRESENTATION_API_VERSION','DiscoveryPresentation',
     'NotificationCapability','NotificationRequest','NotificationSink',

@@ -32,6 +32,66 @@ Hosts can opt into [exact named calls for selected pairs](discovery-presentation
 starting with Core `1.1.0b57`. Each named call resolves an authorized opaque
 binding and uses the same invocation and result path.
 
+## Live capability decisions (unreleased source candidate)
+
+A managed capability can ask the authenticated host's user to make one choice
+after `begin_tool` records its invocation. The embedding host opts in by binding
+its `CapabilityDecisionHost` implementation in the live `RuntimeServices.registry`.
+Its authorizer grants `tool.decide` on the exact `tool` resource to the
+interactive recipient, in addition to the ordinary run and tool permissions.
+The [opt-in HTTP Gateway](USAGE.md#private-capability-decisions) implements
+this host service for authenticated run clients.
+
+The adapter calls `await request_capability_decision(prompt)` inside its active
+`call_tool` task. The prompt consists of bounded display text, an expiry, and
+an ordered tuple of labeled options that declare whether they allow the
+operation. The adapter supplies only display fields and holds any remote
+identifiers, grant revisions, credentials and continuation state in its own
+trusted execution boundary. Use option indexes to map the chosen option back
+to that same remote invocation. Treat decline and cancel as decisions to end
+the operation and relay them to the underlying service when it supports them.
+
+For a tool source that accepts an async `(context, prompt)` callback, pass
+`openagent_core.request_tool_capability_decision` directly. The structural
+prompt supplies `message`, `question`, a timezone-aware `expires_at`, and an
+ordered `options` tuple with `label` and `allows` on each option. The callback
+reconstructs the Core prompt and uses the same validation, one-attempt limit
+and authorization as the typed API. It derives identity and authority from
+the admitted Core task. The callback context and the prompt carry no authority.
+Call it within the same task and map the returned action and option index to
+the source's original private request.
+
+The host receives a Core-generated request ID, the exact session, run and
+call, the capability binding and the authenticated recipient. The host
+authorizes access to the prompt for that recipient, displays the supplied
+strings as plain text, and derives `CapabilityDecisionResponse.respondent`
+from the authenticated session when the user answers. A response carries the
+same request ID and one explicit accept, decline or cancel. Accept also
+requires an index for an allowing option. The host withdraws the prompt when
+the wait exits, including cancellation, and treats a disconnected user or host
+as unavailable. The adapter and host keep prompt fields and response routing
+private to this interaction.
+
+Core checks the respondent, live `tool.call` and `tool.decide` authority, the
+exact registered definition and the active run before returning the choice to
+the same capability call. The regular tool result then uses the normal
+publication checks and invocation ledger. Missing host service, expiry, a
+stale response and revoked access fail closed. The invocation must come from
+a directly authored user context. Detached tasks, probes, deferred
+runs and user-managed sources are ineligible.
+
+The live wait occupies the run's existing slot and obeys both the prompt
+expiry and any earlier run cancellation or deadline. Runtime shutdown or lost
+execution interrupts the admitted invocation and retains the existing
+unknown-effects treatment. For a decision that must survive process loss, the
+runtime and provider loop would need to checkpoint the exact pending tool
+call and its provider message position. A durable decision admission must
+atomically consume a choice for that recipient and checkpoint, revalidate the
+current binding and permissions, and resume through the original adapter's
+same-invocation reconciliation. A terminal tool receipt must precede any
+provider-loop continuation. The pre-dispatch approval flags and staged
+operation checkpoints retain their existing contracts.
+
 ### Lexical retrieval (unreleased source candidate)
 
 Discovery ranks authorized candidates in-process with dependency-free BM25,

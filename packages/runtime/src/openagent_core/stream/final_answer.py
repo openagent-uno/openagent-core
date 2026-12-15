@@ -1,30 +1,35 @@
 """Project an attested final message using already authorized output media."""
 from .content_parts import _append_text, parse_response_content
 from ..memory.artifacts import public_attachment_ref
+from ..result_attribution import attribution_suffix
 from ..responses import ResponsePolicy, validate_block
 
 _UNAVAILABLE = "An attachment is unavailable: no authorized file publisher could deliver it."
 
 
-def _finish(text, parts, refs, unavailable):
+def _finish(text, parts, refs, unavailable, attributions=()):
     if unavailable:
         note = ("\n\n" if text else "") + _UNAVAILABLE
         _append_text(parts, note)
         text += note
+    if attributions and (text or refs):
+        suffix = attribution_suffix(attributions, after_text=bool(text))
+        _append_text(parts, suffix)
+        text += suffix
     return {"text": text, "parts": parts, "attachments": refs}
 
 
-def canonical_final_answer(text, attachments=(), *, unavailable=False):
+def canonical_final_answer(text, attachments=(), *, unavailable=False, attributions=()):
     """Compatibility for legacy messages without ordered authored parts."""
     text = parse_response_content(text, allow_inline_ui=False).text
     refs = [public_attachment_ref(ref) for ref in attachments]
     parts = [{"kind": "text", "text": text}] if text else []
     parts.extend({"kind": "attachment", "attachment": ref} for ref in refs)
-    return _finish(text, parts, refs, unavailable)
+    return _finish(text, parts, refs, unavailable, attributions)
 
 
 def project_final_answer(answer, *, parts=(), attachments=(), attachment_bindings=(),
-                         verified_views=(), policy=None):
+                         verified_views=(), policy=None, attributions=()):
     """Only exact authored markers can select independently authorized references.
 
     Aggregate parts/attachments are accepted for API compatibility. They may
@@ -58,7 +63,7 @@ def project_final_answer(answer, *, parts=(), attachments=(), attachment_binding
             elif clean not in refs:
                 refs.append(clean)
                 result.append({"kind": kind, "attachment": clean})
-    return _finish(parsed.text, result, refs, unavailable)
+    return _finish(parsed.text, result, refs, unavailable, attributions)
 
 
 def reauthorize_answer(answer, selected, *, unavailable, policy, verified_views=()):
