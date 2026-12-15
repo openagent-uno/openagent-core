@@ -154,7 +154,7 @@ unique key in a subquery run for each grant. A join would let a generic plan,
 which assumes a hundred grants whatever their number, scan the whole note
 table of a smaller vault instead.
 Reading stored lexemes instead of parsing every authorized passage on each
-recall makes it five to nine times faster.
+recall makes it five to nine times faster (see the measurements below).
 Storing and reading them needs a `tsvector` column, `to_tsvector`,
 `translate`, `setweight`, `ts_filter` and `coalesce`, and the lookup a
 `LATERAL` subquery with `LIMIT`, all of which YugabyteDB YSQL inherits from
@@ -245,17 +245,43 @@ recall bound and exposure, and skipping the query embedding without vectors.
 `tests/public/test_mongodb_storage.py` checks MongoDB search with `ß` and a
 final sigma when `OPENAGENT_TEST_MONGODB_URI` names a disposable replica set.
 
-`benchmarks/vault_lexical_plans.py` measures the PostgreSQL statement on one
-pooled connection with forced custom plans, forced generic plans and the
-automatic mode, which may switch to a generic plan from the sixth execution.
-On a local PostgreSQL 17 with 66,200 passages in four tenants, 120-word
-queries over the 22,000 passages of 1,000 granted notes took a median of
-1.11 s from the sixth execution in all three modes, and 12 to 15 ms over 200
-passages. Twenty-word queries took 1.04 to 1.12 s and about 11 ms. The
-previous statement, with a text-search predicate and 64 candidate words, took
-1.59 s with custom plans and 25.9 s once the automatic mode switched to a
-generic plan, with executions of up to 58 s, and 232 ms instead of 15 ms with
-generic plans over 200 passages. The twelve-word statement before it took
-about 1 s in every mode, with single generic executions of up to 10.8 s. The
-cost of a recall still grows with its authorized passages, each of which is
-read once.
+`benchmarks/vault_lexical_plans.py` measures recall on one pooled connection:
+on PostgreSQL with forced custom plans, forced generic plans and the automatic
+mode, which may switch to a generic plan from the sixth execution, and on
+SQLite with `--sqlite`. Its corpus holds 66,200 passages in four tenants. One
+recall reads the 22,000 passages of 1,000 granted notes, the other the 200
+passages of 10. Five sets of twelve questions ask twelve words drawn with
+Zipf weights, as in ordinary prose; eight rare and four absent words; twelve
+absent words; and 120 or 20 words drawn uniformly from the 8,000 most common,
+a tenth of them absent. It also times writing the passages of 1,000 notes.
+`docs/evidence/vault-lexical-ranking-2026-12-15.json` records, for this
+version and the two previous previews, the median and the maximum of the
+sixth to twelfth executions on a local PostgreSQL 17 and SQLite 3.50, on a
+machine shared with other work.
+
+On PostgreSQL this version took 170 to 180 ms for the Zipf-weighted
+questions over 22,000 passages in every mode, 135 to 150 ms for the selective
+ones, 130 to 135 ms for absent words and 165 to 260 ms for the uniform ones.
+Over 200 passages it took 2 to 4 ms. It ranked the same passages as the
+previous preview in all 360 recalls. That preview parsed every authorized
+passage on each recall and took 1.0 to 1.4 s over 22,000 passages and 11 to
+30 ms over 200 in every mode. The twelve-word statement before it, with a
+text-search predicate, depended on the words and the plan. Zipf-weighted
+questions took 1.67 s with custom plans and 4.8 to 5.3 s once the plan was
+generic, with executions of up to 6.8 s. Selective and absent words took
+116 ms and 20 ms with generic plans but about 1 s with custom ones. An
+unreleased statement with a text-search predicate and 64 candidate words took
+25.9 s for 120-word questions once the automatic mode switched to a generic
+plan.
+
+On SQLite this version took 73 ms for the Zipf-weighted questions over
+22,000 passages, 47 ms for the selective ones and 59 to 64 ms for the uniform
+ones. Both previous previews joined every match to the grants and took 5.4 to
+6.7 s, 78 to 96 ms and 1.2 to 2.7 s. FTS5 still finds the matches of every
+tenant: over 200 passages common words took 23 to 80 ms, as in the previous
+preview, against 7 to 28 ms for the twelve terms of the preview before it.
+
+Writing the passages of 1,000 notes of 22 sections took a median of 3.2 s
+on PostgreSQL with stored lexemes and 4.8 s with the earlier GIN index over
+five alternating runs, and about 2.2 s on SQLite. The cost of a PostgreSQL
+recall still grows with its authorized passages, each of which is read once.
