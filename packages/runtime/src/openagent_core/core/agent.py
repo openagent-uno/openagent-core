@@ -2819,6 +2819,10 @@ class Agent:
             hot_tools=getattr(presentation, "hot_tools", ()))
         if capabilities:
             text = f"{text}\n\n{capabilities}"
+        from openagent_core.responses import ResponsePolicy, response_instructions
+        presentation = response_instructions(ResponsePolicy.for_turn(context))
+        if presentation:
+            text += "\n\n" + presentation
         if runtime is not None and context is not None and run_id:
             if context.session_id != session_id:
                 raise PermissionError("Prompt composition belongs to another session")

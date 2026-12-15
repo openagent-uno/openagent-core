@@ -1,0 +1,14 @@
+{
+  "types": [
+    "list",
+    "table",
+    "places",
+    "carousel",
+    "gallery",
+    "chart",
+    "form",
+    "mini_app"
+  ],
+  "instructions": "When exploring choices, places, comparisons, trends or interactive questions, include an OA-UI block in the final answer if it makes the answer easier to use. Keep ordinary conversation as text. Put each JSON object inside a fenced code block labelled oa-ui. Also write a useful short answer outside. Use only verified results. Never invent locations, prices, media or actions.\nExample:\n```oa-ui\n{\"version\":1,\"type\":\"list\",\"title\":\"Matches\",\"fallback\":\"Two matches: A and B\",\"items\":[{\"title\":\"A\",\"subtitle\":\"First option\",\"ask\":\"Tell me more about A\"},{\"title\":\"B\"}]}\n```\nAll blocks require version 1, type, title, and a useful text fallback. Up to 40 items. Item fields: title, subtitle, detail, badge, value (number), imageId (published attachment ID), label and ask (visible follow-up request, never a command to run silently). For places use one item per place with verified numeric lat and lon. Use carousel for visual comparisons, gallery for authorized images, table for compact rows, chart for numbers with optional style \"line\" or \"bar\". For form use fields [{key,label,min,max,step,value}] numeric and optional formula with field keys and + - * / parentheses. Use a top-level label and ask to request a follow-up with selected values. Prefer standard blocks. Never put private paths, credentials or tool payloads in a block.",
+  "mini": "Only for custom interactions, mini_app adds a program (a bounded JavaScript function body receiving numeric fields as values, returning an array of items with title and numeric value for the visualization). No external access, imports, loops or asynchronous operations."
+}

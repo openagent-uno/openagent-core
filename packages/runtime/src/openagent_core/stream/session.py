@@ -2156,6 +2156,8 @@ class StreamTurnRunner:
                 )
 
             from openagent_core.stream.content_parts import parse_response_content
+            from openagent_core.responses import ResponsePolicy
+            response_policy = ResponsePolicy.for_turn(turn=turn_context)
             if canonical_output is not None and stream_error is None and not cancelled:
                 from openagent_core.contracts import ResourceRef, require_authorized
                 from openagent_core.workspace_administration import SessionInspection
@@ -2168,7 +2170,8 @@ class StreamTurnRunner:
                 # authored final boundary. Re-resolve only its current-session
                 # refs; reparsing clean text here would erase every attachment.
                 frame = await SessionInspection(artifact_db, runtime.services.authorizer)._public_output_frame(
-                    context, session_id, canonical_output)
+                    context, session_id, canonical_output, response_policy=response_policy,
+                    include_view_candidates=turn_context.supports_client_capability("inline_ui"))
                 await can_publish_canonical()
                 clean = frame["text"]
                 att_list = frame["attachments"]
@@ -2179,10 +2182,13 @@ class StreamTurnRunner:
                 parsed_content = parse_response_content(
                     full_text,
                     allow_inline_ui=turn_context.supports_client_capability("inline_ui"),
+                    allow_blocks=True, policy=response_policy,
                 )
                 clean = parsed_content.text
-                att_list = [dict(a) for a in parsed_content.attachments]
-                content_parts = [dict(part) for part in parsed_content.parts]
+                sources = [a for a in parsed_content.attachments if response_policy.permits(a["type"])]
+                att_list = [dict(a) for a in sources]
+                content_parts = [dict(part) for part in parsed_content.parts
+                                 if part["kind"] != "attachment" or part["attachment"] in sources]
                 attachment_bindings = []
                 if att_list:
                     from openagent_core.memory.artifacts import ArtifactError, persist_output_attachments
@@ -2195,8 +2201,8 @@ class StreamTurnRunner:
                             principal=artifact_principal,
                         )
                         att_list = [dict(item) for item in persisted]
-                        if len(att_list) == len(parsed_content.attachments):
-                            attachment_bindings = list(zip(parsed_content.attachments, att_list))
+                        if len(att_list) == len(sources):
+                            attachment_bindings = list(zip(sources, att_list))
                         attachment_iter = iter(att_list)
                         for part in content_parts:
                             if part.get("kind") == "attachment":
@@ -2332,6 +2338,10 @@ class StreamTurnRunner:
             if not sess._suppress_runner_completion:
                 await _end_reasoning()
             from openagent_core.stream.final_answer import project_final_answer
+            views = [part for part in content_parts if part.get("kind") == "ui_view"]
+            if canonical_output is not None and final_answer and final_answer.get("parts"):
+                final_answer = {**final_answer, "parts": [p for p in final_answer["parts"]
+                    if p.get("kind") != "ui_view" or p in views]}
             await publish(OutTextFinal(
                 session_id=session_id,
                 seq=sess.next_seq(),
@@ -2341,7 +2351,8 @@ class StreamTurnRunner:
                 parts=tuple(content_parts),
                 model=meta.get("model"),
                 final_answer=((final_answer if canonical_output is not None else
-                               project_final_answer(final_answer, attachment_bindings=attachment_bindings))
+                               project_final_answer(final_answer, attachment_bindings=attachment_bindings,
+                                                    verified_views=views, policy=response_policy))
                               if stream_error is None and not cancelled else None),
             ))
             # One ``OutError`` per failed turn, wherever the failure came

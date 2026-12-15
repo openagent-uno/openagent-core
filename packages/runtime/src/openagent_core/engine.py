@@ -198,7 +198,13 @@ class AgentExecutor:
                     final_text = event.get("text") or ""
                     attachment_bindings = []
                     from .stream.content_parts import parse_response_content
-                    parsed = parse_response_content(final_text, allow_inline_ui=False)
+                    from .responses import ResponsePolicy
+                    from .core.execution_origin import current_ingress_identity
+                    ingress = current_ingress_identity()
+                    turn = getattr(ingress, "turn_context", None)
+                    policy = ResponsePolicy.for_turn(context, turn)
+                    parsed = parse_response_content(final_text, allow_inline_ui=bool(
+                        turn and turn.supports_client_capability("inline_ui")), allow_blocks=True, policy=policy)
                     if is_document_dream(context):
                         from .stream.final_answer import canonical_final_answer
                         # Maintenance produces a report. A model-authored media
@@ -213,7 +219,9 @@ class AgentExecutor:
                             **canonical_final_answer(final_text), "final_answer": report,
                         })
                         continue
-                    if parsed.attachments:
+                    verified_views = []
+                    if parsed.attachments or parsed.ui_refs or parsed.text != final_text.strip() or any(
+                            part["kind"] == "ui_block" for part in parsed.parts):
                         from .artifacts import (
                             SESSION_ARTIFACT_PREFIX, canonical_artifact_id, document_turn_originals,
                             is_native_output, session_output_reference,
@@ -226,10 +234,21 @@ class AgentExecutor:
                         parts, attachments = [], []
                         unavailable = False
                         for part in parsed.parts:
+                            if part["kind"] == "ui_view":
+                                validator = getattr(getattr(self.agent, "extensions", None), "content_validator", None)
+                                if validator and turn:
+                                    view = await validator(part=part, session_id=request.session_id,
+                                        principal=turn.on_behalf_identity, db=db, ingress=ingress)
+                                    if view is not None:
+                                        verified_views.append(dict(view))
+                                        parts.append(dict(view))
+                                continue
                             if part["kind"] != "attachment":
                                 parts.append(part)
                                 continue
                             value = part["attachment"]
+                            if not policy.permits(value["type"]):
+                                continue
                             artifact_marker = value["path"].startswith(SESSION_ARTIFACT_PREFIX)
                             original = None
                             try:
@@ -338,6 +357,7 @@ class AgentExecutor:
                     from .stream.final_answer import project_final_answer
                     event = {**event, "content_format": "openagent.canonical-content/v1", "final_answer": project_final_answer(
                         event.get("final_answer"), attachment_bindings=attachment_bindings,
+                        policy=policy, verified_views=verified_views,
                     )}
                 elif kind == "error":
                     from .core.public_errors import RunTurnError, RunErrorClass

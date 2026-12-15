@@ -1,46 +1,96 @@
 """Project an attested final message using already authorized output media."""
-from .content_parts import parse_response_content
+from .content_parts import _append_text, parse_response_content
 from ..memory.artifacts import public_attachment_ref
+from ..responses import ResponsePolicy, validate_block
+
+_UNAVAILABLE = "An attachment is unavailable: no authorized file publisher could deliver it."
+
+
+def _finish(text, parts, refs, unavailable):
+    if unavailable:
+        note = ("\n\n" if text else "") + _UNAVAILABLE
+        _append_text(parts, note)
+        text += note
+    return {"text": text, "parts": parts, "attachments": refs}
 
 
 def canonical_final_answer(text, attachments=(), *, unavailable=False):
-    """Format only already-selected, freshly authorized final references."""
+    """Compatibility for legacy messages without ordered authored parts."""
     text = parse_response_content(text, allow_inline_ui=False).text
     refs = [public_attachment_ref(ref) for ref in attachments]
-    if unavailable:
-        note = "An attachment is unavailable: no authorized file publisher could deliver it."
-        text += ("\n\n" if text else "") + note
-    media = [{"kind": "attachment", "attachment": ref} for ref in refs]
-    return {"text": text, "parts": ([{"kind": "text", "text": text}] if text else []) + media,
-            "attachments": refs}
+    parts = [{"kind": "text", "text": text}] if text else []
+    parts.extend({"kind": "attachment", "attachment": ref} for ref in refs)
+    return _finish(text, parts, refs, unavailable)
 
 
-def project_final_answer(answer, *, parts=(), attachments=(), attachment_bindings=()):
-    # Legacy aggregate arguments remain accepted for internal call
-    # compatibility; they are not final-selection authority.
+def project_final_answer(answer, *, parts=(), attachments=(), attachment_bindings=(),
+                         verified_views=(), policy=None):
+    """Only exact authored markers can select independently authorized references.
+
+    Aggregate parts/attachments are accepted for API compatibility. They may
+    contain input media or intermediate tool previews and never confer rights.
+    """
     if not isinstance(answer, dict) or not isinstance(answer.get("text"), str):
         return None
-    parsed = parse_response_content(answer["text"], allow_inline_ui=False)
-    text = parsed.text
-    media = []
+    policy = policy or ResponsePolicy(frozenset({"ui"}))
+    parsed = parse_response_content(answer["text"], allow_inline_ui=bool(verified_views),
+                                    allow_blocks=True, policy=policy)
+    result, refs = [], []
     unavailable = False
-    # Full transcript media can include input previews and intermediate tool
-    # output. Authorization to read those bytes is not an instruction to send
-    # them again. Only an exact marker in the attested assistant boundary may
-    # select its corresponding normally-resolved canonical reference.
-    for marker in parsed.attachments:
-        ref = next((ref for source, ref in attachment_bindings
-                    if source.get("type") == marker.get("type")
-                    and source.get("path") == marker.get("path")), None)
-        if ref is None:
-            unavailable = True
+    for part in parsed.parts:
+        kind = part["kind"]
+        if kind == "text":
+            _append_text(result, part["text"])
+        elif kind == "ui_block":
+            result.append(part)
+        elif kind == "ui_view":
+            if any(v.get("view_id") == part["view_id"] and v.get("revision") == part["revision"]
+                   for v in verified_views):
+                result.append(part)
+        elif kind == "attachment":
+            marker = part["attachment"]
+            ref = next((ref for source, ref in attachment_bindings
+                        if source.get("type") == marker.get("type")
+                        and source.get("path") == marker.get("path")), None)
+            clean = public_attachment_ref(ref) if ref else None
+            if not clean or not policy.permits(clean.get("type") or clean.get("kind") or marker["type"]):
+                unavailable = True
+            elif clean not in refs:
+                refs.append(clean)
+                result.append({"kind": kind, "attachment": clean})
+    return _finish(parsed.text, result, refs, unavailable)
+
+
+def reauthorize_answer(answer, selected, *, unavailable, policy, verified_views=()):
+    """Refresh refs without reinterpreting fallback text as a new output."""
+    ordered = answer.get("parts")
+    if not isinstance(ordered, (tuple, list)) or not ordered or len(ordered) > 512:
+        return canonical_final_answer(answer["text"], selected, unavailable=unavailable)
+    result, refs, visible = [], [], []
+    by_id = {r["artifact_id"]: public_attachment_ref(r) for r in selected if r.get("artifact_id")}
+    for part in ordered:
+        if not isinstance(part, dict):
             continue
-        clean = public_attachment_ref(ref)
-        if not clean:
-            unavailable = True
-        elif not any(p["attachment"] == clean for p in media):
-            media.append({"kind": "attachment", "attachment": clean})
-    # Only existing canonical authorized references cross this boundary. A
-    # marker is never a new permission grant or an implicit filesystem read.
-    refs = [dict(p["attachment"]) for p in media]
-    return canonical_final_answer(text, refs, unavailable=unavailable)
+        kind = part.get("kind")
+        if kind == "text" and isinstance(part.get("text"), str):
+            _append_text(result, part["text"])
+            visible.append(part["text"])
+        elif kind == "attachment" and isinstance(part.get("attachment"), dict):
+            ref = by_id.get(part["attachment"].get("artifact_id"))
+            if ref and ref not in refs:
+                result.append({"kind": kind, "attachment": ref})
+                refs.append(ref)
+        elif kind == "ui_view" and part in verified_views:
+            result.append(part)
+        elif kind == "ui_block":
+            block = validate_block(part.get("block"))
+            if block:
+                visible.append(block["fallback"])
+                safe = validate_block(block, policy)
+                if safe:
+                    result.append({"kind": kind, "block": safe})
+                else:
+                    _append_text(result, block["fallback"])
+    if "".join(visible).strip() != answer["text"].strip() or len(refs) != len(selected):
+        return canonical_final_answer(answer["text"], selected, unavailable=unavailable)
+    return _finish(answer["text"], result, refs, unavailable)

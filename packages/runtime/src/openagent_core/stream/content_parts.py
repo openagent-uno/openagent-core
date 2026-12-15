@@ -13,9 +13,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..responses import BLOCK_END, BLOCK_PREFIX, MAX_BLOCKS, ResponsePolicy, read_block
+
 
 UI_MARKER_PREFIX = "[OPENAGENT_UI:"
 CONTENT_MARKER_PREFIXES = (
+    BLOCK_PREFIX,
     UI_MARKER_PREFIX,
     "[FILE:",
     "[IMAGE:",
@@ -68,7 +71,49 @@ def _trim_text_edges(parts: list[dict[str, Any]]) -> None:
     ]
 
 
-def parse_response_content(text: str, *, allow_inline_ui: bool) -> ParsedContent:
+def parse_response_content(text: str, *, allow_inline_ui: bool, allow_blocks: bool = False,
+                           policy: ResponsePolicy | None = None) -> ParsedContent:
+    """Parse only prose for markers. A block can never select an attachment."""
+    if BLOCK_PREFIX not in (text or ""):
+        return _ordinary(text, allow_inline_ui=allow_inline_ui)
+    policy = policy or ResponsePolicy()
+    parts, attachments, views, plain = [], [], [], []
+    pos = count = 0
+    while pos < len(text):
+        start = text.find(BLOCK_PREFIX, pos)
+        parsed = _ordinary(text[pos:start if start >= 0 else None], allow_inline_ui=allow_inline_ui,
+                           trim=False)
+        plain.append(parsed.text)
+        attachments.extend(parsed.attachments)
+        views.extend(parsed.ui_refs)
+        for part in parsed.parts:
+            if part["kind"] == "text":
+                _append_text(parts, part["text"])
+            else:
+                parts.append(part)
+        if start < 0:
+            break
+        start += len(BLOCK_PREFIX)
+        end = text.find(BLOCK_END, start)
+        if end < 0:
+            break
+        pos = end + len(BLOCK_END)
+        count += 1
+        if count > MAX_BLOCKS:
+            continue
+        block, fallback = read_block(text[start:end], policy)
+        if any(marker in fallback for marker in CONTENT_MARKER_PREFIXES):
+            continue
+        if block and allow_blocks:
+            parts.append({"kind": "ui_block", "block": block})
+        else:
+            _append_text(parts, fallback)
+        plain.append(fallback)
+    _trim_text_edges(parts)
+    return ParsedContent("".join(plain).strip(), tuple(parts), tuple(attachments), tuple(views))
+
+
+def _ordinary(text: str, *, allow_inline_ui: bool, trim: bool = True) -> ParsedContent:
     """Parse attachment and OA-UI markers while retaining their order.
 
     OA-UI-looking markers are always stripped from visible text.  A valid
@@ -130,10 +175,13 @@ def parse_response_content(text: str, *, allow_inline_ui: bool) -> ParsedContent
     for part in parts:
         if part.get("kind") == "text":
             part["text"] = _strip_malformed(str(part.get("text") or ""))
-    _trim_text_edges(parts)
+    if trim:
+        _trim_text_edges(parts)
 
     clean_text = _CONTENT_MARKER_RE.sub("", raw)
-    clean_text = _strip_malformed(clean_text).strip()
+    clean_text = _strip_malformed(clean_text)
+    if trim:
+        clean_text = clean_text.strip()
     return ParsedContent(
         text=clean_text,
         parts=tuple(parts),
@@ -209,6 +257,7 @@ class ContentMarkerStreamFilter:
     refs: list[dict[str, Any]] = field(default_factory=list)
     max_marker_chars: int = 2048
     _discarding_marker: bool = False
+    _inside_block: bool = False
 
     @staticmethod
     def _partial_prefix_len(value: str) -> int:
@@ -246,6 +295,14 @@ class ContentMarkerStreamFilter:
             data = data[end + 1:]
 
         while data:
+            if self._inside_block:
+                end = data.find(BLOCK_END)
+                if end < 0:
+                    self.pending = data[-2:]
+                    break
+                data = data[end + len(BLOCK_END):]
+                self._inside_block = False
+                continue
             found = self._next_marker(data)
             if found is None:
                 keep = self._partial_prefix_len(data)
@@ -258,6 +315,10 @@ class ContentMarkerStreamFilter:
 
             start, prefix = found
             visible.append(data[:start])
+            if prefix == BLOCK_PREFIX:
+                data = data[start + len(prefix):]
+                self._inside_block = True
+                continue
             candidate = data[start:]
             end = candidate.find("]", len(prefix))
             if end < 0:
@@ -286,7 +347,8 @@ class ContentMarkerStreamFilter:
         pending, self.pending = self.pending, ""
         # A complete marker prefix is a truncated carrier and stays hidden;
         # a shorter partial prefix is ordinary prose and may be released.
-        if self._discarding_marker:
+        if self._discarding_marker or self._inside_block:
+            self._inside_block = False
             self._discarding_marker = False
             return ""
         return "" if any(

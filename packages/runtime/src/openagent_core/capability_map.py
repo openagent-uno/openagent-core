@@ -44,7 +44,7 @@ SOURCE_SUMMARIES: dict[str, str] = {
     "editor": "precise code editing on the target computer: view, edit, apply patches, glob and grep",
     "computer-control": "see and operate the target computer's screen: screenshots, mouse and keyboard",
     "agent-in-chrome": "drive a dedicated Chromium browser on the target computer",
-    "media-gen": "generate images, audio or video",
+    "media-gen": "create media with the available generation tools",
     "web": "search the web and fetch pages",
     "tool-search": "find and call every other tool (discovery)",
 }
@@ -152,6 +152,11 @@ def group_sources(tools: Iterable[Any], overrides: Optional[Mapping[str, str]] =
     out = []
     for entry in groups.values():
         entry["tools"] = sorted(filter(None, entry["tools"]), key=str.casefold)
+        if entry["source_ref"] == "media-gen" and not (overrides or {}).get("media-gen"):
+            names = set(entry["tools"])
+            formats = [kind for kind in ("image", "video", "audio") if "generate_" + kind in names]
+            if formats:
+                entry["description"] = "generate " + " or ".join(formats)
         entry["tool_count"] = len(entry["tools"])
         entry["target_label"] = ", ".join(entry["targets"])
         out.append(entry)

@@ -181,7 +181,10 @@ class SessionInspection:
                 result.extend(public_transcript_attachments([value]))
         return result
 
-    async def _public_output_frame(self, context, session_id, frame, *, run_status=None):
+    async def _public_output_frame(self, context, session_id, frame, *, run_status=None,
+                                   response_policy=None, include_view_candidates=False):
+        from .responses import ResponsePolicy, validate_block
+        response_policy = response_policy or ResponsePolicy.for_turn(context)
         if not isinstance(frame,dict) or frame.get("kind") != "done":
             return frame
         from .artifacts import session_output_reference
@@ -196,11 +199,19 @@ class SessionInspection:
                 continue
             if part.get("kind")=="text" and isinstance(part.get("text"),str):
                 public.append({"kind":"text","text":part["text"]})
+            elif part.get("kind") == "ui_view" and include_view_candidates:
+                public.append(part)  # StreamSession validates against the live connection.
+            elif part.get("kind") == "ui_block":
+                block = validate_block(part.get("block"))
+                if block:
+                    safe = validate_block(block, response_policy)
+                    public.append({"kind": "ui_block", "block": safe} if safe else
+                                  {"kind": "text", "text": block["fallback"]})
             elif part.get("kind")=="attachment":
                 ref=await session_output_reference(self.db,tenant_id=context.tenant_id,session_id=session_id,value=part.get("attachment"))
                 if ref is not None:
                     public.append({"kind":"attachment","attachment":ref})
-        from .stream.final_answer import canonical_final_answer
+        from .stream.final_answer import reauthorize_answer
         from .contracts import TERMINAL_STATUSES
         failed = frame.get("errored") or (run_status in TERMINAL_STATUSES and run_status != "success")
         answer = None if failed else frame.get("final_answer")
@@ -220,8 +231,10 @@ class SessionInspection:
                     unavailable = True
                 else:
                     selected.append(ref)
-            final = canonical_final_answer(answer["text"],selected,unavailable=unavailable)
-        return {**frame,"text":"".join(p["text"] for p in public if p["kind"]=="text").strip(),
+            final = reauthorize_answer(answer, selected, unavailable=unavailable,
+                policy=response_policy, verified_views=[p for p in public if p["kind"] == "ui_view"])
+        return {**frame,"text":"".join(p["text"] if p["kind"]=="text" else p["block"]["fallback"]
+            for p in public if p["kind"] in ("text", "ui_block")).strip(),
             "parts":public,"attachments":[p["attachment"] for p in public if p["kind"]=="attachment"],
             "final_answer":final}
 
