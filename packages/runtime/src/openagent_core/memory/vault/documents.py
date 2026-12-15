@@ -1,6 +1,7 @@
 """Versioned Markdown notes for hosts that supply an asynchronous SQL engine."""
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -16,7 +17,8 @@ from openagent_core.memory.vault.privacy import require_unprotected_execution
 from openagent_core.runtime import current_run_id
 from ..document_exposure import saw_notes, note_sources
 from .document_dream import DocumentDreamQueue, is_document_dream
-from .document_store import RevisionConflict, document_scope, dream_enrollment_check, note_path, recall_terms
+from .document_store import (RevisionConflict, document_scope, dream_enrollment_check, lexical_form,
+                             note_path, recall_terms)
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,17 +406,34 @@ class SqlDocumentVault:
             raise ValueError("Invalid vault search")
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError("Invalid vault page size")
+        params = {**scope, "limit": limit + int(paginate)}
         if self.engine.dialect.name == "postgresql":
-            stmt = """
+            # The note index lowercases a capital "Σ" to "σ" but keeps a
+            # lowercase final "ς". No word spans whitespace, so each
+            # whitespace-separated chunk is matched in both spellings of a
+            # final sigma, and the chunks are combined as plainto_tsquery
+            # combines its words.
+            matches = []
+            for index, chunk in enumerate(query.split()):
+                key = f"query{index}"
+                params[key] = lexical_form(chunk)
+                match = f"plainto_tsquery('simple',:{key})"
+                final = re.sub(r"σ(?!\w)", "ς", params[key])
+                if final != params[key]:
+                    params[key + "f"] = final
+                    match = f"({match} || plainto_tsquery('simple',:{key}f))"
+                matches.append(match)
+            words = "(" + " && ".join(matches) + ")"
+            stmt = f"""
                 SELECT path,title,revision FROM oa_vault_notes
                 WHERE tenant=:tenant AND agent=:agent AND space=:space AND content IS NOT NULL
-                AND to_tsvector('simple',content) @@ plainto_tsquery('simple',:query)
+                AND to_tsvector('simple',content) @@ {words}
             """
             path = "path"
-            rank = "ts_rank(to_tsvector('simple',content),plainto_tsquery('simple',:query)) DESC"
+            rank = f"ts_rank(to_tsvector('simple',content),{words}) DESC"
         else:
             # Treat user input as terms, independent of FTS5 query syntax.
-            query = " AND ".join('"' + word.replace('"', '""') + '"' for word in query.split())
+            params["query"] = " AND ".join('"' + word.replace('"', '""') + '"' for word in query.split())
             stmt = """
                 SELECT n.path,n.title,n.revision FROM oa_vault_search s
                 JOIN oa_vault_notes n ON n.id = s.rowid
@@ -422,7 +441,6 @@ class SqlDocumentVault:
                 AND n.space=:space AND n.content IS NOT NULL
             """
             path, rank = "n.path", "rank"
-        params = {**scope, "query": query, "limit": limit + int(paginate)}
         if after is not None:
             params["after"] = note_path(after, allow_generated=True)
             stmt += f" AND {path} > :after"

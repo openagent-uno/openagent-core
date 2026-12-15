@@ -450,10 +450,22 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
 
     async def test_words_are_lowercased_as_the_indexes_do(self):
         await self.assert_words_are_lowercased_as_the_indexes_do(self.retrieval(embed=None))
+        # Lowercase text ends a word in "ς", all-caps text in a capital
+        # sigma: native recall and explicit search find either spelling.
+        await self.add(self.actor, "kosmos.md", "Ο κοσμος γυρίζει.")
         for query, path in (("Straße", "strasse.md"), ("οδός", "odos.md"),
-                            ("οδος", "odos-caps.md"), ("ΟΔΟΣ", "odos-caps.md")):
+                            ("οδος", "odos-caps.md"), ("ΟΔΟΣ", "odos-caps.md"),
+                            ("κοσμος", "kosmos.md"), ("ΚΟΣΜΟΣ", "kosmos.md")):
             recalled = await self.vault.recall(self.actor, query=query)
             self.assertEqual([item["path"] for item in recalled], [path], query)
+            found = await self.vault.search(self.actor, query=query + " ")
+            self.assertEqual([item["path"] for item in found["hits"]], [path], query)
+            page = await self.vault.search_page(self.actor, query=query, limit=5)
+            self.assertEqual([item["path"] for item in page["hits"]], [path], query)
+        found = await self.vault.search(self.actor, query="ΚΟΣΜΟΣ γυρίζει")
+        self.assertEqual([item["path"] for item in found["hits"]], ["kosmos.md"])
+        found = await self.vault.search(self.actor, query="κοσμος ΟΔΟΣ")
+        self.assertEqual(found["hits"], [])
 
     async def test_single_space_adapter_lowercases_words_as_the_indexes_do(self):
         await self.assert_words_are_lowercased_as_the_indexes_do(self.single_space_retrieval())

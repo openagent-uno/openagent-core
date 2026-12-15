@@ -111,10 +111,11 @@ sigma is the exception. Lowercase text keeps `ς`, but PostgreSQL lowercases a
 capital `Σ` to `σ` in every position, so an all-caps word such as `ΟΔΟΣ`
 would never match `οδος`. Every `ς` therefore becomes `σ` in the query words,
 in the text from which PostgreSQL derives the stored passage lexemes and in
-the single-space reader, as SQLite FTS5 folds it. The SQL adapter's native
-recall over whole notes matches a word ending in `σ` in both spellings on
-PostgreSQL. Accents are compared as written: all-caps Greek, which drops
-them, matches the unaccented lowercase spelling on every backend.
+the single-space reader, as SQLite FTS5 folds it. On PostgreSQL the SQL
+adapter's native recall and explicit search over whole notes match a word
+ending in a sigma in both spellings. Accents are compared as written: all-caps
+Greek, which drops them, matches the unaccented lowercase spelling on every
+backend.
 Full-text search drops function words and conversational glue in English,
 Italian, Spanish, French, German and Portuguese, including the older German
 spellings `daß` and `muß`. Words that are also common content words, numbers
