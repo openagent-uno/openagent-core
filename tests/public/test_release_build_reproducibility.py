@@ -82,7 +82,7 @@ class ReleaseBuildReproducibility(unittest.TestCase):
     def test_the_backend_is_pinned_exactly(self):
         pins = [line for line in (ROOT / 'packaging/build-constraints.txt').read_text().splitlines()
                 if line.strip() and not line.startswith('#')]
-        self.assertEqual(sorted(pin.split('==')[0] for pin in pins), ['setuptools', 'wheel'])
+        self.assertEqual(sorted(pin.split('==')[0] for pin in pins), ['hatchling', 'setuptools', 'wheel'])
         self.assertTrue(all('==' in pin for pin in pins))
 
 

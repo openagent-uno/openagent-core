@@ -16,9 +16,9 @@ python packaging/qualify.py --wheels /path/to/new-wheel-directory --environment 
 Two builds of one commit give the same wheel bytes. `packaging/build.py` takes
 the archive timestamps from the commit (`SOURCE_DATE_EPOCH`, since the source
 snapshot is written anew on every build) and builds every package with the
-backend fixed in `packaging/build-constraints.txt` (`uv build
---build-constraints`); without that pin an isolated build resolves the newest
-setuptools and wheel, whose version is written into each wheel. The manifest
+backends fixed in `packaging/build-constraints.txt` (`uv build
+--build-constraints`). The pinned versions of setuptools, wheel and Hatchling
+keep the generator metadata reproducible. The manifest
 records the builder (`uv` version, epoch, digest of the constraints). Change the
 pinned backend deliberately and requalify.
 
