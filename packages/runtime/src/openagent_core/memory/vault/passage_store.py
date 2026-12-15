@@ -189,37 +189,40 @@ class SqlPassageStore:
                 words = " OR ".join(f'"{word}"' for word in found)
                 return (await con.execute(sa.text(self.cte + rank), {
                     **self.params, "words": words, "limit": limit})).mappings().all()
-        # One statement selects the terms and ranks the passages. Matching
-        # every candidate within the grants gives each lexeme's document
-        # frequency over the authorized passages. The first ``budget``
-        # candidate lexemes that occur, in priority order, are the query.
-        # Candidates are compared through the lexemes PostgreSQL derives from
-        # them, as for the passage text.
+        # One statement selects the terms and ranks the passages, and the
+        # authorized passages drive it. The statement text is constant, so
+        # a pooled connection soon reuses a generic plan that cannot see the
+        # grants or the terms. A text-search predicate would then let the
+        # planner start from the full-text index and read every tenant's
+        # matches before joining the grants. Instead each authorized passage
+        # is reduced once to the candidate lexemes it contains, with their
+        # positions, and everything else is derived from that set, so the
+        # work follows the authorized passages under any plan. Candidates are
+        # compared through the lexemes PostgreSQL derives from them, as for
+        # the passage text. The first ``budget`` candidate lexemes that occur,
+        # in priority order, are the query.
         # Okapi BM25 with FTS5's defaults and the length in characters. The
-        # passage count and average length cover every authorized passage.
-        # Every passage containing a term matches the OR query, so document
-        # frequencies over the matches are corpus frequencies. Rarer terms
-        # weigh more, repeated terms saturate and long passages are discounted.
-        # ts_rank_cd instead adds up every occurrence of an OR term, and none
-        # of its normalizations keeps a long repetitive passage below a short
-        # exact one. Only the query lexemes of each match are unnested.
+        # passage count, average length and document frequencies cover every
+        # authorized passage. Rarer terms weigh more, repeated terms saturate
+        # and long passages are discounted. ts_rank_cd instead adds up every
+        # occurrence of an OR term, and none of its normalizations keeps a
+        # long repetitive passage below a short exact one.
         query = f"""
             , pool AS (
                 SELECT e.lexeme, q.priority
                 FROM jsonb_to_recordset(CAST(:pool AS jsonb)) AS q(term text, priority int)
                 CROSS JOIN LATERAL unnest(to_tsvector('simple', q.term)) e
-            ), corpus AS (
-                SELECT count(*) AS total, avg(char_length(p.search_text)) AS average {self.join}
-            ), matched AS MATERIALIZED (
-                SELECT {_HIT}, char_length(p.search_text) AS size,
+            ), authorized AS MATERIALIZED (
+                SELECT p.id, char_length(p.search_text) AS size,
                        ts_filter(setweight(to_tsvector('simple', p.search_text), 'A',
-                                           tsvector_to_array(to_tsvector('simple', :text))), '{{a}}') AS found
+                                           (SELECT array_agg(s.lexeme) FROM pool s)), '{{a}}') AS found
                 {self.join}
-                WHERE to_tsvector('simple', p.search_text) @@ to_tsquery('simple', :words)
-            ), postings AS (
-                SELECT m.id, m.size, e.lexeme, cardinality(e.positions) AS tf,
+            ), corpus AS (
+                SELECT count(*) AS total, avg(a.size) AS average FROM authorized a
+            ), postings AS MATERIALIZED (
+                SELECT a.id, a.size, e.lexeme, cardinality(e.positions) AS tf,
                        count(*) OVER (PARTITION BY e.lexeme) AS df
-                FROM matched m CROSS JOIN LATERAL unnest(m.found) e
+                FROM authorized a CROSS JOIN LATERAL unnest(a.found) e
             ), selected AS (
                 SELECT s.lexeme FROM pool s
                 WHERE s.lexeme IN (SELECT t.lexeme FROM postings t)
@@ -230,14 +233,17 @@ class SqlPassageStore:
                 FROM postings t CROSS JOIN corpus c
                 WHERE t.lexeme IN (SELECT s.lexeme FROM selected s)
                 GROUP BY t.id
+            ), ranked AS MATERIALIZED (
+                SELECT s.id, s.score FROM scores s ORDER BY s.score DESC, s.id LIMIT :limit
             )
-            SELECT m.id, m.owner_agent, m.space, m.path, m.revision, m.block_id, m.title, m.excerpt
-            FROM matched m JOIN scores s ON s.id=m.id
-            ORDER BY s.score DESC, m.id LIMIT :limit
+            SELECT p.id, n.agent AS owner_agent, n.space, n.path, n.revision, p.block_id,
+                   p.title, p.excerpt
+            FROM ranked r JOIN oa_vault_passages p ON p.id=r.id
+            JOIN oa_vault_notes n ON n.id=p.note_id
+            ORDER BY r.score DESC, p.id
         """
         pool = json.dumps([{"term": term, "priority": index} for index, term in enumerate(terms)])
-        return await self._rows(query, pool=pool, words=" | ".join(terms), text=" ".join(terms),
-                                budget=budget, limit=limit)
+        return await self._rows(query, pool=pool, budget=budget, limit=limit)
 
     async def coverage(self, model):
         """Count authorized passages and those with a vector for ``model``."""

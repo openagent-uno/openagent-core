@@ -118,6 +118,17 @@ SQLite through FTS5 over its whole index, PostgreSQL in SQL over all
 authorized passages. Rarer terms weigh more, repeated terms saturate, and
 long passages are discounted relative to the average passage, so a short
 exact passage outranks a long repetitive one.
+
+The PostgreSQL statement starts from the authorized passages and reduces each
+one, once, to the candidate words it contains. It has no text-search
+predicate, so the full-text index cannot drive it, and it needs only the
+B-tree lookups of the granted notes and their passages, which YugabyteDB YSQL
+also provides. The statement text is constant, and after a few executions a
+pooled connection may reuse a generic plan that knows neither the grants nor
+the words. That plan does the same work as a custom one: it never reads other
+tenants' matches, and its cost grows with the number of authorized passages,
+not with the matches in the whole database.
+
 The query is embedded once, and only when at least one authorized passage has
 a vector for the configured embedding key. Otherwise the provider is neither
 called nor awaited and the recall returns the full-text results.
@@ -149,4 +160,5 @@ and without pgvector. The suite uses deterministic embeddings and covers
 cross-space and cross-tenant access, block filtering, stale revisions, provider
 timeouts, bounded fallback, erasure, rebuild, transactional publication,
 lexical ranking, multilingual function words, term selection within the
-authorized passages, and skipping the query embedding without vectors.
+authorized passages, the PostgreSQL plan for other tenants' matches, and
+skipping the query embedding without vectors.

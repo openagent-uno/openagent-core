@@ -1,5 +1,6 @@
 """Exercise shared, revision-bound retrieval through public host contracts."""
 import asyncio
+import json
 from dataclasses import replace
 import os
 import unittest
@@ -408,6 +409,67 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
                     "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname='vector')"))
         self.assertEqual(bool(await retrieval.recall(self.actor, "orbit")), has_vector)
         self.assertTrue(await retrieval.recall(self.actor, "astronomy"))
+
+    async def test_generic_postgres_plan_never_reads_other_tenants_matches(self):
+        if self.engine.dialect.name != "postgresql":
+            self.skipTest("PostgreSQL plan cache")
+        # Another tenant holds many passages with the query words. A pooled
+        # connection soon reuses a generic plan for the constant statement
+        # text, which knows neither the grants nor the words. Whether such a
+        # plan starts from the full-text index over every tenant's matches
+        # depends on table statistics, so the statement must not offer that
+        # path at all: it has no text-search predicate, and its generic plan
+        # uses no full-text index and returns the same passages.
+        common = " ".join(words("shared", 4))
+        other = uuid4().hex
+        async with self.engine.begin() as con:
+            for index in range(200):
+                note = await con.scalar(sa.text(
+                    "INSERT INTO oa_vault_notes(tenant, agent, space, path, revision, title, content) "
+                    "VALUES (:tenant, 'reader', 'private', :path, 1, 'Other', :text) RETURNING id"),
+                    {"tenant": other, "path": f"other{index}.md", "text": common})
+                await con.execute(sa.text(
+                    "INSERT INTO oa_vault_passages(note_id, revision, ordinal, block_id, title, "
+                    "excerpt, search_text) VALUES (:note, 1, 0, 'body', 'Other', :text, :text)"),
+                    {"note": note, "text": common})
+            await con.execute(sa.text("ANALYZE oa_vault_notes"))
+            await con.execute(sa.text("ANALYZE oa_vault_passages"))
+        await self.add(self.actor, "mine.md", common)
+        statements = []
+
+        def capture(_connection, _cursor, statement, parameters, _context, _many):
+            if "jsonb_to_recordset" in statement and "lexeme" in statement:
+                statements.append((statement, parameters))
+
+        sa.event.listen(self.engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            hits = await self.retrieval(embed=None).recall(self.actor, common)
+        finally:
+            sa.event.remove(self.engine.sync_engine, "before_cursor_execute", capture)
+        self.assertEqual([hit["path"] for hit in hits], ["mine.md"])
+        [(statement, parameters)] = statements
+        self.assertNotIn("@@", statement)
+        arguments = ", ".join(str(value) if isinstance(value, int)
+                              else "'" + str(value).replace("'", "''") + "'" for value in parameters)
+
+        def indexes(node):
+            yield node.get("Index Name")
+            for child in node.get("Plans", ()):
+                yield from indexes(child)
+
+        async with self.engine.connect() as con:
+            await con.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+            await con.exec_driver_sql("PREPARE oa_lexical_probe AS " + statement)
+            try:
+                plan = (await con.exec_driver_sql(
+                    f"EXPLAIN (FORMAT JSON) EXECUTE oa_lexical_probe({arguments})")).scalar()
+                rows = (await con.exec_driver_sql(
+                    f"EXECUTE oa_lexical_probe({arguments})")).mappings().all()
+            finally:
+                await con.exec_driver_sql("DEALLOCATE oa_lexical_probe")
+        plan = json.loads(plan) if isinstance(plan, str) else plan
+        self.assertNotIn("oa_vault_passage_search", set(indexes(plan[0]["Plan"])))
+        self.assertEqual([row["path"] for row in rows], ["mine.md"])
 
 
 @unittest.skipUnless(os.getenv("OPENAGENT_TEST_POSTGRES_URL"), "requires dedicated test PostgreSQL")
