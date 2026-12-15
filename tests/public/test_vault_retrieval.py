@@ -434,7 +434,23 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(reads), 3 * 8)
         self.assertEqual(sorted(exposed), ["n0.md", "n1.md", "n2.md"])
 
+    async def require_unicode_lowercasing(self):
+        """Skip on a PostgreSQL database whose full-text search lowercases only ASCII."""
+        if self.engine.dialect.name != "postgresql":
+            return
+        async with self.engine.connect() as con:
+            encoding = await con.scalar(sa.text(
+                "SELECT pg_encoding_to_char(encoding) FROM pg_database "
+                "WHERE datname = current_database()"))
+            lowercases = encoding == "UTF8" and await con.scalar(sa.text(
+                "SELECT to_tsvector('simple', :upper) = to_tsvector('simple', :lower)"),
+                {"upper": "ÄΣ", "lower": "äσ"})
+        if not lowercases:
+            self.skipTest("PostgreSQL lowercases non-ASCII letters only in a UTF-8 database "
+                          "whose LC_CTYPE is not C or POSIX")
+
     async def assert_words_are_lowercased_as_the_indexes_do(self, retrieval):
+        await self.require_unicode_lowercasing()
         await self.add(self.actor, "strasse.md", "Die Straße ist gesperrt.")
         await self.add(self.actor, "odos.md", "Η οδός είναι κλειστή.")
         # All-caps Greek drops the accents and ends a word in a capital
@@ -466,9 +482,56 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["path"] for item in found["hits"]], ["kosmos.md"])
         found = await self.vault.search(self.actor, query="κοσμος ΟΔΟΣ")
         self.assertEqual(found["hits"], [])
+        # Python lowercases "İ" to "i" and a combining dot above; PostgreSQL
+        # and FTS5 lowercase it to "i". Explicit search leaves lowercasing to
+        # the database, as the note index does. (Recall terms are lowercased
+        # in Python and miss these words, as in earlier previews.)
+        await self.add(self.actor, "ferry.md", "Feribot İstanbul limanından kalkar.")
+        await self.add(self.actor, "port.md", "İZMİR LİMANI AÇIK.")
+        for query, path in (("İstanbul", "ferry.md"), ("istanbul", "ferry.md"),
+                            ("İZMİR", "port.md"), ("İzmir", "port.md"), ("izmir", "port.md"),
+                            ("İZMİR LİMANI", "port.md")):
+            found = await self.vault.search(self.actor, query=query)
+            self.assertEqual([item["path"] for item in found["hits"]], [path], query)
+            page = await self.vault.search_page(self.actor, query=query, limit=5)
+            self.assertEqual([item["path"] for item in page["hits"]], [path], query)
 
     async def test_single_space_adapter_lowercases_words_as_the_indexes_do(self):
         await self.assert_words_are_lowercased_as_the_indexes_do(self.single_space_retrieval())
+
+    async def test_explicit_search_finds_words_written_as_in_the_note_on_every_database(self):
+        # Whatever the database lowercases, a word spelled as in the note
+        # matches it, and a word-final sigma matches in either lowercase
+        # spelling. A PostgreSQL database with LC_CTYPE C keeps non-ASCII
+        # capitals in its index and in the query alike.
+        await self.add(self.actor, "ferry.md", "Feribot İstanbul limanından kalkar.")
+        await self.add(self.actor, "port.md", "İZMİR LİMANI AÇIK.")
+        await self.add(self.actor, "road.md", "Η ΟΔΟΣ ΕΙΝΑΙ ΚΛΕΙΣΤΗ.")
+        await self.add(self.actor, "world.md", "Ο κοσμος γυρίζει.")
+        for query, path in (("İstanbul", "ferry.md"), ("limanından İstanbul", "ferry.md"),
+                            ("İZMİR", "port.md"), ("İZMİR LİMANI", "port.md"),
+                            ("ΟΔΟΣ", "road.md"), ("ΟΔΟΣ ΚΛΕΙΣΤΗ.", "road.md"), ("κοσμος", "world.md"),
+                            ("κοσμοσ", "world.md"), ("γυρίζει", "world.md")):
+            found = await self.vault.search(self.actor, query=query)
+            self.assertEqual([item["path"] for item in found["hits"]], [path], query)
+            page = await self.vault.search_page(self.actor, query=query, limit=5)
+            self.assertEqual([item["path"] for item in page["hits"]], [path], query)
+        self.assertEqual((await self.vault.search(self.actor, query="İZMİR ΟΔΟΣ"))["hits"], [])
+
+    async def test_initialize_warns_when_postgres_lowercases_only_ascii(self):
+        if self.engine.dialect.name != "postgresql":
+            self.skipTest("PostgreSQL text search configuration")
+        async with self.engine.connect() as con:
+            ctype = await con.scalar(sa.text(
+                "SELECT datctype FROM pg_database WHERE datname = current_database()"))
+        logger = "openagent_core.memory.vault.documents"
+        if ctype in ("C", "POSIX"):
+            with self.assertLogs(logger, "WARNING") as logs:
+                await self.vault.initialize()
+            self.assertIn("LC_CTYPE", logs.output[0])
+        else:
+            with self.assertNoLogs(logger, "WARNING"):
+                await self.vault.initialize()
 
     async def test_recall_without_grants_counts_passages_only_where_measured(self):
         self.assertEqual((await self.retrieval().recall(self.actor, "rivers")).diagnostics,
@@ -613,6 +676,7 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
     async def test_postgres_ranking_reads_the_lexemes_stored_with_each_passage(self):
         if self.engine.dialect.name != "postgresql":
             self.skipTest("PostgreSQL passage lexemes")
+        await self.require_unicode_lowercasing()
         # The statement that writes a passage stores its lexemes, from text
         # normalized like the query terms, and ranking reads them instead of
         # parsing every authorized passage again.
@@ -645,6 +709,7 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
     async def test_initialize_upgrades_postgres_passages_of_earlier_versions(self):
         if self.engine.dialect.name != "postgresql":
             self.skipTest("PostgreSQL passage lexemes")
+        await self.require_unicode_lowercasing()
         # Earlier versions stored no lexemes and created an expression GIN
         # index on the passage text, which no statement reads and every
         # passage write maintained.

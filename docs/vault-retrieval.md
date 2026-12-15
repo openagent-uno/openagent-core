@@ -105,17 +105,53 @@ configuration key. Writes check the current passage and revision after
 inference. The database connection is released during provider calls.
 
 Full-text search and cosine similarity produce independent candidate lists.
-Query words are lowercased, not case-folded: both indexes keep `ß`, so
-folding it to `ss` would leave German words without a match. The Greek final
-sigma is the exception. Lowercase text keeps `ς`, but PostgreSQL lowercases a
-capital `Σ` to `σ` in every position, so an all-caps word such as `ΟΔΟΣ`
-would never match `οδος`. Every `ς` therefore becomes `σ` in the query words,
-in the text from which PostgreSQL derives the stored passage lexemes and in
-the single-space reader, as SQLite FTS5 folds it. On PostgreSQL the SQL
-adapter's native recall and explicit search over whole notes match a word
-ending in a sigma in both spellings. Accents are compared as written: all-caps
-Greek, which drops them, matches the unaccented lowercase spelling on every
-backend.
+Recall words are lowercased in Python, not case-folded: both indexes keep
+`ß`, so folding it to `ss` would leave German words without a match. The
+Greek final sigma is the exception. Lowercase text keeps `ς`, but PostgreSQL
+lowercases a capital `Σ` to `σ` in every position, so an all-caps word such
+as `ΟΔΟΣ` would never match `οδος`. Every `ς` therefore becomes `σ` in the
+recall words, in the text from which PostgreSQL derives the stored passage
+lexemes and in the single-space reader, as SQLite FTS5 folds it. On
+PostgreSQL the SQL adapter's native recall over whole notes matches a word
+ending in a sigma in both spellings. The SQL adapter's explicit search over
+whole notes leaves lowercasing to the database, which lowercases the query as
+it lowercased the note index. On PostgreSQL it also matches a word ending in a
+sigma in both spellings.
+
+Python lowercases a few capitals differently from the databases. It writes
+the Turkish `İ` as `i` followed by a combining dot above, where PostgreSQL
+and SQLite FTS5 write `i`. Recall therefore misses a question word with
+`İ`, such as `İstanbul` or `İZMİR`, on every backend, and the single-space
+reader, which lowercases passages in Python, also misses `istanbul` in a note
+that writes `İstanbul`, as earlier previews did. Explicit search finds these
+words in either spelling on PostgreSQL and SQLite. The MongoDB adapter
+lowercases its search words in Python too, so it misses a word with `İ` in
+explicit search as well.
+
+These rules need a UTF-8 PostgreSQL database whose `LC_CTYPE` is not `C` or
+`POSIX`. With `C` or `POSIX` its full-text search lowercases ASCII letters
+only, and `initialize()` logs a warning, as it does in a database that is not
+UTF-8. Explicit search then matches other letters only in the case the note
+uses: `ΟΔΟΣ` does not find `οδος`, nor `CAFÉ` `café`. Recall, whose words
+Python lowercases, misses words that the notes write with such capitals, as
+earlier previews did. The rules were qualified with `LC_CTYPE` `en_US.UTF-8`
+and a default collation from libc or from ICU: PostgreSQL 17 lowercases
+full-text words by `LC_CTYPE` whatever the collation provider. Qualify other
+locales before relying on these rules. So too a PostgreSQL 18 database whose
+default collation is ICU or builtin: PostgreSQL 18 lowercases by the default
+collation provider instead.
+
+Accents depend on the backend. PostgreSQL compares them as written in search
+and recall: `cafe` does not find `café`, and all-caps Greek, which drops its
+accents, matches only the unaccented lowercase spelling. The default
+`unicode61` tokenizer of SQLite FTS5 removes diacritics from Latin letters, so
+on SQLite explicit search and recall find `café` for `cafe` and the reverse.
+Greek accents still count there. MongoDB text indexes ignore diacritics, so
+MongoDB recall, which uses only its text index, finds `café` for `cafe` too,
+while MongoDB explicit search also requires each word as written. The
+single-space reader keeps only query words found as written in the passages
+it reads, so its results compare accents as written with any adapter.
+
 Full-text search drops function words and conversational glue in English,
 Italian, Spanish, French, German and Portuguese, including the older German
 spellings `daß` and `muß`. Words that are also common content words, numbers
@@ -221,30 +257,45 @@ SET lexemes = to_tsvector('simple', translate(search_text, 'ς', 'σ'))
 WHERE id > :low AND id <= :high AND lexemes IS NULL;
 ```
 
-`initialize()` then finds nothing left to change. Run it before starting
-writers of this version, whose statement writes the column. Writers of an
-earlier version leave it empty during a rolling upgrade. Their passages are
-still ranked correctly, from their text and at the earlier cost, until the
-next `initialize()` stores their lexemes. Ranked results are the same with or
+`initialize()` then finds nothing left to change. It, or at least the `ALTER
+TABLE` above, must complete before any process of this version recalls or
+writes. Recall reads `p.lexemes` and passage writes store it, so on a
+database that an earlier preview provisioned both fail, with `column
+p.lexemes does not exist` and `column "lexemes" of relation
+"oa_vault_passages" does not exist`. Processes of an earlier preview may
+keep running before and after the upgrade: they neither read nor write the
+column, so their writes leave it empty. Do not run their `initialize()`
+afterwards: it would create the unused index again. Their passages are still
+ranked correctly, from their text and at the earlier cost, until the next
+`initialize()` stores their lexemes. Ranked results are the same with or
 without stored lexemes.
 
 ## Qualification
 
 Run `python -m pytest tests/public/test_vault_retrieval.py tests/public/test_document_vault.py`.
 Set `OPENAGENT_TEST_POSTGRES_URL` to an isolated asynchronous SQLAlchemy
-PostgreSQL URL to include the second backend. Exercise separate databases with
-and without pgvector. The suite uses deterministic embeddings and covers
-cross-space and cross-tenant access, block filtering, stale revisions, provider
-timeouts, bounded fallback, erasure, rebuild, transactional publication,
-lexical ranking, multilingual function words, lowercasing of `ß`, lowercase
-and all-caps Greek with a final sigma on every backend, term selection within
-the authorized passages, the PostgreSQL plan for other tenants' matches and
-its identity under custom and generic plans, the stored PostgreSQL lexemes,
-the upgrade of a vault from an earlier preview, SQLite work that does not
-grow with matches times grants, the single-space reader's term order, native
-recall bound and exposure, and skipping the query embedding without vectors.
+PostgreSQL URL to include the second backend. Exercise separate UTF-8
+databases with and without pgvector, one whose default collation uses ICU and
+one whose `LC_CTYPE` is `C`. In the last, the four tests that need letters
+beyond ASCII lowercased skip with that reason, and the rest run. The suite
+uses deterministic embeddings and covers cross-space and cross-tenant access,
+block filtering, stale revisions, provider timeouts, bounded fallback,
+erasure, rebuild, transactional publication, lexical ranking, multilingual
+function words, lowercasing of `ß` and of lowercase and all-caps Greek with a
+final sigma on every backend, explicit search for `İ` and for words spelled
+as in the note on every database, the `initialize()` warning on a database
+that lowercases only ASCII, term selection within the authorized passages, the
+PostgreSQL plan for other tenants' matches and its identity under custom and
+generic plans, the stored PostgreSQL lexemes, the upgrade of a vault from an
+earlier preview, SQLite work that does not grow with matches times grants,
+the single-space reader's term order, native recall bound and exposure, and
+skipping the query embedding without vectors.
 `tests/public/test_mongodb_storage.py` checks MongoDB search with `ß` and a
 final sigma when `OPENAGENT_TEST_MONGODB_URI` names a disposable replica set.
+With `pymongo` installed and no server,
+`tests/public/test_mongodb_vault_runtime_compatibility.py` checks that the
+MongoDB adapter imports with a runtime from before `lexical_form`, which its
+`openagent-core==1.2.0b1` requirement admits.
 
 `benchmarks/vault_lexical_plans.py` measures recall on one pooled connection:
 on PostgreSQL with forced custom plans, forced generic plans and the automatic

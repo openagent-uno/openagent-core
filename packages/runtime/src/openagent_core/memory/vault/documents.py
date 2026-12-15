@@ -1,6 +1,7 @@
 """Versioned Markdown notes for hosts that supply an asynchronous SQL engine."""
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -17,8 +18,26 @@ from openagent_core.memory.vault.privacy import require_unprotected_execution
 from openagent_core.runtime import current_run_id
 from ..document_exposure import saw_notes, note_sources
 from .document_dream import DocumentDreamQueue, is_document_dream
-from .document_store import (RevisionConflict, document_scope, dream_enrollment_check, lexical_form,
-                             note_path, recall_terms)
+from .document_store import RevisionConflict, document_scope, dream_enrollment_check, note_path, recall_terms
+
+# A sigma in any spelling that ends a word of an explicit search chunk.
+_FINAL_SIGMA = re.compile(r"[σςΣ](?!\w)")
+
+
+async def _warn_without_unicode_lowercasing(connection):
+    """Log when PostgreSQL full-text search in this database lowercases only ASCII letters."""
+    encoding = await connection.scalar(sa.text(
+        "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()"))
+    # Compare what the parser does rather than read LC_CTYPE: the result is
+    # what search and recall depend on.
+    if encoding == "UTF8" and await connection.scalar(sa.text(
+            "SELECT to_tsvector('simple', :upper) = to_tsvector('simple', :lower)"),
+            {"upper": "ÄΣ", "lower": "äσ"}):
+        return
+    logging.getLogger(__name__).warning(
+        "Vault full-text search lowercases letters beyond ASCII only in a UTF-8 PostgreSQL "
+        "database whose LC_CTYPE is not C or POSIX. In this %s database, search and recall "
+        "may miss words written with capitals beyond ASCII.", encoding)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +190,7 @@ class SqlDocumentVault:
                     CREATE INDEX IF NOT EXISTS oa_vault_search ON oa_vault_notes
                     USING GIN (to_tsvector('simple', content)) WHERE content IS NOT NULL
                 """))
+                await _warn_without_unicode_lowercasing(connection)
             else:
                 await connection.execute(sa.text("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS oa_vault_search USING fts5(
@@ -408,21 +428,25 @@ class SqlDocumentVault:
             raise ValueError("Invalid vault page size")
         params = {**scope, "limit": limit + int(paginate)}
         if self.engine.dialect.name == "postgresql":
-            # The note index lowercases a capital "Σ" to "σ" but keeps a
-            # lowercase final "ς". No word spans whitespace, so each
-            # whitespace-separated chunk is matched in both spellings of a
-            # final sigma, and the chunks are combined as plainto_tsquery
-            # combines its words.
+            # PostgreSQL lowercases the query words exactly as it lowercased
+            # the note index, so each chunk is bound as written: Python
+            # lowercases some letters differently, such as "İ", and a
+            # database with LC_CTYPE C lowercases only ASCII letters. The
+            # index lowercases a capital "Σ" to "σ" but keeps a lowercase
+            # final "ς". No word spans whitespace, so a whitespace-separated
+            # chunk with a word-final sigma is also matched with that sigma
+            # spelled "σ" and "ς", and the chunks are combined as
+            # plainto_tsquery combines its words.
             matches = []
             for index, chunk in enumerate(query.split()):
-                key = f"query{index}"
-                params[key] = lexical_form(chunk)
-                match = f"plainto_tsquery('simple',:{key})"
-                final = re.sub(r"σ(?!\w)", "ς", params[key])
-                if final != params[key]:
-                    params[key + "f"] = final
-                    match = f"({match} || plainto_tsquery('simple',:{key}f))"
-                matches.append(match)
+                spellings = dict.fromkeys([chunk, *(_FINAL_SIGMA.sub(sigma, chunk) for sigma in "σς")])
+                alternatives = []
+                for variant, spelling in enumerate(spellings):
+                    key = f"query{index}_{variant}"
+                    params[key] = spelling
+                    alternatives.append(f"plainto_tsquery('simple',:{key})")
+                match = " || ".join(alternatives)
+                matches.append(f"({match})" if len(alternatives) > 1 else match)
             words = "(" + " && ".join(matches) + ")"
             stmt = f"""
                 SELECT path,title,revision FROM oa_vault_notes
