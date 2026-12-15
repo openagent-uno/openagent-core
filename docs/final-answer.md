@@ -127,6 +127,14 @@ public and consistent with the source contract, and supplies credit without
 account links, credentials or recipient identifiers. Tool payload fields and
 remote metadata alone do not declare credit.
 
+Details may contain literal square brackets, such as a year or an edition
+in a credit notice. The structured input retains the original plain text.
+In terminal text and replay, Core represents punctuation in these details
+as Markdown character references so the brackets display as text, including
+when surrounding prose defines a reference link. Plain-text presenters that
+work with the structured credit may use its original detail directly. The
+separate HTTPS URL supplies the credit's destination.
+
 Core reads this hook after the managed invocation has passed publication
 authorization and the result has been stored. Credits apply to the current
 execution and audience. User-installed registrations, reported tool errors,

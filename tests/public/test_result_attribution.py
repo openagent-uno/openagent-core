@@ -1,6 +1,7 @@
 """Attribution crosses the same durable, authorized boundary as the answer."""
 
 import asyncio
+from html import escape, unescape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -12,6 +13,8 @@ from openagent_core import (
 from openagent_core.administration import ManagementContext
 from openagent_core.engine import AgentExecutor, MemoryDB
 from openagent_core.runtime import current_execution_context, current_runtime
+from openagent_core.stream.content_parts import parse_response_content
+from openagent_core.stream.final_answer import canonical_final_answer
 from openagent_core.workspace_administration import SessionInspection
 from openagent_storage_sqlite import SqliteRuntimeStore
 
@@ -19,6 +22,10 @@ from openagent_storage_sqlite import SqliteRuntimeStore
 SOURCE_CREDIT = ResultAttribution("Fixture Data Office", "https://example.org/dataset#record", "Units normalized.")
 ANSWER = "The reported value is 41."
 CREDIT_LINE = "Source — Fixture Data Office (https://example.org/dataset#record) — Units normalized."
+BRACKET_DETAIL = "Database rights [2024]."
+BRACKET_CREDIT_LINE = (
+    "Source — Fixture Data Office (https://example.org/dataset#record) — Database rights &#91;2024&#93;&#46;"
+)
 
 
 class _Policy:
@@ -48,6 +55,8 @@ class _Source:
     def verified_result_attributions(self, name, arguments, result, context):
         if arguments.get("invalid_credit"):
             return ({"label": "Source", "url": "http://example.org/unsafe"},)
+        if arguments.get("bracket_credit"):
+            return ({"label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": BRACKET_DETAIL},)
         if arguments.get("structural"):
             return ({"label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": SOURCE_CREDIT.detail},)
         return (SOURCE_CREDIT,)
@@ -68,7 +77,7 @@ class _Agent:
     async def run_stream(self, message, **kwargs):
         current = current_execution_context()
         catalog = current_runtime().capabilities
-        if message in {"journal", "journal-delta-only"}:
+        if message in {"journal", "journal-delta-only", "journal-bracket-credit"}:
             yield {"kind": "delta", "text": "Checking."}
         if message != "ordinary":
             source = "user-source" if message == "untrusted" else "trusted-source"
@@ -76,6 +85,7 @@ class _Agent:
             await catalog.call_tool(ref, {
                 "fail": message in {"tool-error", "native-error"}, "native_error": message == "native-error",
                 "structural": message == "trusted", "invalid_credit": message == "invalid-credit",
+                "bracket_credit": message == "journal-bracket-credit",
             }, current)
             if message == "trusted":
                 await catalog.call_tool(ref, {"structural": True}, current)
@@ -92,7 +102,7 @@ class _Agent:
             await asyncio.Event().wait()
         if message == "model-error":
             raise RuntimeError("Synthetic model error after a tool result")
-        if message in {"journal", "journal-delta-only"}:
+        if message in {"journal", "journal-delta-only", "journal-bracket-credit"}:
             yield {"kind": "delta", "text": ANSWER}
             if message == "journal-delta-only":
                 return
@@ -109,9 +119,27 @@ class ResultAttributionValidation(unittest.TestCase):
                            ("Source", "http://example.org"),
                            ("Source", "https://example.org@elsewhere.invalid"),
                            ("[FILE:/internal/path]", "https://example.org"),
-                           ("Source", "https://example.org/[FILE:/internal/path]")):
+                           ("Source", "https://example.org/[FILE:/internal/path]"),
+                           ("Source", "javascript:example")):
             with self.subTest(label=label, url=url), self.assertRaises(ValueError):
                 ResultAttribution(label, url)
+        for detail in ("Text\n[2024]", "<b>[2024]</b>", "Code `[2024]`", "x" * 319 + "[]"):
+            with self.subTest(detail=detail), self.assertRaises(ValueError):
+                ResultAttribution(SOURCE_CREDIT.label, SOURCE_CREDIT.url, detail)
+
+    def test_bracketed_detail_is_literal_in_text_and_markdown(self):
+        from markdown_it import MarkdownIt
+
+        detail = ("Rights [2024], **credit**, ![image](https://elsewhere.invalid/image), "
+                  "[link](https://elsewhere.invalid), &#91;ref&#93; & [FILE:/fixture].")
+        credit = ResultAttribution(SOURCE_CREDIT.label, SOURCE_CREDIT.url, detail)
+        self.assertEqual(detail, credit.detail)
+        answer = canonical_final_answer("[2024]: https://elsewhere.invalid/reference", attributions=(credit,))
+        self.assertEqual([], answer["attachments"])
+        self.assertEqual((), parse_response_content(answer["text"], allow_inline_ui=True).attachments)
+        literal = f"Source — {credit.label} ({credit.url}) — {detail}"
+        self.assertEqual(literal, unescape(answer["text"].split("\n\n")[-1]))
+        self.assertEqual(f"<p>{escape(literal, quote=False)}</p>\n", MarkdownIt("commonmark").render(answer["text"]))
 
 
 class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
@@ -212,6 +240,22 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
                     )
                 if mode == "journal-delta-only":
                     self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+
+    async def test_bracketed_source_reaches_terminal_final_and_reopened_journal(self):
+        run = await self._terminal(await self._submit("journal-bracket-credit", self.alice), self.alice)
+        self.assertEqual("success", run.status)
+        self.assertTrue(run.output.endswith(BRACKET_CREDIT_LINE))
+        live = (await self._frames(run, self.alice))[-1]
+        self.assertEqual(BRACKET_CREDIT_LINE, live["result_attribution"])
+        answer = (await self.runtime.final_answer(run.run_id, self.alice)).final_answer
+        self.assertEqual(ANSWER + "\n\n" + BRACKET_CREDIT_LINE, answer["text"])
+        await self.db.close()
+        await self.db.connect()
+        inspection = SessionInspection(self.db, self.policy)
+        journal = await inspection.transcript(ManagementContext(self.alice.initiator, "agent"), self.alice.session_id)
+        assistants = [m["text"] for m in journal["messages"]
+                      if m.get("runId") == run.run_id and m["role"] == "assistant"]
+        self.assertEqual(["Checking.", answer["text"]], assistants)
 
     async def test_error_results_and_untrusted_claims_add_no_credit(self):
         for mode in ("tool-error", "native-error", "untrusted"):

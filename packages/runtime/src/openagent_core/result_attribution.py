@@ -4,16 +4,18 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from string import punctuation
 from unicodedata import category
 from urllib.parse import urlsplit
 
 
 RESULT_ATTRIBUTION_EVENT = "run.result_attribution"
+_LITERAL_DETAIL_MARKDOWN = str.maketrans({char: f"&#{ord(char)};" for char in punctuation})
 
 
-def _plain_text(value: str, maximum: int) -> bool:
+def _plain_text(value: str, maximum: int, *, forbidden: str = "[]<>`") -> bool:
     return (isinstance(value, str) and 0 < len(value) <= maximum and value == value.strip()
-            and all(ch not in "[]<>`" and not category(ch).startswith("C") for ch in value))
+            and all(ch not in forbidden and not category(ch).startswith("C") for ch in value))
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +27,9 @@ class ResultAttribution:
     detail: str | None = None
 
     def __post_init__(self) -> None:
-        if not _plain_text(self.label, 240) or (self.detail is not None and not _plain_text(self.detail, 320)):
+        if not _plain_text(self.label, 240) or (
+            self.detail is not None and not _plain_text(self.detail, 320, forbidden="<>`")
+        ):
             raise ValueError("Attribution requires bounded plain-text credit")
         if not isinstance(self.url, str) or not 0 < len(self.url) <= 1024 or any(
             ch.isspace() or ch in "<>`\\" or category(ch).startswith("C") for ch in self.url
@@ -110,6 +114,11 @@ def attribution_suffix(credits, *, after_text: bool) -> str:
         return ""
     lines = []
     for credit in credits:
-        detail = f" — {credit.detail}" if credit.detail else ""
-        lines.append(f"Source — {credit.label} ({credit.url}){detail}")
+        detail = credit.detail or ""
+        if "[" in detail or "]" in detail:
+            # Keep the newly admitted detail literal in Markdown and out of
+            # both reference-link syntax and transport content markers.
+            detail = detail.translate(_LITERAL_DETAIL_MARKDOWN)
+        suffix = f" — {detail}" if detail else ""
+        lines.append(f"Source — {credit.label} ({credit.url}){suffix}")
     return ("\n\n" if after_text else "") + "\n".join(lines)
