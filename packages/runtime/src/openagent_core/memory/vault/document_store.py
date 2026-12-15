@@ -148,7 +148,7 @@ async def require_dream_run_enrollment(runtime, context):
 # also common content words, numbers or acronyms in one of these languages
 # stay terms, such as "son", "plus", "car", "die", "pour", "mes", "tres",
 # "stato", "sim", "eu", "mit" and "os".
-# Entries are casefolded; single characters are never terms.
+# Entries are lowercase; single characters are never terms.
 _FUNCTION_WORDS = frozenset("""
     about after all also am an and any are as at be been before being both but
     by can could did do does doing done each either for from had has have
@@ -213,7 +213,10 @@ def recall_terms(query: str, limit: int = 12) -> list[str]:
     # Bound work even for an unstructured prompt. Questions on either end
     # remain eligible when the host has no dedicated query selector.
     sample = query if len(query) <= 8192 else query[:4096] + " " + query[-4096:]
-    words = re.findall(r"[^\W_]+", sample.casefold())
+    # Lowercase only. PostgreSQL keeps "ß" and the final "ς" in lowercase
+    # text and FTS5 keeps "ß", so case folding them to "ss" and "σ" would
+    # leave those words without a match.
+    words = re.findall(r"[^\W_]+", sample.lower())
     # Single-character tokens still work through explicit vault search.
     words = [w for w in words if 2 <= len(w) <= 64 and w not in _FUNCTION_WORDS]
     # Alternate ends to keep both subject and trailing question in the term

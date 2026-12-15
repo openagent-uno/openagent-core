@@ -101,6 +101,9 @@ configuration key. Writes check the current passage and revision after
 inference. The database connection is released during provider calls.
 
 Full-text search and cosine similarity produce independent candidate lists.
+Query words are lowercased, not case-folded: both indexes keep `ß`, and
+PostgreSQL keeps a final `ς`, so folding them to `ss` and `σ` would leave
+those words without a match.
 Full-text search drops function words and conversational glue in English,
 Italian, Spanish, French, German and Portuguese. Words that are also common
 content words, numbers or acronyms in one of these languages, such as `son`,
@@ -168,7 +171,7 @@ PostgreSQL URL to include the second backend. Exercise separate databases with
 and without pgvector. The suite uses deterministic embeddings and covers
 cross-space and cross-tenant access, block filtering, stale revisions, provider
 timeouts, bounded fallback, erasure, rebuild, transactional publication,
-lexical ranking, multilingual function words, term selection within the
-authorized passages, the PostgreSQL plan for other tenants' matches, the
-single-space reader's term order, native recall bound and exposure, and
-skipping the query embedding without vectors.
+lexical ranking, multilingual function words, lowercasing of `ß` and a final
+`ς`, term selection within the authorized passages, the PostgreSQL plan for
+other tenants' matches, the single-space reader's term order, native recall
+bound and exposure, and skipping the query embedding without vectors.

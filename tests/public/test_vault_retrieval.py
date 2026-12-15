@@ -434,6 +434,22 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(reads), 3 * 8)
         self.assertEqual(sorted(exposed), ["n0.md", "n1.md", "n2.md"])
 
+    async def assert_words_are_lowercased_as_the_indexes_do(self, retrieval):
+        await self.add(self.actor, "strasse.md", "Die Straße ist gesperrt.")
+        await self.add(self.actor, "odos.md", "Η οδός είναι κλειστή.")
+        hits = await retrieval.recall(self.actor, "Welche STRAßE?")
+        self.assertEqual([hit["path"] for hit in hits], ["strasse.md"])
+        hits = await retrieval.recall(self.actor, "Ποια οδός;")
+        self.assertEqual([hit["path"] for hit in hits], ["odos.md"])
+
+    async def test_words_are_lowercased_as_the_indexes_do(self):
+        await self.assert_words_are_lowercased_as_the_indexes_do(self.retrieval(embed=None))
+        recalled = await self.vault.recall(self.actor, query="Straße")
+        self.assertEqual([item["path"] for item in recalled], ["strasse.md"])
+
+    async def test_single_space_adapter_lowercases_words_as_the_indexes_do(self):
+        await self.assert_words_are_lowercased_as_the_indexes_do(self.single_space_retrieval())
+
     async def test_query_is_embedded_only_when_an_authorized_passage_has_a_vector(self):
         await self.add(self.actor, "a.md", "Astronomy")
 
@@ -553,6 +569,10 @@ class RecallTerms(unittest.TestCase):
         self.assertEqual(recall_terms(" ".join(query)), alternating[:12])
         self.assertEqual(recall_terms(" ".join(query), 64), alternating[:64])
         self.assertEqual(recall_terms("orbit orbit lunar orbit", 64), ["orbit", "lunar"])
+
+    def test_words_are_lowercased_without_case_folding(self):
+        self.assertEqual(recall_terms("STRAßE Straße"), ["straße"])
+        self.assertEqual(recall_terms("Η οδός είναι κλειστή"), ["οδός", "κλειστή", "είναι"])
 
     def test_function_words_of_supported_languages_are_not_terms(self):
         questions = {

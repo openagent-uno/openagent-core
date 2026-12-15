@@ -350,7 +350,7 @@ class _PortableReader:
                     for part in passages(row["content"], row["title"] or ""):
                         if ref.block_ids is not None and part["block_id"] not in ref.block_ids:
                             continue
-                        words = Counter(re.findall(r"[^\W_]+", part["search_text"].casefold()))
+                        words = Counter(re.findall(r"[^\W_]+", part["search_text"].lower()))
                         found.update(term for term in terms if words[term])
                         candidates.append((words, len(part["search_text"]), {**_record(row), **part}))
         # Only candidates that occur in an authorized passage take a place.
