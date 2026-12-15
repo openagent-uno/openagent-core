@@ -6,6 +6,10 @@ scoped content addresses, the attachment index, final answers and integrity
 checks. Index and file chunks use one transaction. No object storage or
 filesystem path is needed.
 
+The local qualification cohort uses version `0.1.1.dev1` with the exact
+Core `1.2.0b5+vault.1` pin. This cohort is reserved for isolated verification.
+The installation descriptions for release 0.1.0 remain below.
+
 ## Install and initialize
 
 Build from this directory with `uv build --wheel`. Install the pinned Core
