@@ -78,6 +78,12 @@ The public default style is `https://tiles.openfreemap.org/styles/positron`.
 Allow that HTTPS origin for map connections and blob workers in the host policy.
 Map requests expose the displayed area to the tile server. Use an alternate
 trusted HTTPS style via `mapStyle`, or set it to `false` for the list alone.
+In renderer 0.1.3, selecting a visible pin or its card preserves the fitted
+view of all stops. If a manual pan or zoom moves a stop outside the padded
+viewport, selecting it from the card rail brings it back into view.
+Run `npm test` in `sdk/response-ui` to exercise both paths at phone width
+using a local map style and the distributed browser bundle.
+
 Keep the isolated dashboard frame's network restrictions. Preview keys refer to
 attachment IDs in the same answer. Never use model-provided network or file paths.
 

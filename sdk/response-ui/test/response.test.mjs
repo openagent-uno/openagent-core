@@ -115,7 +115,42 @@ test("render and interact at phone width using the distributed browser bundle", 
         { onAsk: (text) => window.asks.push(text) },
       );
     }, block);
-  await page.route("https://tiles.openfreemap.org/**", (route) =>
+  const tiles = "https://tiles.openfreemap.org/**";
+  await page.route(tiles, (route) => route.fulfill({
+    headers: { "access-control-allow-origin": "*" },
+    json: { version: 8, sources: {}, layers: [{ id: "bg", type: "background" }] },
+  }));
+  await show(places);
+  const pins = page.locator("button.pin");
+  const positions = () => pins.evaluateAll((elements) => elements.map((el) => {
+    const frame = el.closest(".location").getBoundingClientRect();
+    const pin = el.getBoundingClientRect();
+    return [pin.left - frame.left, pin.top - frame.top, frame.right - pin.right, frame.bottom - pin.bottom];
+  }));
+  await pins.nth(1).waitFor();
+  const fitted = await positions();
+  assert.equal(fitted.length, 2);
+  assert.ok(fitted.flat().every((gap) => gap >= 6));
+  await pins.nth(1).click();
+  assert.equal(await pins.nth(1).getAttribute("aria-pressed"), "true");
+  assert.deepEqual(await positions(), fitted, "selecting a visible pin should not clip its neighbors");
+  await page.getByRole("button", { name: "Precedente" }).click();
+  assert.deepEqual(await positions(), fitted);
+  // A manual zoom may hide both stops. The next selection still needs to be visible.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const zoom = page.locator(".maplibregl-ctrl-zoom-in");
+  await zoom.click();
+  await page.waitForFunction(
+    () => {
+      const map = document.querySelector("main").shadowRoot.querySelector(".location");
+      return map.querySelectorAll(".pin")[1].getBoundingClientRect().top < map.getBoundingClientRect().top;
+    },
+  );
+  await page.getByRole("button", { name: "Successivo" }).click();
+  const selected = (await positions())[1];
+  assert.ok(selected.every((gap) => gap >= 6));
+  await page.unroute(tiles);
+  await page.route(tiles, (route) =>
     route.fulfill({ status: 403, body: "" }),
   );
   await show(places);

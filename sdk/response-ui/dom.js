@@ -207,6 +207,12 @@ function form(parent, block, ask, lang) {
 function locations(host, items, select, style, lang) {
   const box = node("div", "location");
   box.setAttribute("aria-label", lang.map);
+  const insets = () => ({
+    top: 42,
+    left: 38,
+    right: 38,
+    bottom: box.clientWidth < 400 ? 70 : 54,
+  });
   host.append(box);
   let map,
     resize,
@@ -247,12 +253,7 @@ function locations(host, items, select, style, lang) {
       new maplibregl.Marker({ element: pin }).setLngLat(point).addTo(map);
     });
     map.fitBounds(bounds, {
-      padding: {
-        top: 42,
-        left: 38,
-        right: 38,
-        bottom: box.clientWidth < 400 ? 70 : 54,
-      },
+      padding: insets(),
       maxZoom: 15,
       duration: 0,
     });
@@ -275,8 +276,16 @@ function locations(host, items, select, style, lang) {
     box,
     choose(i, move) {
       pins.forEach((p, n) => p.setAttribute("aria-pressed", String(n === i)));
-      if (move)
-        map?.easeTo({ center: [items[i].lon, items[i].lat], duration: 0 });
+      if (!move || !map) return;
+      // Preserve the fitted overview until a pan or zoom hides the selection.
+      // Allow a pixel for projection rounding at the padded bounds.
+      const center = [items[i].lon, items[i].lat];
+      const { x, y } = map.project(center);
+      const { left, top, right, bottom } = insets();
+      if (
+        x < left - 1 || x > box.clientWidth - right + 1 ||
+        y < top - 1 || y > box.clientHeight - bottom + 1
+      ) map.easeTo({ center, duration: 0 });
     },
   };
 }
