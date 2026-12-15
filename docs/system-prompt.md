@@ -48,7 +48,7 @@ sections, in order (`prompts.SECTION_ORDER`):
 | `history` | Sessions, the current conversation, runs | `module.sessions.history` |
 | `automation` | Schedules, workflows, inbound events | `module.scheduler`, `module.workflows`, `module.events` |
 | `delegation` | Sub-tasks, team leaders, one-level depth | `module.delegation` |
-| `files` | Delivering files to the user | `module.attachments` |
+| `files` | Inline text, existing files, staged binaries and resending chat attachments | `module.attachments` |
 | `skills` | Playbooks (the index itself is in the turn context) | none yet |
 | `communication` | How to report the outcome | `core.reporting` |
 

@@ -56,6 +56,14 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn("tool_search_call_tool(tool_ref, args)", text)
         self.assertNotIn("tool_search_describe_tool(server, tool)", text)
 
+    def test_file_delivery_modes_are_distinct_in_the_composed_prompt(self):
+        text = default_framework_text().split("## Files for the user", 1)[1].split("## ", 1)[0]
+        for required in ("send_file_to_user", "filename", "text", "path", "output_directory",
+                         "find_session_attachments", "resend_session_attachment", "marker"):
+            self.assertIn(required, text)
+        self.assertLess(text.index("filename"), text.index("path"))
+        self.assertIn("Never mix", text)
+
     def test_host_turn_context_is_dynamic(self):
         from openagent_core.engine import Agent
         class Provider:

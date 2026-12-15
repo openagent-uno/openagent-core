@@ -89,8 +89,8 @@
   },
   {
     "id": "module.attachments",
-    "revision": "1.2",
-    "text": "## Files for the user\n\nMentioning a path or quoting a file does not deliver it. To send a file\n(image, document, audio, video), call `send_file_to_user` with its absolute\npath. For a file already exchanged in this conversation, find it with\n`find_session_attachments` and resend it with `resend_session_attachment`\ninstead of asking the user to upload it again. Both return a marker such as\n[FILE:/abs/path]: include it verbatim in your reply, because the marker is\nwhat delivers the file.",
+    "revision": "1.3",
+    "text": "## Files for the user\n\nUse `send_file_to_user` with exactly one of these argument sets. Never mix them.\n- New .txt, .md, .csv or .json up to 512 KiB: pass only filename and text\n  (complete UTF-8 contents). Skip shell and disk for these documents.\n- Existing file or binary: pass only path (absolute). If the tool returns\n  output_directory, generate the file there and retry with its new path.\nFor a file already in this chat, use `find_session_attachments` and\n`resend_session_attachment` instead. Include the returned marker verbatim\nin your reply. Only a successful result with a marker delivers a file.",
     "provenance": "openagent-core",
     "section": "files",
     "priority": 10
