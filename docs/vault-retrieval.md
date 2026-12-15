@@ -146,15 +146,19 @@ text instead. The statement has no text-search predicate and the passages
 have no text index: it needs only the B-tree lookups of the granted notes and
 their passages, which YugabyteDB YSQL also provides. The statement text is
 constant, and after a few executions a pooled connection may reuse a generic
-plan that knows neither the grants nor the words. That plan does the same work
-as a custom one: it never reads other tenants' matches, and its cost grows
-with the number of authorized passages, not with the matches in the whole
-database.
+plan that knows neither the grants nor the words. That plan reads the same
+tables through the same keys as a custom one: it never reads other tenants'
+matches, and its cost grows with the number of authorized passages, not with
+the matches in the whole database. Each granted note is looked up through its
+unique key in a subquery run for each grant. A join would let a generic plan,
+which assumes a hundred grants whatever their number, scan the whole note
+table of a smaller vault instead.
 Reading stored lexemes instead of parsing every authorized passage on each
 recall makes it five to nine times faster.
 Storing and reading them needs a `tsvector` column, `to_tsvector`,
-`translate`, `setweight`, `ts_filter` and `coalesce`, which YugabyteDB YSQL
-inherits from PostgreSQL.
+`translate`, `setweight`, `ts_filter` and `coalesce`, and the lookup a
+`LATERAL` subquery with `LIMIT`, all of which YugabyteDB YSQL inherits from
+PostgreSQL.
 
 The query is embedded once, and only when at least one authorized passage has
 a vector for the configured embedding key. Otherwise the provider is neither
@@ -233,11 +237,11 @@ cross-space and cross-tenant access, block filtering, stale revisions, provider
 timeouts, bounded fallback, erasure, rebuild, transactional publication,
 lexical ranking, multilingual function words, lowercasing of `ß`, lowercase
 and all-caps Greek with a final sigma on every backend, term selection within
-the authorized passages, the PostgreSQL plan for other tenants' matches, the
-stored PostgreSQL lexemes, the upgrade of a vault from an earlier preview,
-SQLite work that does not grow with matches times grants, the single-space
-reader's term order, native recall bound and exposure, and skipping the query
-embedding without vectors.
+the authorized passages, the PostgreSQL plan for other tenants' matches and
+its identity under custom and generic plans, the stored PostgreSQL lexemes,
+the upgrade of a vault from an earlier preview, SQLite work that does not
+grow with matches times grants, the single-space reader's term order, native
+recall bound and exposure, and skipping the query embedding without vectors.
 `tests/public/test_mongodb_storage.py` checks MongoDB search with `ß` and a
 final sigma when `OPENAGENT_TEST_MONGODB_URI` names a disposable replica set.
 

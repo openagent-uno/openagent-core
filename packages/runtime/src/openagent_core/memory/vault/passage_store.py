@@ -133,15 +133,22 @@ _SQLITE_GRANTS = """
            json_extract(value,'$.revision') AS revision, json_extract(value,'$.blocks') AS blocks
     FROM json_each(:grants)
 """
-# Each grant names one note, found through the unique note key. SQLite
-# otherwise reads the tenant's notes first and scans every grant for each of
-# them. CROSS JOIN, which PostgreSQL does not accept with ON, keeps the grants
-# in its outer loop.
-_NOTES = """
-    FROM allowed g {} oa_vault_notes n
-      ON n.tenant=:tenant AND n.agent=g.owner_agent AND n.space=g.space AND n.path=g.path
-     AND n.revision=g.revision AND n.content IS NOT NULL
+# Each grant names one note, found through the unique note key, so the work
+# follows the grants. Left to choose, SQLite reads the tenant's notes first and
+# scans every grant for each of them; CROSS JOIN keeps the grants in its outer
+# loop. A generic PostgreSQL plan assumes a hundred grants whatever their
+# number and may scan the whole note table where a custom plan looks each note
+# up. The LIMIT, which the unique key makes redundant, keeps the lookup a
+# subquery run for each grant under both.
+_NOTE_KEY = """
+    n.tenant=:tenant AND n.agent=g.owner_agent AND n.space=g.space AND n.path=g.path
+    AND n.revision=g.revision AND n.content IS NOT NULL
 """
+_POSTGRES_NOTES = f"""
+    FROM allowed g CROSS JOIN LATERAL (
+        SELECT * FROM oa_vault_notes n WHERE {_NOTE_KEY} LIMIT 1) n
+"""
+_SQLITE_NOTES = f"FROM allowed g CROSS JOIN oa_vault_notes n ON {_NOTE_KEY}"
 _HIT = "p.id, n.agent AS owner_agent, n.space, n.path, n.revision, p.block_id, p.title, p.excerpt"
 
 
@@ -163,7 +170,7 @@ class SqlPassageStore:
         self.params = _params(tenant, grants)
         self.postgres = engine.dialect.name == "postgresql"
         self.cte = "WITH allowed AS (" + (_POSTGRES_GRANTS if self.postgres else _SQLITE_GRANTS) + ") "
-        self.notes = _NOTES.format("JOIN" if self.postgres else "CROSS JOIN")
+        self.notes = _POSTGRES_NOTES if self.postgres else _SQLITE_NOTES
         member = ("g.blocks ? p.block_id" if self.postgres
                   else "p.block_id IN (SELECT value FROM json_each(g.blocks))")
         self.join = self.notes + """

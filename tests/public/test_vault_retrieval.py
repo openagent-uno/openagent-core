@@ -524,15 +524,14 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         common = " ".join(words("shared", 4))
         other = uuid4().hex
         async with self.engine.begin() as con:
-            for index in range(200):
-                note = await con.scalar(sa.text(
-                    "INSERT INTO oa_vault_notes(tenant, agent, space, path, revision, title, content) "
-                    "VALUES (:tenant, 'reader', 'private', :path, 1, 'Other', :text) RETURNING id"),
-                    {"tenant": other, "path": f"other{index}.md", "text": common})
-                await con.execute(sa.text(
-                    "INSERT INTO oa_vault_passages(note_id, revision, ordinal, block_id, title, "
-                    "excerpt, search_text) VALUES (:note, 1, 0, 'body', 'Other', :text, :text)"),
-                    {"note": note, "text": common})
+            await con.execute(sa.text(
+                "INSERT INTO oa_vault_notes(tenant, agent, space, path, revision, title, content) "
+                "SELECT :tenant, 'reader', 'private', 'other' || i || '.md', 1, 'Other', :text "
+                "FROM generate_series(1, 20000) AS i"), {"tenant": other, "text": common})
+            await con.execute(sa.text(
+                "INSERT INTO oa_vault_passages(note_id, revision, ordinal, block_id, title, "
+                "excerpt, search_text) SELECT id, 1, 0, 'body', 'Other', :text, :text "
+                "FROM oa_vault_notes WHERE tenant=:tenant"), {"tenant": other, "text": common})
             await con.execute(sa.text("ANALYZE oa_vault_notes"))
             await con.execute(sa.text("ANALYZE oa_vault_passages"))
         await self.add(self.actor, "mine.md", common)
@@ -553,24 +552,41 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         arguments = ", ".join(str(value) if isinstance(value, int)
                               else "'" + str(value).replace("'", "''") + "'" for value in parameters)
 
-        def indexes(node):
-            yield node.get("Index Name")
-            for child in node.get("Plans", ()):
-                yield from indexes(child)
+        def reads(node):
+            """Each table the plan reads, in order, with the index it uses."""
+            children = node.get("Plans", ())
+            if node["Node Type"] == "Bitmap Heap Scan":
+                yield node["Relation Name"], children[0].get("Index Name")
+                return
+            if "Relation Name" in node:
+                yield node["Relation Name"], node.get("Index Name")
+            for child in children:
+                yield from reads(child)
 
-        async with self.engine.connect() as con:
-            await con.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
-            await con.exec_driver_sql("PREPARE oa_lexical_probe AS " + statement)
-            try:
-                plan = (await con.exec_driver_sql(
-                    f"EXPLAIN (FORMAT JSON) EXECUTE oa_lexical_probe({arguments})")).scalar()
-                rows = (await con.exec_driver_sql(
-                    f"EXECUTE oa_lexical_probe({arguments})")).mappings().all()
-            finally:
-                await con.exec_driver_sql("DEALLOCATE oa_lexical_probe")
-        plan = json.loads(plan) if isinstance(plan, str) else plan
-        self.assertNotIn("oa_vault_passage_search", set(indexes(plan[0]["Plan"])))
-        self.assertEqual([row["path"] for row in rows], ["mine.md"])
+        # The generic plan does the same work as a custom one: it reads the
+        # same tables, in the same order, through the same keys, starting from
+        # the grants. How it joins the small intermediate results may differ.
+        plans, paths = {}, {}
+        for mode in ("force_custom_plan", "force_generic_plan"):
+            async with self.engine.connect() as con:
+                await con.exec_driver_sql(f"SET LOCAL plan_cache_mode = {mode}")
+                await con.exec_driver_sql("PREPARE oa_lexical_probe AS " + statement)
+                try:
+                    plan = (await con.exec_driver_sql(
+                        f"EXPLAIN (FORMAT JSON) EXECUTE oa_lexical_probe({arguments})")).scalar()
+                    rows = (await con.exec_driver_sql(
+                        f"EXECUTE oa_lexical_probe({arguments})")).mappings().all()
+                finally:
+                    await con.exec_driver_sql("DEALLOCATE oa_lexical_probe")
+            plan = json.loads(plan) if isinstance(plan, str) else plan
+            plans[mode] = list(reads(plan[0]["Plan"]))
+            paths[mode] = [row["path"] for row in rows]
+        self.assertEqual(plans["force_generic_plan"], plans["force_custom_plan"])
+        self.assertEqual(plans["force_generic_plan"][:2], [
+            ("oa_vault_notes", "oa_vault_notes_tenant_agent_space_path_key"),
+            ("oa_vault_passages", "oa_vault_passages_note_id_ordinal_key")])
+        self.assertNotIn(None, {index for _, index in plans["force_generic_plan"]})
+        self.assertEqual(paths, {"force_custom_plan": ["mine.md"], "force_generic_plan": ["mine.md"]})
 
     async def stored_lexemes(self, path):
         """Whether each passage of ``path`` stores the lexemes of its normalized text."""
