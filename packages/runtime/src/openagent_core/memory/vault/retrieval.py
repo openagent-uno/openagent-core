@@ -265,21 +265,22 @@ class VaultRetrieval:
         if type(max_chars) is not int or not 1 <= max_chars <= 128000:
             raise ValueError("Invalid passage character budget")
         grants = await self._resolve(context)
-        if not grants:
-            return RecallHits((), RecallDiagnostics(passages=0, embedded=0, unembedded=0))
         store = self._store(context, grants)
-        terms = recall_terms(query, _CANDIDATE_TERMS)
-        window = min(400, max(24, limit * 4))
         diagnostics = RecallDiagnostics()
         embed = self.embed is not None and hasattr(store, "semantic")
         if embed and hasattr(store, "coverage"):
-            coverage = await store.coverage(self.embedding_key)
+            coverage = (await store.coverage(self.embedding_key) if grants
+                        else {"passages": 0, "embedded": 0})
             diagnostics = replace(diagnostics, passages=coverage["passages"],
                                   embedded=coverage["embedded"],
                                   unembedded=coverage["passages"] - coverage["embedded"])
             # Without a vector for this key no authorized passage can match
             # the query vector, so neither call nor wait for the provider.
             embed = coverage["embedded"] > 0
+        if not grants:
+            return RecallHits((), diagnostics)
+        terms = recall_terms(query, _CANDIDATE_TERMS)
+        window = min(400, max(24, limit * 4))
         if embed:
             sample = query if len(query) <= 8192 else query[:4096] + " " + query[-4096:]
             lexical, (vector,) = await asyncio.gather(

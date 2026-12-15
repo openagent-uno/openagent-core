@@ -450,6 +450,14 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
     async def test_single_space_adapter_lowercases_words_as_the_indexes_do(self):
         await self.assert_words_are_lowercased_as_the_indexes_do(self.single_space_retrieval())
 
+    async def test_recall_without_grants_counts_passages_only_where_measured(self):
+        self.assertEqual((await self.retrieval().recall(self.actor, "rivers")).diagnostics,
+                         RecallDiagnostics(passages=0, embedded=0, unembedded=0))
+        self.assertEqual((await self.retrieval(embed=None).recall(self.actor, "rivers")).diagnostics,
+                         RecallDiagnostics())
+        self.assertEqual((await self.single_space_retrieval().recall(self.actor, "rivers")).diagnostics,
+                         RecallDiagnostics())
+
     async def test_query_is_embedded_only_when_an_authorized_passage_has_a_vector(self):
         await self.add(self.actor, "a.md", "Astronomy")
 

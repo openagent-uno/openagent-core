@@ -41,10 +41,11 @@ including after retries.
 The returned list also carries `hits.diagnostics`, a `RecallDiagnostics`
 value. `passages`, `embedded` and `unembedded` count the authorized passages
 of this recall and those with and without a vector for the configured
-embedding key; they are `None` without an embedder or with a document adapter
-that has no semantic index. `query_embedded` tells whether the provider was
-asked for a query vector, and `lexical` and `semantic` count each channel's
-candidates before fusion. The diagnostics contain no passage text.
+embedding key, and are zero when no source is authorized. They are `None`
+without an embedder or with a document adapter that has no semantic index,
+whether or not any source is authorized. `query_embedded` tells whether the
+provider was asked for a query vector, and `lexical` and `semantic` count each
+channel's candidates before fusion. The diagnostics contain no passage text.
 
 Use a second resolver narrowed to mandatory blocks with
 `await reader.read_blocks(context)` to load all their complete texts regardless
