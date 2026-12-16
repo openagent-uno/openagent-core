@@ -170,6 +170,38 @@ class SqlDocumentVault:
                     )
                 """))
 
+    async def _erase_space(self, scope, authorize, connection):
+        if connection is None:
+            async with self.engine.begin() as transaction:
+                await self._erase_transaction(transaction, scope, authorize)
+            return
+        if (not isinstance(connection, AsyncConnection) or connection.engine is not self.engine
+                or not connection.in_transaction()):
+            raise ValueError("An active transaction from the vault engine is required")
+        await self._erase_transaction(connection, scope, authorize)
+
+    async def _erase_transaction(self, connection, scope, authorize):
+        from .document_dream import clear_space_queue
+        from .document_history import commits, edits, heads, lock_space
+
+        await lock_space(connection, scope)
+        await authorize()
+        # The lock has started a real transaction on both drivers. Use a
+        # savepoint so a caller catching an erasure failure cannot commit it.
+        async with connection.begin_nested():
+            ids = sa.select(notes.c.id).filter_by(**scope)
+            if connection.dialect.name == "sqlite":
+                search = sa.table("oa_vault_search", sa.column("rowid"))
+                await connection.execute(search.delete().where(search.c.rowid.in_(ids)))
+            await connection.execute(properties.delete().where(properties.c.note_id.in_(ids)))
+            for table in (read_receipts, dependencies, links, moves, import_origins,
+                          folders, versions, edits, commits, notes):
+                await connection.execute(table.delete().filter_by(**scope))
+            await clear_space_queue(connection, scope)
+            # Retain the empty lock row, with no journal or note data attached.
+            await connection.execute(heads.update().filter_by(**scope).values(head=None, serial=0))
+            await authorize()
+
     async def _scope(self, context, action):
         scope = await document_scope(context, action, self.authorizer, self.resolve_space)
         check = dream_enrollment_check(self)

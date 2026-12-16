@@ -4,8 +4,19 @@
 runtime composition, shared schedulers and private external tool registries.
 See the [local isolation checks](instance-qualification.md).
 
-[Private SQL session files](../packages/artifacts-sql/README.md) adds bounded transactional storage for verified output attachments on Core 1.2.0b4.
-[Core 1.2.0 beta 4 candidate](releases/v1.2.0-beta.4.md) reauthorizes the
+[Core 1.2.0 beta 7 candidate](releases/v1.2.0-beta.7.md) preserves verified
+source credit when an authorized tool result is projected as an attachment.
+
+[Core 1.2.0 beta 6](releases/v1.2.0-beta.6.md) adds host-authorized
+document-space erasure and qualifies Artifacts SQL 0.1.1 in the same
+embedding build.
+
+[Private SQL session files](../packages/artifacts-sql/README.md) adds bounded transactional storage for verified output attachments.
+
+[Core 1.2.0 beta 5 candidate](releases/v1.2.0-beta.5.md) preserves
+literal brackets in verified source credit.
+
+[Core 1.2.0 beta 4 release](releases/v1.2.0-beta.4.md) reauthorizes the
 exact read before source credit enters final answers and durable replay.
 
 [Core 1.2.0 beta 2](releases/v1.2.0-beta.2.md) adds authenticated private

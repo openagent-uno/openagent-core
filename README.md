@@ -16,7 +16,10 @@ standalone app/CLI/server are maintained in the `openagent` product monorepo.
 Embedding hosts can compose [MongoDB runtime and document storage](docs/mongodb-storage.md)
 with host-owned settings and catalogs in Core 1.2.0 beta 1.
 
-The [Core 1.2.0 beta 4 candidate](docs/releases/v1.2.0-beta.4.md) keeps
+The [Core 1.2.0 beta 5 candidate](docs/releases/v1.2.0-beta.5.md) preserves
+literal brackets in verified source credits in final answers and replay.
+
+The [Core 1.2.0 beta 4 release](docs/releases/v1.2.0-beta.4.md) keeps
 required source credits in final answers and replay and adds a host hook to
 reauthorize the exact read before completion.
 

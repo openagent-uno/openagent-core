@@ -62,6 +62,15 @@ evidence = sa.Table(
 )
 
 
+async def clear_space_queue(con, scope):
+    """Fence the optional SQL scheduler even if the current host disabled it."""
+    def installed(sync):
+        inspector = sa.inspect(sync)
+        return [table for table in (spaces, evidence) if inspector.has_table(table.name)]
+
+    for table in await con.run_sync(installed):
+        await con.execute(table.delete().filter_by(**scope))
+
 
 class DocumentDreamQueue:
     """SQL queue owned by the host. Dirty marks share the document transaction."""

@@ -89,3 +89,29 @@ Set `validate_on_write=True` on SQL management interfaces that enforce editor
 quality gates. Both storage backends then run the same deterministic mechanical
 repairs and reject invalid structure before committing. Direct document storage
 continues to preserve the caller's submitted Markdown.
+
+### Erase a retired SQL document space
+
+A trusted host can call `await administration.erase_space(management_context,
+connection=connection)` for the execution context already bound to
+`DocumentVaultAdministration`. This requires direct host management authority
+for the same tenant and agent and a separate `vault.erase` grant on the
+resolved `vault-space`. The resolver must identify the same space throughout
+the operation. This method is available on the SQL vault and is reserved for
+host lifecycle code.
+
+Fence writes, publications and maintenance submissions for the owner before
+calling. Keep that fence until the transaction commits. Hold the host's
+lifecycle lock across erasure and any subsequent reopening. The vault shares
+its normal space write lock and checks the management grant again after
+acquiring the lock and before completion. With an active connection from the
+vault engine, the host may erase its own projections in the same transaction.
+Omit the connection to let the vault commit. Authorization failure rolls back
+the vault changes even when a caller catches it inside its transaction.
+
+Erasure includes live notes, revision bodies, history, links, derived
+references, read receipts, folder entries and active SQL document maintenance
+state for the selected space. The method retains an empty row for locking and
+leaves the space empty when called again. It emits no individual note mutation
+events. A host removes its own projections, files, session or backup copies
+through their respective retention APIs.

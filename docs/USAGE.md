@@ -25,9 +25,9 @@ python packaging/qualify.py --wheels /path/to/new-wheel-directory --environment 
 Two builds of one commit give the same wheel bytes. `packaging/build.py` takes
 the archive timestamps from the commit (`SOURCE_DATE_EPOCH`, since the source
 snapshot is written anew on every build) and builds every package with the
-backend fixed in `packaging/build-constraints.txt` (`uv build
---build-constraints`); without that pin an isolated build resolves the newest
-setuptools and wheel, whose version is written into each wheel. The manifest
+backends fixed in `packaging/build-constraints.txt` (`uv build
+--build-constraints`). The pinned versions of setuptools, wheel and Hatchling
+keep the generator metadata reproducible. The manifest
 records the builder (`uv` version, epoch, digest of the constraints). Change the
 pinned backend deliberately and requalify.
 
@@ -35,8 +35,8 @@ The runner checks candidate wheel hashes/metadata and exact source files before
 creating an isolated environment. It installs the entire candidate cohort,
 including independently versioned optional modules, and checksum-pinned public
 Tools contracts. It checks dependency consistency and the isolated Python import
-versions, installs the SDK lockfile, then runs Node SDK and Python public/prompt
-tests. `installed-environment.json`, `public-engine-tests.xml` and
+versions, installs the SDK lockfile, then runs Node SDK, Python public/prompt
+and private SQL attachment tests. `installed-environment.json`, `public-engine-tests.xml` and
 `engine-qualification.json` record the actual scope. A receipt is written only
 after all commands succeed. `--allow-dirty-source` is a development-only opt-in;
 it never records release qualification. Existing environments are never modified.

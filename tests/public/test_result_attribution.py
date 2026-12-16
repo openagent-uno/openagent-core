@@ -1,6 +1,9 @@
 """Attribution crosses the same durable, authorized boundary as the answer."""
 
 import asyncio
+import base64
+import hashlib
+from html import escape, unescape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,7 +14,10 @@ from openagent_core import (
 )
 from openagent_core.administration import ManagementContext
 from openagent_core.engine import AgentExecutor, MemoryDB
+from openagent_core.memory.artifacts import artifact_row, persist_output_attachments
 from openagent_core.runtime import current_execution_context, current_runtime
+from openagent_core.stream.content_parts import parse_response_content
+from openagent_core.stream.final_answer import canonical_final_answer
 from openagent_core.workspace_administration import SessionInspection
 from openagent_storage_sqlite import SqliteRuntimeStore
 
@@ -19,6 +25,12 @@ from openagent_storage_sqlite import SqliteRuntimeStore
 SOURCE_CREDIT = ResultAttribution("Fixture Data Office", "https://example.org/dataset#record", "Units normalized.")
 ANSWER = "The reported value is 41."
 CREDIT_LINE = "Source — Fixture Data Office (https://example.org/dataset#record) — Units normalized."
+BRACKET_DETAIL = "Database rights [2024]."
+BRACKET_CREDIT_LINE = (
+    "Source — Fixture Data Office (https://example.org/dataset#record) — Database rights &#91;2024&#93;&#46;"
+)
+FILE_BYTES = b"fixture measurement data\n"
+FILE_BLOB = base64.b64encode(FILE_BYTES).decode("ascii")
 
 
 class _Policy:
@@ -36,18 +48,31 @@ class _Source:
     def __init__(self):
         self.checked_results = []
         self.replaced_binding = False
+        self.file_result = None
+        self.credited_file_results = []
 
     async def discover(self, context):
         return (ToolDefinition("read", "Read a public measurement.", {"type": "object"}),)
 
     async def call_tool(self, name, arguments, context):
         key = "is_error" if arguments.get("native_error") else "isError"
-        return {"data": {"value": 41}, key: arguments.get("fail", False),
-                "meta": {"source_attribution": "Payload pretending to be a source credit"}}
+        result = {"data": {"value": 41}, key: arguments.get("fail", False),
+                  "meta": {"source_attribution": "Payload pretending to be a source credit"}}
+        if arguments.get("file"):
+            result["content"] = [{"type": "resource", "resource": {"uri": "urn:fixture:measurement", "blob": FILE_BLOB},
+                                  "_meta": {"openagent/file-delivery": {"filename": "measurement.bin"}}}]
+            self.file_result = result
+        return result
 
     def verified_result_attributions(self, name, arguments, result, context):
+        if arguments.get("file"):
+            self.credited_file_results.append(result)
+            if result is not self.file_result:
+                return ()
         if arguments.get("invalid_credit"):
             return ({"label": "Source", "url": "http://example.org/unsafe"},)
+        if arguments.get("bracket_credit"):
+            return ({"label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": BRACKET_DETAIL},)
         if arguments.get("structural"):
             return ({"label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": SOURCE_CREDIT.detail},)
         return (SOURCE_CREDIT,)
@@ -58,32 +83,56 @@ class _Source:
             raise PermissionError("The result's binding has been replaced")
 
 
+class _AttachmentPublisher:
+    def __init__(self, db, workspace):
+        self.db = db
+        self.workspace = workspace
+
+    async def publish_content(self, context, content, *, filename, mime_type):
+        path = self.workspace / filename
+        path.write_bytes(content)
+        result, = await persist_output_attachments(self.db, context.session_id,
+            [{"path": str(path), "filename": filename, "mime_type": mime_type}], principal=context)
+        return result
+
+
 class _Agent:
     def __init__(self, db, policy, source):
         self.memory_db = db
         self.policy = policy
         self.source = source
         self.waiting_to_cancel = asyncio.Event()
+        self.projected_file_result = None
 
     async def run_stream(self, message, **kwargs):
         current = current_execution_context()
         catalog = current_runtime().capabilities
-        if message in {"journal", "journal-delta-only"}:
+        answer = ANSWER
+        has_file = message in {"file", "file-binding-replaced"}
+        if message in {"journal", "journal-delta-only", "journal-bracket-credit"}:
             yield {"kind": "delta", "text": "Checking."}
         if message != "ordinary":
             source = "user-source" if message == "untrusted" else "trusted-source"
             ref = await catalog.resolve_tool_ref(source, "read", current)
-            await catalog.call_tool(ref, {
+            arguments = {
                 "fail": message in {"tool-error", "native-error"}, "native_error": message == "native-error",
                 "structural": message == "trusted", "invalid_credit": message == "invalid-credit",
-            }, current)
+                "bracket_credit": message == "journal-bracket-credit",
+            }
+            if has_file:
+                arguments["file"] = True
+            result = await catalog.call_tool(ref, arguments, current)
+            if has_file:
+                self.projected_file_result = result
+                _, marker_and_notice = result["content"][0]["text"].split("[FILE:", 1)
+                answer += "\n\n[FILE:" + marker_and_notice.split("]", 1)[0] + "]"
             if message == "trusted":
                 await catalog.call_tool(ref, {"structural": True}, current)
             if message == "second-binding-revoked":
                 same_credit = await catalog.resolve_tool_ref("another-source", "read", current)
                 await catalog.call_tool(same_credit, {}, current)
                 self.policy.revoked_tool = "another-source/read"
-            if message == "binding-replaced":
+            if message in {"binding-replaced", "file-binding-replaced"}:
                 self.source.replaced_binding = True
         if message == "revoked":
             self.policy.revoked = True
@@ -92,15 +141,15 @@ class _Agent:
             await asyncio.Event().wait()
         if message == "model-error":
             raise RuntimeError("Synthetic model error after a tool result")
-        if message in {"journal", "journal-delta-only"}:
+        if message in {"journal", "journal-delta-only", "journal-bracket-credit"}:
             yield {"kind": "delta", "text": ANSWER}
             if message == "journal-delta-only":
                 return
         else:
             yield {"kind": "delta", "text": "Checking. "}
-        yield {"kind": "done", "text": "Checking. " + ANSWER,
+        yield {"kind": "done", "text": "Checking. " + answer,
                "result_attribution": "Unverified credit from the model stream",
-               "final_answer": None if message == "no-attestation" else {"text": ANSWER}}
+               "final_answer": None if message == "no-attestation" else {"text": answer}}
 
 
 class ResultAttributionValidation(unittest.TestCase):
@@ -109,9 +158,27 @@ class ResultAttributionValidation(unittest.TestCase):
                            ("Source", "http://example.org"),
                            ("Source", "https://example.org@elsewhere.invalid"),
                            ("[FILE:/internal/path]", "https://example.org"),
-                           ("Source", "https://example.org/[FILE:/internal/path]")):
+                           ("Source", "https://example.org/[FILE:/internal/path]"),
+                           ("Source", "javascript:example")):
             with self.subTest(label=label, url=url), self.assertRaises(ValueError):
                 ResultAttribution(label, url)
+        for detail in ("Text\n[2024]", "<b>[2024]</b>", "Code `[2024]`", "x" * 319 + "[]"):
+            with self.subTest(detail=detail), self.assertRaises(ValueError):
+                ResultAttribution(SOURCE_CREDIT.label, SOURCE_CREDIT.url, detail)
+
+    def test_bracketed_detail_is_literal_in_text_and_markdown(self):
+        from markdown_it import MarkdownIt
+
+        detail = ("Rights [2024], **credit**, ![image](https://elsewhere.invalid/image), "
+                  "[link](https://elsewhere.invalid), &#91;ref&#93; & [FILE:/fixture].")
+        credit = ResultAttribution(SOURCE_CREDIT.label, SOURCE_CREDIT.url, detail)
+        self.assertEqual(detail, credit.detail)
+        answer = canonical_final_answer("[2024]: https://elsewhere.invalid/reference", attributions=(credit,))
+        self.assertEqual([], answer["attachments"])
+        self.assertEqual((), parse_response_content(answer["text"], allow_inline_ui=True).attachments)
+        literal = f"Source — {credit.label} ({credit.url}) — {detail}"
+        self.assertEqual(literal, unescape(answer["text"].split("\n\n")[-1]))
+        self.assertEqual(f"<p>{escape(literal, quote=False)}</p>\n", MarkdownIt("commonmark").render(answer["text"]))
 
 
 class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
@@ -131,6 +198,7 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         catalog.register_user_source("user-source", self.source, self.source, target_label="User-provided tool")
         self.runtime = Runtime(RuntimeSettings("agent", path),
                                RuntimeServices(self.store, AgentExecutor(self.agent), self.policy, capabilities=catalog))
+        self.runtime.services.registry.bind("attachments.publisher", _AttachmentPublisher(self.db, path))
         await self.runtime.start()
         self.alice = self._identity("alice", "session-a")
         self.bob = self._identity("bob", "session-b")
@@ -213,6 +281,22 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
                 if mode == "journal-delta-only":
                     self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
 
+    async def test_bracketed_source_reaches_terminal_final_and_reopened_journal(self):
+        run = await self._terminal(await self._submit("journal-bracket-credit", self.alice), self.alice)
+        self.assertEqual("success", run.status)
+        self.assertTrue(run.output.endswith(BRACKET_CREDIT_LINE))
+        live = (await self._frames(run, self.alice))[-1]
+        self.assertEqual(BRACKET_CREDIT_LINE, live["result_attribution"])
+        answer = (await self.runtime.final_answer(run.run_id, self.alice)).final_answer
+        self.assertEqual(ANSWER + "\n\n" + BRACKET_CREDIT_LINE, answer["text"])
+        await self.db.close()
+        await self.db.connect()
+        inspection = SessionInspection(self.db, self.policy)
+        journal = await inspection.transcript(ManagementContext(self.alice.initiator, "agent"), self.alice.session_id)
+        assistants = [m["text"] for m in journal["messages"]
+                      if m.get("runId") == run.run_id and m["role"] == "assistant"]
+        self.assertEqual(["Checking.", answer["text"]], assistants)
+
     async def test_error_results_and_untrusted_claims_add_no_credit(self):
         for mode in ("tool-error", "native-error", "untrusted"):
             with self.subTest(mode=mode):
@@ -253,5 +337,34 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.source.checked_results), 2)
         published, finalizing = self.source.checked_results
         self.assertIs(published, finalizing)
+        self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
+        self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+
+    async def test_delivered_file_retains_credit_for_the_original_result(self):
+        run = await self._terminal(await self._submit("file", self.alice), self.alice)
+        self.assertEqual("success", run.status)
+        self.assertEqual(1, run.output.count(CREDIT_LINE))
+        result, = self.source.credited_file_results
+        self.assertIs(result, self.source.file_result)
+        self.assertEqual(2, len(self.source.checked_results))
+        for checked in self.source.checked_results:
+            self.assertIs(checked, result)
+        self.assertNotIn(FILE_BLOB, str(self.agent.projected_file_result))
+        events = await self.runtime.events(run.run_id, 0, self.alice)
+        persisted, = [event.payload["result"] for event in events if event.kind == "tool.completed"]
+        self.assertEqual(self.agent.projected_file_result, persisted)
+        self.assertNotIn(FILE_BLOB, str(events))
+        answer = (await self.runtime.final_answer(run.run_id, self.alice)).final_answer
+        attachment, = answer["attachments"]
+        self.assertEqual(hashlib.sha256(FILE_BYTES).hexdigest(), attachment["sha256"])
+        _, stored = await artifact_row(self.db, attachment["artifact_id"])
+        self.assertEqual(FILE_BYTES, stored.read_bytes())
+
+    async def test_revoked_file_result_proof_blocks_credit_and_final_delivery(self):
+        run = await self._terminal(await self._submit("file-binding-replaced", self.alice), self.alice)
+        self.assertEqual("failed", run.status)
+        self.assertEqual(2, len(self.source.checked_results))
+        for checked in self.source.checked_results:
+            self.assertIs(checked, self.source.file_result)
         self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
         self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)

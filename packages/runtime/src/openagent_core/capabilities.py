@@ -864,6 +864,8 @@ class CapabilityCatalog:
             if not self._available(registration, context):
                 raise CapabilityUnavailable("The invocation source was revoked during execution")
             await recheck_definition()
+            # The executor can bind trusted attribution to this result's identity.
+            attribution_result = result
             if durable:
                 if hasattr(result,"model_dump"):
                     envelope = result.model_dump(mode="json",by_alias=True)
@@ -963,7 +965,7 @@ class CapabilityCatalog:
                 ))):
             attribution = getattr(registration.executor, "verified_result_attributions", None)
             if callable(attribution):
-                credits = attribution(definition.name, arguments, result, context)
+                credits = attribution(definition.name, arguments, attribution_result, context)
                 if credits != ():
                     from .result_attribution import record_result_attributions
 
@@ -973,7 +975,7 @@ class CapabilityCatalog:
                         await runtime._authorize_policy(context, "tool.publish", resource, audience=context.audience)
                         await recheck_definition()
                         if callable(reauthorize_result):
-                            await reauthorize_result(definition.name, arguments, result, context)
+                            await reauthorize_result(definition.name, arguments, attribution_result, context)
 
                     await reauthorize_attribution()
                     record_result_attributions(runtime, context, run_id, credits, reauthorize_attribution)

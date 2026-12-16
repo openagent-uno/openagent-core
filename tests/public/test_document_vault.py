@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -320,6 +321,129 @@ class DocumentVault(unittest.IsolatedAsyncioTestCase):
             await write("late replay", 0)
         with self.assertRaises(LookupError):
             await self.store.read(self.a, "a.md")
+
+    async def test_host_erasure_removes_vault_rows_without_erasing_other_spaces(self):
+        from openagent_core.administration import ManagementContext
+        from openagent_core.memory.vault.document_admin import DocumentVaultAdministration
+        from openagent_core.memory.vault.document_dream import DocumentDreamQueue, evidence, spaces
+        from openagent_core.memory.vault.document_history import commits, edits
+        from openagent_core.memory.vault.documents import notes, read_receipts, versions
+
+        queue = DocumentDreamQueue(self.engine, delay_seconds=0)
+        await queue.initialize()
+        self.store.dream_queue = queue
+
+        async def admit(context, action, resource, *, audience=()):
+            return (isinstance(context, ManagementContext) and action == "vault.erase"
+                    and resource.kind == "vault-space" and resource.resource_id == "a"
+                    and resource.tenant_id == self.tenant)
+
+        owner = self.a
+        admin = DocumentVaultAdministration(self.store, SimpleNamespace(authorize=admit), owner)
+        actor = ManagementContext(owner.authority, owner.agent_id)
+        await self.store.write(owner, "same.md", "secret text", expected_revision=0)
+        saved = await self.store.write(owner, "same.md", "[[hidden]] old secret text", expected_revision=1)
+        await self.store.write(owner, "hidden.md", "retained historical text", expected_revision=0)
+        await self.store.delete(owner, "hidden.md", expected_revision=1)
+        await self.store.write(self.b, "same.md", "other space text", expected_revision=0)
+        owner_scope = {"tenant": self.tenant, "agent": owner.agent_id, "space": "a"}
+        tokens = await self.store.note_receipts(owner_scope, [("same.md", 1)])
+        claim = await queue.claim(owner.agent_id, scope=owner_scope)
+        self.assertIsNotNone(claim)
+        await queue.begin_evidence(owner_scope, claim.run_id)
+        self.assertEqual((await self.store.history(owner, "hidden.md"))["revisions"], [1])
+
+        self.policy.denied = True
+        await admin.erase_space(actor)
+        await admin.erase_space(actor)
+        self.policy.denied = False
+
+        for table in (notes, versions, read_receipts, commits, edits, spaces, evidence):
+            async with self.engine.connect() as connection:
+                self.assertEqual(await connection.scalar(sa.select(sa.func.count()).select_from(table)
+                    .where(*(table.c[key] == value for key, value in owner_scope.items()))), 0, table.name)
+        self.assertEqual(await self.store.resolve_note_receipts(owner_scope, tokens), [])
+        self.assertFalse(await queue.finish(claim, "completed"))
+        self.assertEqual((await self.store.list_notes(owner))["notes"], [])
+        self.assertEqual((await self.store.search(owner, query="secret"))["hits"], [])
+        self.assertEqual((await self.store.history(owner, "hidden.md"))["revisions"], [])
+        with self.assertRaises(LookupError):
+            await self.store.read(owner, "same.md", revision=saved["revision"])
+        self.assertEqual((await self.store.read(self.b, "same.md"))["content"], "other space text")
+        self.assertEqual((await self.store.write(owner, "same.md", "new text",
+                                                expected_revision=0))["revision"], 1)
+
+    async def test_host_erasure_rejects_wrong_authority_and_rolls_back_with_owner(self):
+        from openagent_core.administration import ManagementContext
+        from openagent_core.memory.vault.document_admin import DocumentVaultAdministration
+
+        owner = self.a
+        actor = ManagementContext(owner.authority, owner.agent_id)
+        await self.store.write(owner, "old.md", "must survive rollback", expected_revision=0)
+        permit = True
+        remaining_checks = None
+
+        async def admit(context, action, resource, *, audience=()):
+            nonlocal remaining_checks
+            if remaining_checks is not None:
+                remaining_checks -= 1
+                return remaining_checks >= 0
+            return permit
+
+        admin = DocumentVaultAdministration(self.store, SimpleNamespace(authorize=admit), owner)
+        with self.assertRaises(TypeError):
+            await admin.erase_space(owner)
+        with self.assertRaises(PermissionError):
+            await admin.erase_space(ManagementContext(self.b.authority, owner.agent_id))
+        permit = False
+        with self.assertRaises(PermissionError):
+            await admin.erase_space(actor)
+        permit = True
+
+        async with self.engine.connect() as connection:
+            with self.assertRaisesRegex(ValueError, "active transaction"):
+                await admin.erase_space(actor, connection=connection)
+            outer = await connection.begin()
+            await admin.erase_space(actor, connection=connection)
+            await outer.rollback()
+        self.assertEqual((await self.store.read(owner, "old.md"))["content"], "must survive rollback")
+
+        async with self.engine.begin() as connection:
+            remaining_checks = 2
+            with self.assertRaises(PermissionError):
+                await admin.erase_space(actor, connection=connection)
+        self.assertEqual((await self.store.read(owner, "old.md"))["content"], "must survive rollback")
+        remaining_checks = None
+        await admin.erase_space(actor)
+        with self.assertRaises(LookupError):
+            await self.store.read(owner, "old.md")
+
+    async def test_host_erasure_rechecks_grant_after_waiting_for_space_writer(self):
+        from openagent_core.administration import ManagementContext
+        from openagent_core.memory.vault.document_admin import DocumentVaultAdministration
+        from openagent_core.memory.vault.document_history import lock_space
+
+        owner = self.a
+        actor = ManagementContext(owner.authority, owner.agent_id)
+        await self.store.write(owner, "old.md", "concurrent note", expected_revision=0)
+        authorized = asyncio.Event()
+        permit = True
+
+        async def admit(context, action, resource, *, audience=()):
+            authorized.set()
+            return permit
+
+        admin = DocumentVaultAdministration(self.store, SimpleNamespace(authorize=admit), owner)
+        async with self.engine.begin() as writer:
+            await lock_space(writer, {"tenant": self.tenant, "agent": owner.agent_id, "space": "a"})
+            erase = asyncio.create_task(admin.erase_space(actor))
+            await asyncio.wait_for(authorized.wait(), timeout=2)
+            self.assertFalse(erase.done())
+            permit = False
+
+        with self.assertRaises(PermissionError):
+            await asyncio.wait_for(erase, timeout=5)
+        self.assertEqual((await self.store.read(owner, "old.md"))["content"], "concurrent note")
 
     async def test_editor_filename_search_and_metadata_survive_an_older_index(self):
         import sqlalchemy as sa

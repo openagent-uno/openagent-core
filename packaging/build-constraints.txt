@@ -5,3 +5,4 @@
 # record the change with the release.
 setuptools==84.0.0
 wheel==0.47.0
+hatchling==1.33.0
