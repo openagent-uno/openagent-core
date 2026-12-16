@@ -4,7 +4,8 @@ A host maps a verified request to one opaque storage key. The caller still
 provides an authorized `ExecutionContext` on every operation. Two people can
 share one key. One person can also be authorized to use several keys.
 
-Build this optional package independently with `uv build --wheel` in this
+Install the optional `openagent-instances` wheel from the Core release manifest
+or build it independently with `uv build --wheel` in this
 directory. The pool uses Python 3.11+ and the standard library. Install the
 engine and selected storage drivers separately. For a remote tool source,
 see [approved HTTP installations](POSTGRES_MCP.md).

@@ -110,7 +110,7 @@ Omit the connection to let the vault commit. Authorization failure rolls back
 the vault changes even when a caller catches it inside its transaction.
 
 Erasure includes live notes, revision bodies, history, links, derived
-references, read receipts, folder entries and active SQL document maintenance
+references, search passages, embeddings, read receipts, folder entries and active SQL document maintenance
 state for the selected space. The method retains an empty row for locking and
 leaves the space empty when called again. It emits no individual note mutation
 events. A host removes its own projections, files, session or backup copies

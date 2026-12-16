@@ -1,5 +1,8 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 8](releases/v1.2.0-beta.8.md) unifies scoped retrieval,
+revocable tool catalogs, authorized response delivery and logical instances.
+
 [Logical runtime instances](../packages/instances/README.md) covers bounded
 runtime composition, shared schedulers and private external tool registries.
 See the [local isolation checks](instance-qualification.md).

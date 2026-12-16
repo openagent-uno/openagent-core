@@ -113,7 +113,7 @@ def main() -> None:
     def run(*command, cwd=root):
         subprocess.run([str(value) for value in command], cwd=cwd, check=True)
     run(uv, "pip", "install", "--python", python, "--find-links", directory,
-        "-r", requirements, *wheels,
+        "-r", requirements, *wheels, "openagent-instances[postgres]",
         f"openagent-core[engine,providers,subscriptions,subscription-host,audio,retrieval,modules]=={version}")
     run(uv, "pip", "check", "--python", python)
     # -I proves that installed entrypoints and children do not borrow source
@@ -173,7 +173,7 @@ assert not {'yaml', 'aiosqlite', 'sqlalchemy', 'mcp', 'rich'} & sys.modules.keys
     # The development pytest config adds every source package to sys.path.
     # Qualification must exercise the installed cohort, including its optional
     # modules and package data, rather than importing those source directories.
-    run(python, "-m", "pytest", "-o", "pythonpath=", "tests/public", "tests/prompts", "-q",
+    run(python, "-m", "pytest", "-o", "pythonpath=", "tests/public", "tests/prompts", "packages/instances/tests", "-q",
         "--junitxml", directory / "public-engine-tests.xml")
     run(python, "-m", "unittest", "discover", "-s", "packages/artifacts-sql/tests", "-v")
     javascript_sdk = {
@@ -191,7 +191,7 @@ assert not {'yaml', 'aiosqlite', 'sqlalchemy', 'mcp', 'rich'} & sys.modules.keys
                "typescript": "locked SDK build, unit test and live gateway fixture passed",
                "javascript_sdk": javascript_sdk,
                "subscription_host": "isolated subscription-only installation and both service lifecycles passed",
-               "python_suites": ["tests/public", "tests/prompts", "packages/artifacts-sql/tests"],
+               "python_suites": ["tests/public", "tests/prompts", "packages/instances/tests", "packages/artifacts-sql/tests"],
                "models_or_live_channels_qualified": False}
     (directory / "engine-qualification.json").write_text(json.dumps(receipt, indent=2) + "\n")
 

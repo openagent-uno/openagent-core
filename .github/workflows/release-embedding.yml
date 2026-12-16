@@ -66,6 +66,7 @@ jobs:
         env:
           OPENAGENT_TEST_POSTGRES_DSN: postgresql://postgres:qualification@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
           OPENAGENT_TEST_POSTGRES_URL: postgresql+psycopg://postgres:qualification@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          OPENAGENT_INSTANCES_TEST_DSN: postgresql+psycopg://postgres:qualification@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
           OPENAGENT_TEST_ARTIFACT_SQL_URL: postgresql+psycopg://postgres:qualification@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
         run: |
           bash packaging/qualify-with-mongodb.sh bash packaging/qualify-with-s3.sh python packaging/qualify.py --wheels "$RUNNER_TEMP/release-wheels" \
