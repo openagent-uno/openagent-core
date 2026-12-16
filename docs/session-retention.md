@@ -41,3 +41,23 @@ it again. For a runtime-owned conversation the legacy row is the provider's
 conversation buffer: putting it back, for example from a database backup,
 after the restore lets the model resume with its earlier context. Stop the
 retention job first, and back up the database before writing to it.
+
+## Incremental transcript checks
+
+The recurring job evaluates expiry every cycle, including for transcripts whose
+content has not changed. After expiry, it reads one transcript at a time. On a
+store with the complete legacy journal bridge it remembers the session ID,
+journal sequence, trim policy and SQLite schema version in
+`retention_transcript_checks`. This derived table contains no message content.
+Removing it between cycles only forces another pass. Existing databases need
+no manual migration.
+
+A same-second edit, a changed limit or a rebuilt journal bridge forces a new
+check. Rows without a journal revision and stores without the bridge are checked
+on every pass. Active work is never marked complete by a skipped check.
+A trim compares the original transcript and checks for new in-flight work
+inside the update. The receipt counts only successful writes.
+
+Payload reclamation probes the session indexes in bounded pages. Empty
+tombstones require no message or tool deletes. Each delete rechecks that the
+session remains tombstoned, has no legacy row and has no outstanding work.
