@@ -325,6 +325,11 @@ as within one runtime; the Sessions module limits model-facing waits to 30 secon
 
 - [Native private state permission checks](private-state-permissions.md)
 
+The hosted wheel qualification uses PostgreSQL 17 and a MongoDB 8.0.17
+replica set from [Docker Official Images on Amazon ECR Public](https://docs.aws.amazon.com/AmazonECR/latest/public/docker-pull-ecr-image.html).
+The image digests fix the test service versions, and the pulls use public access.
+The S3 tests use the checksum-verified SeaweedFS release on a local endpoint.
+
 The beta45 candidate adds the dependency-free native permission API; its
 source and wheel workflows distinguish platform contracts from host acceptance.
 

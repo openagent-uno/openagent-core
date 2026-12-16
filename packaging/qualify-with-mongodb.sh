@@ -6,7 +6,10 @@ if [[ -n "${OPENAGENT_TEST_MONGODB_URI:-}" ]]; then
     exec "$@"
 fi
 
-mongo_container=$(docker run --detach --rm --publish 127.0.0.1:27017:27017 mongo:8.0.17     mongod --replSet oa_qualification --bind_ip_all --wiredTigerCacheSizeGB 0.25)
+# MongoDB 8.0.17 from Docker Official Images on Amazon ECR Public.
+mongo_image='public.ecr.aws/docker/library/mongo@sha256:9814652e33f0cf8b9fddea8b46dfc9d8e19b130dcfdd7b510ca58bb0d40c8b71'
+mongo_container=$(docker run --detach --rm --publish 127.0.0.1:27017:27017 "$mongo_image" \
+    mongod --replSet oa_qualification --bind_ip_all --wiredTigerCacheSizeGB 0.25)
 trap 'docker stop "$mongo_container" >/dev/null 2>&1 || true' EXIT
 
 mongo() {
