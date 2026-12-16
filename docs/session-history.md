@@ -309,3 +309,13 @@ async with engine.begin() as connection:
 ```
 
 Bind the host's current viewer to `SessionProjectionGuard`. The scalar and batch ACL readers consult it for marked sessions, including administrative operations. The response publisher rechecks access before releasing the result. Search without a viewer suppresses these sessions even if it still holds an earlier cached hit. A plain session fork cannot carry the source grant. Keep the marker with the transcript when backing up or transferring state, and retain the host's resource authorization when restoring it.
+
+### Short-lived session locks
+
+Compaction and bound event delivery share a lock implementation. Their
+lock pools remain separate. Compaction uses the current runtime's registry,
+and event delivery keys include the event loop. An owner keeps the lock
+alive until release. Queued callers retain the same mutex during handoff,
+even if the first waiter is cancelled. Once the last reference is gone,
+the pool forgets the ID. Background compaction and event delivery therefore
+need no subsequent foreground turn to release an idle lock.
