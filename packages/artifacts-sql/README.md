@@ -7,8 +7,8 @@ scoped content addresses, the attachment index, final answers and integrity
 checks. Index and file chunks use one transaction. No object storage or
 filesystem path is needed.
 
-The 0.1.1 candidate depends on Core 1.2.0b6. Its wheel is built and qualified
-with the matching embedding release. The package keeps its own version number.
+Artifacts SQL 0.1.2 pairs with Core 1.2.0b7. The package keeps its own
+version number. Artifacts SQL 0.1.1 pairs with Core 1.2.0b6.
 
 ## Install and initialize
 
