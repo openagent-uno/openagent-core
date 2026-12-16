@@ -14,6 +14,13 @@ resume normal reconciliation on the next poll. A full audit still runs every
 Explicit search/status operations retain their full validation. Canonical
 authorization and journal freshness checks remain authoritative for reads.
 
+When a backlog needs multiple batches, the worker uses the verified status
+returned by each batch and reads the current journal head before it continues.
+The index audit compares the exact rowid sets through the keyed chunk and
+FTS5 content tables. This avoids a virtual-table lookup for each row and a
+separate FTS count. Missing and orphan rowids still invalidate the index,
+including when both tables have the same row count.
+
 `poll_interval` and `audit_interval` must be positive. Status callbacks may be
 synchronous or asynchronous and receive detached search metadata. Storage
 errors publish degraded status, suppress private exception details and retry

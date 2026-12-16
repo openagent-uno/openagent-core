@@ -70,6 +70,68 @@ class OperationalMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.get('run')).status, 'success')
         self.assertEqual(self.store.connection.execute('SELECT COUNT(*) FROM session_messages').fetchone()[0], 2)
 
+    async def test_backlog_uses_each_batches_verified_status(self):
+        seq = await self.write()
+        sync_original = search.sync_operational_search
+
+        async def sync_one(db, *, limit, source_conn):
+            return await sync_original(db, limit=1, source_conn=source_conn)
+
+        with patch.object(search, 'operational_search_status', wraps=search.operational_search_status) as status, \
+                patch.object(search, 'sync_operational_search', wraps=sync_one) as sync:
+            await self.start_worker()
+            self.assertGreater(sync.call_count, 1)
+            self.assertEqual(status.call_count, 1)
+            self.assertGreaterEqual(self.updates[-1].search['seq'], seq)
+
+    async def test_automation_write_is_projected_before_the_next_search_batch(self):
+        await self.write()
+        sync_original = search.sync_operational_search
+        task_id = None
+        projected = []
+
+        async def sync_one(db, *, limit, source_conn):
+            nonlocal task_id
+            if task_id is not None:
+                row = await (await source_conn.execute(
+                    "SELECT 1 FROM operational_automation_changes "
+                    "WHERE resource_id=? AND processed_at_ms IS NOT NULL", (task_id,)
+                )).fetchone()
+                projected.append(row is not None)
+            result = await sync_original(db, limit=1, source_conn=source_conn)
+            if task_id is None:
+                task_id = await db.add_task('New scheduled definition', '0 0 * * *', 'Fixture')
+            return result
+
+        with patch.object(search, 'sync_operational_search', sync_one):
+            await self.start_worker()
+        self.assertTrue(projected and projected[0])
+        self.assertTrue(any(status.history_ready and not status.search.get('ready')
+                            for status in self.updates))
+
+    async def test_equal_counts_with_changed_fts_rowids_trigger_a_rebuild(self):
+        await self.write()
+        before = await search.sync_operational_search(self.db)
+        self.assertTrue(before.ready)
+        index_path = search.operational_search_path(self.store.path)
+        with sqlite3.connect(index_path) as index:
+            rowid = index.execute('SELECT MIN(chunk_rowid) FROM search_chunks').fetchone()[0]
+            wrong_rowid = index.execute('SELECT MAX(chunk_rowid) + 1 FROM search_chunks').fetchone()[0]
+            index.execute('DELETE FROM search_fts WHERE rowid=?', (rowid,))
+            index.execute('INSERT INTO search_fts(rowid) VALUES (?)', (wrong_rowid,))
+
+        degraded = await search.operational_search_status(self.db)
+        self.assertEqual(degraded['state'], 'degraded')
+        self.assertFalse(degraded['ready'])
+        recovered = await search.sync_operational_search(self.db)
+        self.assertTrue(recovered.ready)
+        self.assertNotEqual(recovered.generation, before.generation)
+        with sqlite3.connect(index_path) as index:
+            self.assertGreater(index.execute(
+                "SELECT COUNT(*) FROM search_fts WHERE search_fts MATCH 'orchid'"
+            ).fetchone()[0], 0)
+        self.assertEqual((await self.store.get('run')).output, 'orchid complete')
+
     async def test_lost_index_is_rebuilt_while_canonical_history_is_preserved(self):
         await self.start_worker()
         seq = await self.write()
