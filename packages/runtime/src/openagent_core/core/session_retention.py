@@ -162,34 +162,44 @@ def prune_deleted_payloads(conn: sqlite3.Connection, *, batch_size: int = 200) -
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"sessions_v2", "sessions"} <= tables:
         return {}
-    candidates = conn.execute(
-        "SELECT id FROM sessions_v2 s WHERE deleted_at_ms IS NOT NULL "
-        "AND NOT EXISTS (SELECT 1 FROM sessions l WHERE l.session_id=s.id)"
-    ).fetchall()
     counts = {}
     inactive = inactive_session_predicate(conn, "s.id")
+    limit = max(1, batch_size)
     for table in ("tool_invocations", "session_messages"):
         if table not in tables:
             continue
         count = 0
-        for (sid,) in candidates:
-            while True:
-                # Recheck the tombstone within the write statement so a session
-                # restored since candidate selection cannot lose its payloads.
-                with conn:
-                    cur = conn.execute(
-                        f"DELETE FROM {table} WHERE rowid IN ("
-                        f"SELECT p.rowid FROM {table} p JOIN sessions_v2 s ON s.id=p.session_id "
-                        "WHERE s.id=? AND s.deleted_at_ms IS NOT NULL "
-                        "AND NOT EXISTS (SELECT 1 FROM sessions l WHERE l.session_id=s.id) "
-                        f"AND {inactive} LIMIT ?)",
-                        (sid, max(1, batch_size)),
-                    )
-                count += cur.rowcount
-                if cur.rowcount < batch_size:
-                    break
-                # Hand the single WAL writer back to the agent between batches.
-                time.sleep(0.05)
+        # Probe the session FK index before taking the writer. Most historical
+        # tombstones have no payload left. Never pin a cursor across commits.
+        after = None
+        while True:
+            page = conn.execute(
+                "SELECT s.id FROM sessions_v2 s WHERE s.deleted_at_ms IS NOT NULL "
+                + ("AND s.id > ? " if after is not None else "")
+                + "AND NOT EXISTS (SELECT 1 FROM sessions l WHERE l.session_id=s.id) "
+                f"AND EXISTS (SELECT 1 FROM {table} p WHERE p.session_id=s.id) "
+                "ORDER BY s.id LIMIT ?",
+                (after, limit) if after is not None else (limit,),
+            ).fetchall()
+            for (sid,) in page:
+                while True:
+                    # A restore or new work may have raced the read.
+                    with conn:
+                        cur = conn.execute(
+                            f"DELETE FROM {table} WHERE rowid IN ("
+                            f"SELECT p.rowid FROM {table} p JOIN sessions_v2 s ON s.id=p.session_id "
+                            "WHERE s.id=? AND s.deleted_at_ms IS NOT NULL "
+                            "AND NOT EXISTS (SELECT 1 FROM sessions l WHERE l.session_id=s.id) "
+                            f"AND {inactive} LIMIT ?)",
+                            (sid, limit),
+                        )
+                    count += cur.rowcount
+                    if cur.rowcount < limit:
+                        break
+                    time.sleep(0.05)
+            if len(page) < limit:
+                break
+            after = page[-1][0]
         counts[table] = count
     return counts
 
@@ -214,14 +224,14 @@ def prune_deleted_run_payloads(conn: sqlite3.Connection, *, batch_size: int = 20
     columns = {r[1] for r in conn.execute("PRAGMA table_info(session_runs)")}
     if not set(RUN_PAYLOAD_COLUMNS) <= columns:
         return 0
-    inactive = inactive_session_predicate(conn, "s.id")
+    inactive = inactive_session_predicate(conn, "s.id", bulk=True)
     count = 0
     while True:
         with conn:
             cur = conn.execute(
                 "UPDATE session_runs SET input_json=NULL, output_json=NULL, metrics_json=NULL, "
                 "legacy_raw_json=NULL, raw_envelope_json='{}' WHERE rowid IN ("
-                "SELECT r.rowid FROM session_runs r JOIN sessions_v2 s ON s.id=r.session_id "
+                "SELECT r.rowid FROM sessions_v2 s CROSS JOIN session_runs r ON s.id=r.session_id "
                 "WHERE s.deleted_at_ms IS NOT NULL "
                 "AND NOT EXISTS (SELECT 1 FROM sessions l WHERE l.session_id=s.id) "
                 f"AND {inactive} "
@@ -278,17 +288,26 @@ def prune_consumed_outbox_deletes(conn: sqlite3.Connection, *, batch_size: int =
         time.sleep(pause)
 
 
-def inactive_session_predicate(conn: sqlite3.Connection, session_column: str = "sessions.session_id") -> str:
+def inactive_session_predicate(conn: sqlite3.Connection, session_column: str = "sessions.session_id",
+                               *, bulk: bool = False) -> str:
     """Never delete or trim transcripts still owned by durable in-flight work."""
     predicates = []
     for table in ("task_runs", "workflow_runs", "event_deliveries", "session_runs"):
         columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if {"session_id", "status"} <= columns:
-            predicates.append(
-                f"NOT EXISTS (SELECT 1 FROM {table} active "
-                f"WHERE active.session_id={session_column} AND active.status IN "
-                "('running','cancelling','pending','queued','received'))"
-            )
+            busy = "active.status IN ('running','cancelling','pending','queued','received')"
+            if bulk:
+                # Evaluate the indexed set once per statement, not once per
+                # historical tombstone. Never let a NULL poison NOT IN.
+                predicates.append(
+                    f"{session_column} NOT IN (SELECT active.session_id FROM {table} active "
+                    f"WHERE active.session_id IS NOT NULL AND {busy})"
+                )
+            else:
+                predicates.append(
+                    f"NOT EXISTS (SELECT 1 FROM {table} active "
+                    f"WHERE active.session_id={session_column} AND {busy})"
+                )
     return " AND ".join(predicates) or "1=1"
 
 
@@ -410,13 +429,13 @@ def prune_deleted_domain_events(conn: sqlite3.Connection, *, days: int, hours: i
     now = int(time.time() * 1000) if now_ms is None else int(now_ms)
     cutoff_ms = now - (int(hours) * 3_600_000 if hours >= 0 else int(days) * 86_400_000)
     types = ",".join("?" for _ in PRUNABLE_EVENT_TYPES)
-    inactive = inactive_session_predicate(conn, "s.id")
+    inactive = inactive_session_predicate(conn, "s.id", bulk=True)
     count = 0
     while True:
         with conn:
             cur = conn.execute(
                 "DELETE FROM domain_events WHERE sequence IN ("
-                "SELECT e.sequence FROM sessions_v2 s JOIN domain_events e "
+                "SELECT e.sequence FROM sessions_v2 s CROSS JOIN domain_events e "
                 "ON e.tenant_id=s.tenant_id AND e.session_id=s.id "
                 "WHERE s.deleted_at_ms IS NOT NULL AND s.deleted_at_ms < ? "
                 "AND NOT EXISTS (SELECT 1 FROM sessions l WHERE l.session_id=s.id) "
@@ -479,6 +498,121 @@ def reclaim_free_pages(conn: sqlite3.Connection, db_path: str, *, step_pages: in
     return out
 
 
+def _trimmed_runs(raw: str, run_log: bool, threshold: int, max_runs: int, max_bytes: int) -> str | None:
+    """Apply the count and size limits, always preserving the newest run."""
+    try:
+        runs = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(runs, list) or len(runs) < 2:
+        return None
+    if len(raw) > threshold:
+        # json.dumps(list) joins elements with ", " and adds two brackets.
+        # Stop at the first overflowing suffix instead of re-encoding the
+        # entire list once per dropped run.
+        recent = runs[-max_runs:] if len(runs) > max_runs else runs
+        size = 2
+        keep = 0
+        for run in reversed(recent):
+            size += len(json.dumps(run)) + (2 if keep else 0)
+            if keep and size > max_bytes:
+                break
+            keep += 1
+            if size >= max_bytes:
+                break
+        if keep and keep < len(runs):
+            runs = runs[-keep:]
+            result = json.dumps(runs)
+            if run_log and len(result) > 500_000 and keep > 1:
+                return json.dumps(runs[-1:])
+            return result
+    if run_log and len(raw) > 500_000:
+        return json.dumps(runs[-1:])
+    return None
+
+
+def _trim_transcripts(conn: sqlite3.Connection, inactive: str, threshold: int,
+                      max_runs: int, max_bytes: int) -> int:
+    """Use the indexed legacy change journal where present, never timestamps.
+
+    Only cache completed checks. A concurrent write advances seq even on a
+    same-second edit. Saving the old seq is conservative, including after a
+    successful trim. Old stores without the journal stream the full key set.
+    """
+    journal = conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='sessions' "
+        "AND name IN ('trg_legacy_sessions_insert_journal', 'trg_legacy_sessions_update_journal', "
+        "'trg_legacy_sessions_delete_journal')"
+    ).fetchone()[0] == 3
+    if journal:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(legacy_session_changes)")}
+        if not {"session_id", "seq"} <= columns:
+            raise sqlite3.OperationalError("retention requires the installed change journal")
+        with conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS retention_transcript_checks ("
+                "session_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, policy TEXT NOT NULL) WITHOUT ROWID"
+            )
+        while True:
+            orphaned = conn.execute(
+                "SELECT session_id FROM retention_transcript_checks c WHERE NOT EXISTS "
+                "(SELECT 1 FROM sessions WHERE session_id=c.session_id) LIMIT 128"
+            ).fetchall()
+            if not orphaned:
+                break
+            with conn:
+                conn.executemany("DELETE FROM retention_transcript_checks WHERE session_id=?", orphaned)
+    # Dropping and reinstalling the bridge can leave a gap in seq. Any schema
+    # change invalidates the checks, even if the trigger names match again.
+    schema = conn.execute("PRAGMA main.schema_version").fetchone()[0]
+    policy = f"1:{schema}:{threshold}:{max_runs}:{max_bytes}"
+    revision = ("(SELECT max(seq) FROM legacy_session_changes j WHERE j.session_id=s.session_id)"
+                if journal else "NULL")
+    unchanged = ("AND NOT EXISTS (SELECT 1 FROM retention_transcript_checks c "
+                 f"WHERE c.session_id=s.session_id AND c.policy=? AND c.seq={revision}) "
+                 if journal else "")
+    trimmed = 0
+    after = None
+    while True:
+        params = [after] if after is not None else []
+        if journal:
+            params.append(policy)
+        page = conn.execute(
+            f"SELECT s.session_id, {revision} FROM sessions s WHERE s.session_id IS NOT NULL "
+            + ("AND s.session_id>? " if after is not None else "")
+            + unchanged + "ORDER BY s.session_id LIMIT 128", params,
+        ).fetchall()
+        checked = []
+        for sid, seq in page:
+            row = conn.execute(
+                "SELECT (session_id LIKE 'scheduler:%' OR session_id LIKE 'automation:%'), "
+                f"runs FROM sessions WHERE session_id=? AND {inactive}", (sid,),
+            ).fetchone()
+            if row is None:
+                continue
+            run_log, raw = row
+            if isinstance(raw, (str, bytes)) and (len(raw) > threshold or (run_log and len(raw) > 500_000)):
+                new = _trimmed_runs(raw, run_log, threshold, max_runs, max_bytes)
+                if new is not None:
+                    with conn:
+                        cur = conn.execute(
+                            f"UPDATE sessions SET runs=? WHERE session_id=? AND runs=? AND {inactive}",
+                            (new, sid, raw),
+                        )
+                    trimmed += cur.rowcount
+                    continue
+            if seq is not None:
+                checked.append((sid, seq, policy))
+        if checked:
+            with conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO retention_transcript_checks VALUES (?,?,?)", checked,
+                )
+        if len(page) < 128:
+            return trimmed
+        after = page[-1][0]
+
+
 def prune(db_path: str, days: int, max_runs: int, trim_threshold: int,
           max_bytes: int = DEFAULTS["max_bytes"], *, vacuum: bool = False,
           settings: dict | None = None) -> tuple[int, int]:
@@ -521,50 +655,7 @@ def prune(db_path: str, days: int, max_runs: int, trim_threshold: int,
             if batch == 0:
                 break
 
-        # 2) trim over-long transcripts — by COUNT first, then by SIZE.
-        #
-        # Counting runs alone leaves the worst offenders untouched: a session of 3
-        # runs is under any sane `max_runs`, and if each run is a 60k-token tool
-        # result it is still a quarter-million-token transcript. Those sessions
-        # cannot recover on their own either — once the history passes the model's
-        # window, the fold that would shrink it is itself too big to send, so every
-        # later turn fails the same way. Measured on one production agent: 28 sessions past 150k
-        # tokens, the largest at 553k across 16 runs, all of them below max_runs.
-        #
-        # `max_bytes` is a separate knob from `trim_threshold` on purpose: the
-        # threshold decides WHICH sessions to look at, and is routinely set low to
-        # cast a wide net. Reusing it as the target too would mean a low threshold
-        # silently trimmed every matched session down to a single run.
-        # The newest run is never dropped — it is the turn the session is mid-way
-        # through.
-        cur.execute(f"SELECT session_id FROM sessions WHERE length(runs) > ? AND {inactive}", (trim_threshold,))
-        ids = [row[0] for row in cur.fetchall()]
-        trimmed = 0
-        for sid in ids:
-            cur.execute("SELECT runs FROM sessions WHERE session_id=?", (sid,))
-            row = cur.fetchone()
-            if row is None:
-                continue
-            raw = row[0]
-            try:
-                runs = json.loads(raw)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(runs, list) or not runs:
-                continue
-            kept = runs[-max_runs:] if len(runs) > max_runs else list(runs)
-            while len(kept) > 1 and len(json.dumps(kept)) > max_bytes:
-                kept.pop(0)
-            if len(kept) == len(runs):
-                continue
-            cur.execute(
-                f"UPDATE sessions SET runs=? WHERE session_id=? AND runs=? AND {inactive}",
-                (json.dumps(kept), sid, raw),
-            )
-            conn.commit()
-            trimmed += 1
-
-        # 2b) scheduled-run and automation run-logs. Only `scheduler:*` and
+        # 2) scheduled-run and automation run-logs. Only `scheduler:*` and
         # `automation:*` rows: on OpenAgent 1.1 interactive conversations also carry
         # a legacy row with session_type='agent', and deleting it tombstones the
         # conversation itself, so they are governed by step 1 (`days`) alone. A
@@ -585,23 +676,9 @@ def prune(db_path: str, days: int, max_runs: int, trim_threshold: int,
             deleted += b
             if b == 0:
                 break
-        cur.execute(
-            f"SELECT session_id, runs FROM sessions WHERE {run_log} "
-            f"AND length(coalesce(runs,'')) > 500000 AND {inactive}"
-        )
-        for sid, raw in cur.fetchall():
-            try:
-                runs = json.loads(raw)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(runs, list) or len(runs) <= 1:
-                continue
-            cur.execute(
-                f"UPDATE sessions SET runs=? WHERE session_id=? AND runs=? AND {inactive}",
-                (json.dumps(runs[-1:]), sid, raw),
-            )
-            conn.commit()
-            trimmed += 1
+        # 3) Recheck changes after both age policies, including on idle sessions
+        # that were previously protected by a running task.
+        trimmed = _trim_transcripts(conn, inactive, trim_threshold, max_runs, max_bytes)
 
         reclaimed = prune_deleted_payloads(conn)
         stripped = prune_deleted_run_payloads(conn)
