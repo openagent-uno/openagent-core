@@ -39,8 +39,11 @@ from openagent_core.configuration import runtime_environment
 import logging
 import os
 import re
+from collections import Counter, OrderedDict
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable
+from time import monotonic
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterator
 
 from openagent_core.core import tool_trace, vault_recall
 from openagent_core.core.budget_guard import BudgetGuard
@@ -778,6 +781,42 @@ async def _arun_runtime_stream(
 from openagent_core.models.resource_lifecycle import ProviderResources, _provider_call
 
 
+# Each entry can own a runner, database pool and SDK clients. The inner
+# NativeProvider cache limit does not bound the number of providers here.
+_MAX_IDLE_SESSIONS = 32
+_IDLE_SESSION_SECONDS = 300
+
+
+class _SessionWindow:
+    """Only completed calls enter the eviction order, including streamed calls."""
+
+    def __init__(self):
+        self.active: Counter[str] = Counter()
+        self.idle: OrderedDict[str, float] = OrderedDict()
+
+    def begin(self, sid: str) -> None:
+        self.idle.pop(sid, None)
+        self.active[sid] += 1
+
+    def finish(self, sid: str) -> str | None:
+        self.active[sid] -= 1
+        if self.active[sid]:
+            return None
+        del self.active[sid]
+        self.idle[sid] = monotonic()
+        if len(self.idle) > _MAX_IDLE_SESSIONS:
+            return self.idle.popitem(last=False)[0]
+        return None
+
+    def expired(self) -> Iterator[str]:
+        cutoff = monotonic() - _IDLE_SESSION_SECONDS
+        for sid in tuple(self.idle):
+            # A turn can start or finish while the preceding close awaits.
+            last = self.idle.get(sid)
+            if last is not None and last <= cutoff:
+                yield sid
+
+
 class TeamRouterProvider(ProviderResources, BaseModel):
     """BaseModel facade over a runtime ``Team(mode=coordinate)`` per session.
 
@@ -812,6 +851,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         video_frame_extractor: FfmpegVideoFrameExtractor | None = None,
     ):
         self._initialize_resources()
+        self._sessions = _SessionWindow()
         self._entry_runtime_id = entry_runtime_id
         self._providers_config = providers_config if providers_config is not None else []
         self._db: Any = None
@@ -906,7 +946,15 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         if not session_id:
             return
         if handle and handle.strip():
+            # A host can supply a handle before a turn reaches this router.
+            self._session_handles.pop(session_id, None)
             self._session_handles[session_id] = handle.strip()
+            if len(self._session_handles) > _MAX_IDLE_SESSIONS:
+                # Active handles are outside the budget. In particular, the new
+                # caller may be the only idle entry before its stream starts.
+                idle = [sid for sid in self._session_handles if sid not in self._sessions.active]
+                for sid in idle[:-_MAX_IDLE_SESSIONS]:
+                    self._session_handles.pop(sid)
         else:
             self._session_handles.pop(session_id, None)
 
@@ -924,6 +972,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         """
         self._retired_runtimes.extend(self._session_runtime.values())
         self._session_runtime.clear()
+        self._sessions.idle.clear()
         self._session_system_key.clear()
         self._session_media_key.clear()
         self._session_runtime_entry.clear()
@@ -1267,6 +1316,31 @@ class TeamRouterProvider(ProviderResources, BaseModel):
 
     # ── lifecycle ────────────────────────────────────────────────────
 
+    @asynccontextmanager
+    async def _call_scope(self, session_id=None):
+        sid = session_id or "default"
+        async with super()._call_scope():
+            self._sessions.begin(sid)
+            try:
+                yield
+            finally:
+                evicted = self._sessions.finish(sid)
+                if evicted is not None:
+                    await self._evict_idle(evicted)
+
+    async def _evict_idle(self, sid: str) -> None:
+        # Recheck after each await in cleanup_idle. An unrelated session can
+        # still be streaming indefinitely, so waiting for global quiescence
+        # here would just move the leak into the retirement queue.
+        if sid in self._sessions.active:
+            return
+        runtime = self._detach_session_state(sid)
+        if runtime is not None:
+            try:
+                await self._close_runtimes([runtime])
+            except Exception as exc:
+                logger.warning("Idle model cleanup failed (%s)", type(exc).__name__)
+
     async def invalidate_session_context(self, session_id: str) -> None:
         if not session_id:
             raise ValueError("session_id is required")
@@ -1289,15 +1363,20 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         await _forget_persisted_runtime_session(db_path, session_id)
 
     def _drop_session_state(self, session_id: str) -> None:
+        runtime = self._detach_session_state(session_id)
+        if runtime is not None:
+            self._retire_runtime(runtime)
+
+    def _detach_session_state(self, session_id: str) -> Any:
         """Remove every per-session entry for ``session_id``. Without
         this, ``_session_member_map`` / ``_last_delegation_by_session``
         keep stale references after close/forget and slowly leak memory.
         """
         if not session_id:
             return
+        self._sessions.idle.pop(session_id, None)
+        self._session_handles.pop(session_id, None)
         runtime = self._session_runtime.pop(session_id, None)
-        if runtime is not None:
-            self._retire_runtime(runtime)
         self._session_system_key.pop(session_id, None)
         self._session_media_key.pop(session_id, None)
         self._session_runtime_entry.pop(session_id, None)
@@ -1305,6 +1384,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         self._last_delegation_by_session.pop(session_id, None)
         self._account_models_by_session.pop(session_id, None)
         self._clear_run_id(session_id)
+        return runtime
 
     async def request_cancel(self, session_id: str) -> bool:
         # Cooperative cancel so the runner persists the interrupted run. The
@@ -1325,12 +1405,18 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         return False
 
     async def cleanup_idle(self) -> None:
-        await self._fan_out_runtimes("cleanup_idle")
+        if self._closing:
+            return
+        async with super()._call_scope():
+            for sid in self._sessions.expired():
+                await self._evict_idle(sid)
+            await self._fan_out_runtimes("cleanup_idle")
 
     async def shutdown(self) -> None:
         self._closing = True
         await self._idle.wait()
         self._invalidate_session_cache()
+        self._session_handles.clear()
         await self._release_retired()
 
     async def _fan_out_runtimes(self, method_name: str) -> None:
@@ -1775,7 +1861,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
                     parameters = {}
                 final_kwargs = ({"on_final_answer": on_final_answer}
                                 if "on_final_answer" in parameters else {})
-                async for delta in runtime.stream(
+                async with aclosing(runtime.stream(
                     messages,
                     system=system,
                     tools=tools,
@@ -1784,8 +1870,9 @@ class TeamRouterProvider(ProviderResources, BaseModel):
                     model_override=model_override,
                     files=files, images=images, audio=audio, videos=videos,
                     **final_kwargs,
-                ):
-                    yield delta
+                )) as stream:
+                    async for delta in stream:
+                        yield delta
                 return
 
             # Runtime Team streaming. Clear the previous turn's delegation memo
@@ -1804,7 +1891,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
                     await on_final_answer(answer)
 
             try:
-                async for delta in _arun_runtime_stream(
+                async with aclosing(_arun_runtime_stream(
                     runtime,
                     prompt=_last_user_prompt(messages),
                     session_id=sid,
@@ -1815,8 +1902,9 @@ class TeamRouterProvider(ProviderResources, BaseModel):
                     on_delegate=lambda mid: self._record_delegation(sid, mid),
                     on_run_id=lambda rid: self._track_run_id(sid, rid),
                     files=files, images=images, audio=audio, videos=videos,
-                ):
-                    yield delta
+                )) as stream:
+                    async for delta in stream:
+                        yield delta
             finally:
                 self._clear_run_id(sid)
         except BaseException as exc:
@@ -1950,6 +2038,7 @@ class ModelDispatcher(BaseModel):
         # Per-session memo of the last entry model we routed to — used
         # by ``effective_model_id`` so the chat UI's model badge always
         # has something to render.
+        self._sessions = _SessionWindow()
         self._last_pick_by_session: dict[str, str] = {}
         self._last_provider_by_session: dict[str, BaseModel] = {}
 
@@ -2208,6 +2297,8 @@ class ModelDispatcher(BaseModel):
                 fn(session_id, handle)
 
     async def cleanup_idle(self) -> None:
+        for key in self._sessions.expired():
+            self._drop_route(key)
         await self._fan_out_async("cleanup_idle")
 
     async def shutdown(self) -> None:
@@ -2215,12 +2306,30 @@ class ModelDispatcher(BaseModel):
         for provider in self._retired_providers:
             await provider.shutdown()
         self._retired_providers.clear()
+        self._sessions.idle.clear()
+        self._last_pick_by_session.clear()
+        self._last_provider_by_session.clear()
+
+    def _drop_route(self, key: str) -> None:
+        self._sessions.idle.pop(key, None)
+        self._last_pick_by_session.pop(key, None)
+        self._last_provider_by_session.pop(key, None)
+
+    @asynccontextmanager
+    async def _call_scope(self, session_id=None):
+        key = session_id or "__default__"
+        self._sessions.begin(key)
+        try:
+            yield
+        finally:
+            evicted = self._sessions.finish(key)
+            if evicted is not None:
+                self._drop_route(evicted)
 
     async def close_session(self, session_id: str) -> None:
         if not session_id:
             return
-        self._last_pick_by_session.pop(session_id, None)
-        self._last_provider_by_session.pop(session_id, None)
+        self._drop_route(session_id)
         await self._fan_out_async("close_session", session_id)
 
     async def invalidate_session_context(self, session_id: str) -> None:
@@ -2234,13 +2343,12 @@ class ModelDispatcher(BaseModel):
             if id(provider) not in seen:
                 seen.add(id(provider))
                 await provider.invalidate_session_context(session_id)
-        self._last_pick_by_session.pop(session_id, None)
+        self._drop_route(session_id)
 
     async def forget_session(self, session_id: str) -> None:
         if not session_id:
             return
-        self._last_pick_by_session.pop(session_id, None)
-        self._last_provider_by_session.pop(session_id, None)
+        self._drop_route(session_id)
         if self._db is not None:
             # delete_sdk_session is kept callable for back-compat with
             # gateway/clear code; the runtime-side persistence no longer
@@ -2552,6 +2660,7 @@ class ModelDispatcher(BaseModel):
 
     # ── turn ──────────────────────────────────────────────────────────
 
+    @_provider_call
     async def generate(
         self,
         messages: list[dict[str, Any]],
@@ -2662,6 +2771,7 @@ class ModelDispatcher(BaseModel):
             "full child session via the Agent, not a system-less provider call."
         )
 
+    @_provider_call
     async def stream(
         self,
         messages: list[dict[str, Any]],
@@ -2727,10 +2837,11 @@ class ModelDispatcher(BaseModel):
         provider = self._get_team_provider(runtime_id, automatic=decision.reason != "session_pin")
         if session_id:
             self._last_provider_by_session[session_id] = provider
-        async for chunk in provider.stream(
+        async with aclosing(provider.stream(
             messages, system=system, tools=tools,
             on_status=on_status, session_id=session_id,
             files=files, images=images, audio=audio, videos=videos,
             on_final_answer=on_final_answer,
-        ):
-            yield chunk
+        )) as stream:
+            async for chunk in stream:
+                yield chunk
