@@ -1,5 +1,8 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 10](releases/v1.2.0-beta.10.md) packages the verified
+file-only final answer change with digest-pinned qualification services.
+
 [Core 1.2.0 beta 9 candidate](releases/v1.2.0-beta.9.md) accepts a verified
 attachment as the complete final answer in strict mode.
 

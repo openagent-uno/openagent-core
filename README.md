@@ -1,8 +1,8 @@
 <!-- Concrete host labels in this historical record are anonymized; original bytes and hashes are retained in the protected operator audit. -->
 # OpenAgent core
 
-[Core 1.2.0 beta 8](docs/releases/v1.2.0-beta.8.md) includes optional logical
-instances, scoped document retrieval and authorized replay.
+[Core 1.2.0 beta 10](docs/releases/v1.2.0-beta.10.md) supports verified file-only
+final answers and pins the release qualification images.
 
 Read [agnostic architecture](docs/AGNOSTICISM.md), [components](docs/COMPONENTS.md)
 and [usage](docs/USAGE.md) before integration or development.
