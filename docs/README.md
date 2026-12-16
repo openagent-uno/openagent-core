@@ -1,5 +1,6 @@
 # OpenAgent core documentation
 
+- [Core beta 144 compatibility refresh for session lock lifetimes](releases/chat-catalog-core-2026-12-16.1.md).
 - [Core beta 144 compatibility update for bounded session resources and search](releases/chat-catalog-core-2026-12-16.md).
 
 ## Architecture and use

@@ -1147,7 +1147,10 @@ class Agent:
         if response is None or not response.model:
             self._last_response_meta.pop(key, None)
             return
+        self._last_response_meta.pop(key, None)
         self._last_response_meta[key] = {"model": response.model}
+        if len(self._last_response_meta) > 128:
+            self._last_response_meta.pop(next(iter(self._last_response_meta)))
 
     def last_response_meta(self, session_id: str | None) -> dict[str, Any]:
         return dict(self._last_response_meta.get(self._response_meta_key(session_id), {}))

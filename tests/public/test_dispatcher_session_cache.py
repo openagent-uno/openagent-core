@@ -270,3 +270,20 @@ async def test_many_active_streams_keep_their_handles_and_the_next_caller(monkey
         release.set()
         await asyncio.gather(*tasks, return_exceptions=True)
         await model.shutdown()
+
+
+def test_response_metadata_keeps_latest_completed_sessions():
+    from openagent_core.engine import Agent
+
+    agent = Agent()
+    for index in range(128):
+        agent._store_response_meta(str(index), ModelResponse(content="", model="first"))
+    agent._store_response_meta("0", ModelResponse(content="", model="latest"))
+    agent._store_response_meta("128", ModelResponse(content="", model="next"))
+
+    assert len(agent._last_response_meta) == 128
+    assert agent.last_response_meta("0") == {"model": "latest"}
+    assert agent.last_response_meta("1") == {}
+    assert agent.last_response_meta("128") == {"model": "next"}
+    agent._store_response_meta("128", None)
+    assert agent.last_response_meta("128") == {}

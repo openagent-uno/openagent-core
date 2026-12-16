@@ -248,3 +248,17 @@ most output in the run's per-model usage (`metrics.details.model`). The model
 the run started with keeps the provider label the envelope gives it. History,
 the rebuilt journal and the live view use the same rule
 (`memory.operational.repository.answering_model`).
+
+### Short-lived session locks
+
+Compaction and bound event delivery share a lock implementation. Their
+lock pools remain separate. Compaction uses the current runtime's registry,
+and event delivery keys include the event loop. An owner keeps the lock
+alive until release. Queued callers retain the same mutex during handoff,
+even if the first waiter is cancelled. Once the last reference is gone,
+the pool forgets the ID. Background compaction and event delivery therefore
+need no subsequent foreground turn to release an idle lock.
+
+The agent keeps an in-memory model label for the last 128 sessions with
+a response. A later answer refreshes that session's position. Older labels
+are still available through the run history stored in SQLite.

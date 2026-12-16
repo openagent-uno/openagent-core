@@ -1242,16 +1242,17 @@ async def t_mark_turn_done_prunes_lock(_ctx: TestContext) -> None:
     sid = "proactive-prune"
     # A turn registers (creating the lock on first acquire, which the turn loop
     # does; here we materialise it explicitly) then completes.
-    _ = compaction.session_lock(sid)
+    import weakref
+    lock = compaction.session_lock(sid)
+    reference = weakref.ref(lock)
     compaction.mark_turn_active(sid)
     assert compaction._ACTIVE_TURNS.get(sid) == 1
-    assert sid in compaction._SESSION_LOCKS
+    assert lock is compaction.session_lock(sid)
 
     compaction.mark_turn_done(sid)
-    # Count balanced back to nothing and the idle lock dropped so the map
-    # stays bounded across many short-lived sessions.
     assert sid not in compaction._ACTIVE_TURNS
-    assert sid not in compaction._SESSION_LOCKS
+    del lock
+    assert reference() is None
 
 
 @test("compaction", "proactive: background pass acquires and releases the model slot")

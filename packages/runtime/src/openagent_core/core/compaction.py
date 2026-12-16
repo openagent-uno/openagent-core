@@ -60,7 +60,8 @@ What compaction is NOT:
 
 from __future__ import annotations
 from openagent_core.configuration import runtime_environment
-from openagent_core.instance_state import InstanceMapping, InstanceSet
+from openagent_core.instance_state import InstanceMapping, InstanceSet, registry
+from openagent_core.core.session_locks import SessionLocks
 
 import asyncio
 import json
@@ -2031,10 +2032,6 @@ async def compact(
 # and no two compactions for one session run at once — while different sessions
 # still compact fully in parallel.
 
-# Per-session mutex. Created on first use; opportunistically dropped by
-# ``mark_turn_done`` when a session goes fully idle so the map stays bounded
-# across the many short-lived (support-thread) sessions a long-running bot sees.
-_SESSION_LOCKS = InstanceMapping("compaction._SESSION_LOCKS")
 # In-progress turn count per session (a count, not a flag, so overlapping turns
 # on one session — should they ever happen — still bracket correctly).
 _ACTIVE_TURNS = InstanceMapping("compaction._ACTIVE_TURNS")
@@ -2059,11 +2056,11 @@ def session_lock(session_id: str) -> asyncio.Lock:
     should_compact→compact span in the same lock. That shared mutex is what
     serialises a turn's history I/O against a background rewrite (invariant #1).
     """
-    lock = _SESSION_LOCKS.get(session_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _SESSION_LOCKS[session_id] = lock
-    return lock
+    state = registry("compaction._SESSION_LOCKS")
+    locks = state.get("locks")
+    if locks is None:
+        locks = state["locks"] = SessionLocks()
+    return locks.get(session_id)
 
 
 def mark_turn_active(session_id: str) -> None:
@@ -2077,27 +2074,12 @@ def mark_turn_active(session_id: str) -> None:
 
 
 def mark_turn_done(session_id: str) -> None:
-    """Balance a prior :func:`mark_turn_active`. Clamps at 0.
-
-    When the session goes fully idle (no active turn, no queued/running
-    background pass, lock free) this also drops the per-session lock so
-    ``_SESSION_LOCKS`` stays bounded. That prune is safe because it runs
-    synchronously — there is no ``await`` between the checks and the ``pop``,
-    so no coroutine can be mid-acquire — and because every acquirer funnels
-    through ``session_lock`` (get-or-create), the next user of this session
-    simply mints a fresh lock. No two live locks for one session can coexist,
-    since at prune time nobody holds or is waiting on the old one.
-    """
+    """Balance a prior turn registration independently of lock lifetime."""
     n = _ACTIVE_TURNS.get(session_id, 0) - 1
     if n > 0:
         _ACTIVE_TURNS[session_id] = n
         return
     _ACTIVE_TURNS.pop(session_id, None)
-    if session_id in _INFLIGHT_SESSIONS:
-        return
-    lock = _SESSION_LOCKS.get(session_id)
-    if lock is not None and not lock.locked():
-        _SESSION_LOCKS.pop(session_id, None)
 
 
 def _turn_active(session_id: str) -> bool:
@@ -2368,4 +2350,5 @@ async def close_runtime_tasks() -> None:
     if tasks:
         await asyncio.gather(*tasks,return_exceptions=True)
     _INFLIGHT_TASKS.clear();_INFLIGHT_SESSIONS.clear();_BACKGROUND_TASKS.clear()
-    _SESSION_LOCKS.clear();_ACTIVE_TURNS.clear()
+    registry("compaction._SESSION_LOCKS").clear()
+    _ACTIVE_TURNS.clear()
