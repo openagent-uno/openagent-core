@@ -80,14 +80,40 @@ def display_text(parts):
 def for_reader(parts, policy):
     """An existing message may be opened on a less capable destination."""
     for part in parts:
+        if not isinstance(part, Mapping) or not isinstance(part.get("kind"), str):
+            continue
         if part["kind"] == "ui_view" and not policy.permits("ui_view"):
             continue
         if part["kind"] == "ui_block":
-            safe = validate_block(part["block"], policy)
-            yield ({"kind": "ui_block", "block": safe} if safe else
-                   {"kind": "text", "text": part["block"]["fallback"]})
-        elif part["kind"] != "attachment" or policy.permits(part["attachment"].get("type", "file")):
+            block = part.get("block")
+            safe = validate_block(block, policy)
+            if safe:
+                yield {"kind": "ui_block", "block": safe}
+            elif isinstance(block, Mapping) and _fallback(block.get("fallback")):
+                yield {"kind": "text", "text": block["fallback"]}
+        elif part["kind"] != "attachment" or _visible_attachment(part.get("attachment"), policy):
             yield part
+
+
+def _visible_attachment(ref, policy):
+    return (isinstance(ref, Mapping) and isinstance(ref.get("type", "file"), str)
+            and policy.permits(ref.get("type", "file")))
+
+
+def replay_for_reader(frame, policy):
+    """Project both the terminal stream envelope and its selected answer."""
+    def project(message):
+        result = dict(message)
+        if isinstance(message.get("parts"), (tuple, list)):
+            result["parts"] = list(for_reader(message["parts"], policy))
+        if isinstance(message.get("attachments"), (tuple, list)):
+            result["attachments"] = [ref for ref in message["attachments"] if _visible_attachment(ref, policy)]
+        return result
+
+    result = project(frame)
+    if isinstance(frame.get("final_answer"), Mapping):
+        result["final_answer"] = project(frame["final_answer"])
+    return result
 
 
 def response_instructions(policy: ResponsePolicy = ResponsePolicy()) -> str:

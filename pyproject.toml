@@ -34,9 +34,11 @@ namespaces = false
 openagent_core = ["subscriptions/NOTICE.txt", "prompts/*.json", "memory/operational/sql/*.sql"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/public"]
+testpaths = ["tests/public", "packages/instances/tests"]
 pythonpath = [
   "packages/runtime/src",
+  "packages/instances/src",
+  "packages/artifacts-sql/src",
   "packages/storage-sqlite/src",
   "packages/storage-postgres/src",
   "packages/storage-mongodb/src",

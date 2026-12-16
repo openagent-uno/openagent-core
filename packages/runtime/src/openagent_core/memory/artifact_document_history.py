@@ -178,15 +178,18 @@ async def replay_events(runtime, context, record, rows):
 
 
 async def replay_output(runtime, context, record, frame):
-    """Withhold revoked CAS references while preserving the run's own text and UI."""
+    """Apply current destination policy on every store, then check local CAS visibility."""
     from collections.abc import Mapping
     from pathlib import Path
     from ..artifacts import canonical_artifact_id
     from ..workspace_administration import SessionInspection
     from .artifacts import _connection
 
+    from ..responses import ResponsePolicy, replay_for_reader
+
     if not isinstance(frame, Mapping):
         return frame
+    frame = replay_for_reader(frame, ResponsePolicy.for_turn(context))
     db = getattr(getattr(runtime.services.executor, "agent", None), "memory_db", None)
     path = getattr(runtime.services.store, "path", None)
     if not path or not getattr(db, "db_path", None) or Path(path).resolve() != Path(db.db_path).resolve():

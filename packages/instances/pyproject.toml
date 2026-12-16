@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openagent-instances"
+version = "0.1.0"
+description = "Bounded logical runtime composition for OpenAgent hosts"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["openagent-core>=1.1.0b171,<2", "mcp>=1.27,<2", "httpx>=0.27,<1"]
+postgres = ["openagent-instances[mcp]==0.1.0", "SQLAlchemy[asyncio]>=2,<3", "cryptography>=42", "aiohttp>=3.9,<4"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/openagent_instances"]

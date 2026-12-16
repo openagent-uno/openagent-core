@@ -390,12 +390,17 @@ class PoolCatalogBinding:
         # Persisted MCP metadata cannot label its own registration as mutable.
         self.user_sources = frozenset(user_sources)
         self.sources: dict[str, PoolCapabilitySource] = {}
+        self._withdrawn: set[str] = set()
 
     def set_user_sources(self, names) -> None:
         """Apply a trusted ownership update and invalidate affected handles."""
         current = frozenset(names)
         if current and not self.catalog.allow_dynamic:
             raise PermissionError("This host has a fixed capability catalog")
+        # A queued start or reconnect can replace a toolkit during withdrawal.
+        # Never infer managed ownership until this name has actually detached.
+        self._withdrawn.update(self.user_sources - current)
+        self._withdrawn.difference_update(current)
         for name in self.user_sources.symmetric_difference(current):
             if name in self.sources:
                 self.catalog.revoke_registration(name, self.graph_generation)
@@ -406,6 +411,9 @@ class PoolCatalogBinding:
         current = {name: toolkit for name, toolkit in self.pool._toolkit_by_name.items()
                    if name != "tool-search"}
         current.update({name: None for name in getattr(self.pool, "_startup_pending", {}) if name not in current})
+        self._withdrawn.intersection_update(current)
+        for name in self._withdrawn:
+            del current[name]
         for name, source in tuple(self.sources.items()):
             if (name not in current or current[name] is not source.toolkit or source.media is not self.pool.media_executor(name)):
                 self.catalog.revoke_registration(name, self.graph_generation)

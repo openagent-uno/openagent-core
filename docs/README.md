@@ -1,5 +1,9 @@
 # OpenAgent core documentation
 
+[Logical runtime instances](../packages/instances/README.md) covers bounded
+runtime composition, shared schedulers and private external tool registries.
+See the [local isolation checks](instance-qualification.md).
+
 [Private SQL session files](../packages/artifacts-sql/README.md) adds bounded transactional storage for verified output attachments on Core 1.2.0b4.
 [Core 1.2.0 beta 4 candidate](releases/v1.2.0-beta.4.md) reauthorizes the
 exact read before source credit enters final answers and durable replay.

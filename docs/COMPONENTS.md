@@ -16,6 +16,14 @@ These are independent versioned repositories, not interchangeable source trees.
 An embedded host imports Core directly; a remote client uses the host's public
 gateway. Installing the standalone product is a third, separate choice.
 
+## Runtime composition
+
+[openagent-instances](../packages/instances/README.md) is an optional,
+independently built Core package. The host decides which requests use the
+same state and which modules to mount. The pool bounds active resources and
+routes claimed jobs. A shared stateless source can instead use the verified
+key directly in a partitioned repository.
+
 ## Kernel and engine are different layers
 
 The **kernel** is in `packages/runtime/src/openagent_core`: `contracts.py`,

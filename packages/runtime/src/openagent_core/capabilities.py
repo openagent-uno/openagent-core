@@ -157,7 +157,7 @@ class _Registration:
     result_provenance: Callable | None = None
     invocation_provenance: Callable | None = None
     privacy_fenced: Mapping[str, bool] | bool = False
-    references: dict[str, tuple[str, ToolDefinition]] = field(default_factory=dict)
+    references: OrderedDict[str, tuple[str, ToolDefinition]] = field(default_factory=OrderedDict)
     partition: str | None = None
     remote_instance: tuple[str, int] | None = None
     network_egress: str | None = None
@@ -176,7 +176,11 @@ class CapabilityCatalog:
     supports_result_attribution_reauthorization = True
 
     def __init__(self, authorizer: Authorizer, *, allow_dynamic: bool = False,
-                 observers: tuple[EffectObserver, ...] = (), network_policy: str = "open") -> None:
+                 observers: tuple[EffectObserver, ...] = (), network_policy: str = "open",
+                 reference_capacity: int = 4096) -> None:
+        if type(reference_capacity) is not int or reference_capacity < 1:
+            raise ValueError("Expected a positive reference capacity")
+        self.reference_capacity = reference_capacity
         if network_policy not in NETWORK_POLICIES:
             raise ValueError("network_policy must be 'open' or 'local'")
         # "open": every registered source may be used. "local": only sources
@@ -445,6 +449,27 @@ class CapabilityCatalog:
                     copy.deepcopy(definition.input_schema), registration.target_label, copy.deepcopy(definition.metadata)))
         return tuple(result)
 
+    def _reference(self, registration, key, definition, *, batch_size=1):
+        # Shared sources may expose different names to every caller. Keep
+        # one complete discovery batch, not the history of all installations.
+        refs = registration.references
+        previous = refs.get(key)
+        if previous and previous[1] == definition:
+            refs.move_to_end(key)
+            reference = previous[0]
+        else:
+            if previous:
+                self._refs.pop(previous[0], None)
+            reference = secrets.token_urlsafe(32)
+            definition = copy.deepcopy(definition)
+            refs[key] = reference, definition
+            refs.move_to_end(key)
+            self._refs[reference] = registration, definition
+        while len(refs) > max(self.reference_capacity, batch_size):
+            _, (expired, _) = refs.popitem(last=False)
+            self._refs.pop(expired, None)
+        return reference
+
     async def discover(self, context: ExecutionContext, *, source_id: str | None = None) -> tuple[ToolDescriptor, ...]:
         """Discover current tools, optionally limiting discovery to one host-selected source."""
         result: list[ToolDescriptor] = []
@@ -457,7 +482,7 @@ class CapabilityCatalog:
             resource = ResourceRef("capability", context.tenant_id, registration.source_id)
             if not await self.authorizer.authorize(context, "tool.discover", resource, audience=context.audience):
                 continue
-            definitions = await registration.source.discover(context)
+            definitions = tuple(await registration.source.discover(context))
             if not self._available(registration, context):
                 continue
             seen: set[str] = set()
@@ -469,16 +494,7 @@ class CapabilityCatalog:
                 if definition.name in seen:
                     raise ValueError("A source returned ambiguous duplicate tool names")
                 seen.add(definition.name)
-                previous = registration.references.get(definition.name)
-                if previous is None or previous[1] != definition:
-                    if previous:
-                        self._refs.pop(previous[0], None)
-                    reference = secrets.token_urlsafe(32)
-                    definition = copy.deepcopy(definition)
-                    registration.references[definition.name] = reference, definition
-                    self._refs[reference] = registration, definition
-                else:
-                    reference = previous[0]
+                reference = self._reference(registration, definition.name, definition, batch_size=len(definitions))
                 if isinstance(context, ExecutionContext):
                     if context_fingerprint is None:
                         context_fingerprint = context.coalescing_key
@@ -601,16 +617,7 @@ class CapabilityCatalog:
         if not tool_visible(definition.metadata, "app"):
             raise PermissionError("This tool is not visible to the originating app")
         reference_key = "app\0" + name
-        previous = registration.references.get(reference_key)
-        if previous is None or previous[1] != definition:
-            if previous:
-                self._refs.pop(previous[0], None)
-            reference = secrets.token_urlsafe(32)
-            definition = copy.deepcopy(definition)
-            registration.references[reference_key] = reference, definition
-            self._refs[reference] = registration, definition
-        else:
-            reference = previous[0]
+        reference = self._reference(registration, reference_key, definition)
         return await self.call_tool(reference, arguments, context, call_id=call_id, surface="app")
 
     async def read_tool_resource(self, tool_ref: str, uri: str, context: ExecutionContext) -> Any:

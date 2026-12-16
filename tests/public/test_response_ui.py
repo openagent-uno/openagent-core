@@ -16,6 +16,19 @@ def fenced(block):
 
 
 class ResponseUITests(unittest.TestCase):
+    def test_replay_projects_outer_frame_and_nested_answer_without_mutating_storage(self):
+        from openagent_core.responses import ResponsePolicy, replay_for_reader
+        media = {"type": "image", "artifact_id": "original"}
+        answer = {"text": "Park", "parts": [{"kind": "ui_block", "block": BLOCK},
+                  {"kind": "attachment", "attachment": media}], "attachments": [media]}
+        done = {"kind": "done", **answer, "final_answer": answer}
+        filtered = replay_for_reader(done, ResponsePolicy(frozenset({"places", "image"})))
+        for message in [filtered, filtered["final_answer"]]:
+            self.assertEqual([{"kind": "text", "text": "Park"}], message["parts"])
+            self.assertEqual([], message["attachments"])
+        self.assertEqual("ui_block", done["final_answer"]["parts"][0]["kind"])
+        self.assertEqual(done, replay_for_reader(done, ResponsePolicy()))
+
     def test_authored_mixed_order(self):
         text = "first[FILE:/original]between[FILE:/original]last"
         answer = project_final_answer({"text": text}, attachment_bindings=[

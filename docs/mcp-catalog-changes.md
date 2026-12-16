@@ -3,6 +3,14 @@
 Adding, editing, enabling, disabling or removing a source (REST or the
 `mcp-manager` tools) updates the registry and the live pool at once:
 
+- **Withdrawal invalidates old references.** If the ownership list changes
+  before the pool detaches a source, a pending start or reconnect cannot
+  promote the retired name to a managed source. Explicit reinstallation
+  receives fresh references.
+- **Discovery has a bounded cache.** A shared catalog retains up to
+  `reference_capacity` recent tool definitions per registration (default
+  4096), or one complete discovery batch when larger. An expired handle
+  requires fresh discovery. Never replay the old invocation automatically.
 - **Reload keeps healthy connections.** `MCPPool.reload()` retains the same
   toolkit and registration when the source specification is unchanged and
   discovery is complete, including when the catalog is empty. Existing tool

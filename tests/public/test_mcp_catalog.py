@@ -553,6 +553,56 @@ mcp.run(transport="stdio")
         self.assertEqual([(s.name,s.adapter_module) for s in rebuilt], [('managed','trusted.product.module')])
         self.assertIsNone(rebuilt[0].command)
 
+    async def test_shared_source_evicts_old_handles_without_splitting_one_batch(self):
+        from openagent_core.capabilities import ToolDefinition
+        from unittest.mock import AsyncMock
+
+        catalog = CapabilityCatalog(self.policy, reference_capacity=2)
+        source = SimpleNamespace(discover=AsyncMock(), call_tool=AsyncMock())
+        catalog.register("docs", source, source, target_label="Docs")
+
+        async def discover(*names):
+            source.discover.return_value = tuple(ToolDefinition(n, n, {"type": "object"}) for n in names)
+            return await catalog.discover(self.context)
+
+        a, b = await discover("a", "b")
+        self.assertEqual(a.tool_ref, (await discover("a"))[0].tool_ref)
+        await discover("c")
+        self.assertIn(a.tool_ref, catalog._refs)
+        self.assertNotIn(b.tool_ref, catalog._refs)
+        with self.assertRaises(CapabilityUnavailable):
+            await catalog.call_tool(b.tool_ref, {}, self.context)
+        source.call_tool.assert_not_called()
+        batch = await discover("a", "b", "c")
+        self.assertEqual(set(catalog._refs), {d.tool_ref for d in batch})
+        self.assertNotEqual(b.tool_ref, batch[1].tool_ref)
+        await discover("d")
+        self.assertEqual(2, len(catalog._refs))
+        catalog.revoke("docs")
+        self.assertFalse(catalog._refs)
+
+    async def test_withdrawn_connection_is_never_reregistered_as_managed(self):
+        catalog = CapabilityCatalog(self.policy, allow_dynamic=True)
+        pool = MCPPool([])
+        pool._toolkit_by_name = {"docs": self.toolkit("docs")}
+        def wrap(name, source, user_owned):
+            self.assertTrue(user_owned)
+            return source
+        pool.bind_capability_catalog(catalog, user_sources={"docs"}, source_wrapper=wrap)
+        old = (await catalog.discover(self.context))[0]
+        pool.set_catalog_user_sources(set())
+        pool._toolkit_by_name = {"docs": self.toolkit("docs")}
+        pool.set_catalog_user_sources(set())
+        self.assertEqual([], list(await catalog.discover(self.context)))
+        with self.assertRaises(CapabilityUnavailable):
+            await catalog.call_tool(old.tool_ref, {}, self.context)
+        pool._toolkit_by_name = {}
+        pool.set_catalog_user_sources(set())
+        pool._toolkit_by_name = {"docs": self.toolkit("docs")}
+        pool.set_catalog_user_sources({"docs"})
+        current = (await catalog.discover(self.context))[0]
+        self.assertNotEqual(old.tool_ref, current.tool_ref)
+
     async def test_trusted_ownership_change_revokes_existing_handles(self):
         catalog=CapabilityCatalog(self.policy,allow_dynamic=True)
         pool=MCPPool([])

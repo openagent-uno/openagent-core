@@ -98,6 +98,12 @@ attachment IDs in the same answer. Never use model-provided network or file path
 
 ## Actions and history
 
+The runtime applies the current reader policy to terminal stream events,
+their nested final answers and direct final-answer reads. This also applies
+when the file repository and run journal use different databases. A reader
+without portable UI receives the stored text alternative in order. A later
+authorized reader can still recover the original blocks and attachments.
+
 Filtering, value sorting, map selection, gallery inspection and calculations stay local.
 The replay reader restores the order of text, views and selected attachments before
 applying the destination's fallback. Older attachment lists also go through the

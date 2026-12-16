@@ -2,6 +2,15 @@
 
 Read [components](COMPONENTS.md) and [agnostic architecture](AGNOSTICISM.md).
 
+## Choose the ownership boundary
+
+A single installation can compose one runtime directly. For multiple
+independent environments, use the optional [instance pool](../packages/instances/README.md).
+Resolve the storage key from the current authenticated grant and bind all
+stateful modules together. Keep actor and audience authorization on every
+operation. The [PostgreSQL MCP registry](../packages/instances/POSTGRES_MCP.md)
+can share a database engine across logical instances.
+
 ## Reproducible engine qualification
 
 Use a clean checkout with Python 3.11+, Node/npm and `uv==0.11.14` available in
