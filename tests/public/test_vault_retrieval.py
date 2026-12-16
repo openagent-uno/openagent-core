@@ -668,6 +668,13 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([hit["path"] for hit in hits], ["mine.md"])
         [(statement, parameters)] = statements
         self.assertNotIn("@@", statement)
+        # PREPARE takes PostgreSQL's $n placeholders. asyncpg already uses
+        # these, while psycopg emits named pyformat parameters.
+        if isinstance(parameters, dict):
+            statement = statement % {
+                key: f"${index}" for index, key in enumerate(parameters, 1)
+            }
+            parameters = tuple(parameters.values())
         arguments = ", ".join(str(value) if isinstance(value, int)
                               else "'" + str(value).replace("'", "''") + "'" for value in parameters)
 
@@ -784,23 +791,24 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as con:
             await con.execute(sa.text("DROP INDEX IF EXISTS oa_vault_passage_search"))
             await con.execute(sa.text("ALTER TABLE oa_vault_passages DROP COLUMN IF EXISTS lexemes"))
-        waiting = ("SELECT count(*) FROM pg_locks WHERE relation = 'oa_vault_passages'::regclass "
-                   "AND mode = 'AccessExclusiveLock' AND NOT granted")
-        async with self.engine.connect() as blocker, self.engine.connect() as monitor:
-            await blocker.execute(sa.text("LOCK TABLE oa_vault_passages IN ACCESS SHARE MODE"))
-            runs = [asyncio.create_task(self.vault.initialize()) for _ in range(4)]
-            try:
-                for _ in range(400):
-                    if await monitor.scalar(sa.text(waiting)) == len(runs):
-                        break
-                    await monitor.rollback()
-                    await asyncio.sleep(0.025)
-                else:
-                    self.fail("the initializers did not all wait to add the column")
-            finally:
-                await blocker.rollback()
-                results = await asyncio.gather(*runs, return_exceptions=True)
-        self.assertEqual([result for result in results if result is not None], [])
+        # Gate the ALTER before PostgreSQL sees it. A queued exclusive
+        # lock can otherwise block the other connections' column inspection.
+        barrier = asyncio.Barrier(4)
+        attempts = []
+
+        def synchronize(connection, _cursor, statement, _parameters, _context, _many):
+            if statement.startswith("ALTER TABLE oa_vault_passages") and "lexemes" in statement:
+                attempts.append(connection)
+                connection.connection.dbapi_connection.run_async(lambda _: barrier.wait())
+
+        sa.event.listen(self.engine.sync_engine, "before_cursor_execute", synchronize)
+        try:
+            async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+                for _ in range(barrier.parties):
+                    group.create_task(self.vault.initialize())
+        finally:
+            sa.event.remove(self.engine.sync_engine, "before_cursor_execute", synchronize)
+        self.assertEqual(len(set(attempts)), barrier.parties)
         self.assertEqual(await self.stored_lexemes("a.md"), [(True, True)])
         hits = await self.retrieval(embed=None).recall(self.actor, "lighthouse")
         self.assertEqual([hit["path"] for hit in hits], ["a.md"])
