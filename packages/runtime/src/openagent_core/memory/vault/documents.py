@@ -1,6 +1,8 @@
 """Versioned Markdown notes for hosts that supply an asynchronous SQL engine."""
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -17,6 +19,53 @@ from openagent_core.runtime import current_run_id
 from ..document_exposure import saw_notes, note_sources
 from .document_dream import DocumentDreamQueue, is_document_dream
 from .document_store import RevisionConflict, document_scope, dream_enrollment_check, note_path, recall_terms
+
+# A sigma in any spelling that ends a word of an explicit search query.
+_FINAL_SIGMA = re.compile(r"[σςΣ](?!\w)")
+# The words of an explicit search, as PostgreSQL parses and lowercases them
+# for the note index, each with its alternatives: the words at its positions
+# in every spelling of the query. Every distinct word of the query as written
+# is required, as plainto_tsquery requires it, so ts_rank compares the same
+# number of terms. Each word is quoted as a tsquery operand, with backslashes
+# and quotes doubled.
+_POSTGRES_SPELLINGS = """(
+    SELECT CAST(string_agg(alternatives, ' & ') AS tsquery) FROM (
+        SELECT '(' || string_agg(DISTINCT chr(39) || replace(replace(spelled.lexeme,
+               chr(92), chr(92) || chr(92)), chr(39), chr(39) || chr(39)) || chr(39), ' | ') || ')'
+               AS alternatives
+        FROM unnest(to_tsvector('simple', :query0)) AS written
+        CROSS JOIN LATERAL unnest(written.positions) AS token(slot)
+        JOIN (SELECT word.lexeme, place.slot FROM (VALUES {spellings}) AS spelling(query)
+              CROSS JOIN LATERAL unnest(to_tsvector('simple', spelling.query)) AS word
+              CROSS JOIN LATERAL unnest(word.positions) AS place(slot)) AS spelled
+          ON spelled.slot = token.slot
+        GROUP BY written.lexeme) AS words)"""
+# Capitals that Python lowercases one way and the C library of some hosts,
+# such as macOS, another, or not at all.
+_DIVERGENT_CAPITALS = "Ύ Ώ ǅ ǈ ǋ ǲ"
+
+
+async def _warn_without_unicode_lowercasing(connection):
+    """Log when PostgreSQL full-text search here lowercases only ASCII, or capitals unlike Python."""
+    encoding = await connection.scalar(sa.text(
+        "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()"))
+    # Compare what the parser does rather than read LC_CTYPE: the result is
+    # what search and recall depend on.
+    same = "SELECT to_tsvector('simple', :upper) = to_tsvector('simple', :lower)"
+    if encoding != "UTF8" or not await connection.scalar(sa.text(same), {"upper": "ÄΣ", "lower": "äσ"}):
+        logging.getLogger(__name__).warning(
+            "Vault full-text search lowercases letters beyond ASCII only in a UTF-8 PostgreSQL "
+            "database whose LC_CTYPE is not C or POSIX. In this %s database, search and recall "
+            "may miss words written with capitals beyond ASCII.", encoding)
+    elif not await connection.scalar(sa.text(same), {
+            "upper": _DIVERGENT_CAPITALS, "lower": _DIVERGENT_CAPITALS.lower()}):
+        # Recall lowercases its words in Python and the indexes are lowercased
+        # by PostgreSQL through the C library, which on such a host disagrees.
+        logging.getLogger(__name__).warning(
+            "PostgreSQL lowercases some of the capitals %s differently from Python in this "
+            "database, as the C library of macOS does. Recall misses words written with them, and "
+            "explicit search finds such a word only where the query and the note write it alike.",
+            _DIVERGENT_CAPITALS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +156,10 @@ import_origins = sa.Table("oa_vault_import_origins", metadata, *identity_columns
 )
 
 
-async def refresh_indexes(con, key, note_id, parsed, content):
+async def refresh_indexes(con, key, note_id, parsed, content, *, revision=None):
+    from .passage_store import refresh_passages
+
+    await refresh_passages(con, note_id, revision, content, parsed.title if parsed else "")
     await con.execute(sa.delete(links).filter_by(**key))
     await con.execute(properties.delete().where(properties.c.note_id == note_id))
     if parsed:
@@ -147,11 +199,14 @@ class SqlDocumentVault:
 
     async def initialize(self):
         """Install the schema during host provisioning, before starting workers."""
+        from .passage_store import initialize_passages
+
         if self.dream_queue is not None:
             await self.dream_queue.initialize()
         async with self.engine.begin() as connection:
             from .document_history import heads, lock_head, meta as history_schema
             await connection.run_sync(metadata.create_all)
+            await initialize_passages(connection)
             await connection.run_sync(history_schema.create_all)
             old_spaces = (await connection.execute(sa.select(notes.c.tenant,notes.c.agent,notes.c.space)
                 .where(~sa.exists(sa.select(heads.c.head).where(heads.c.tenant==notes.c.tenant,
@@ -163,6 +218,7 @@ class SqlDocumentVault:
                     CREATE INDEX IF NOT EXISTS oa_vault_search ON oa_vault_notes
                     USING GIN (to_tsvector('simple', content)) WHERE content IS NOT NULL
                 """))
+                await _warn_without_unicode_lowercasing(connection)
             else:
                 await connection.execute(sa.text("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS oa_vault_search USING fts5(
@@ -182,6 +238,7 @@ class SqlDocumentVault:
 
     async def _erase_transaction(self, connection, scope, authorize):
         from .document_dream import clear_space_queue
+        from .passage_store import delete_passages, passage_rows
         from .document_history import commits, edits, heads, lock_space
 
         await lock_space(connection, scope)
@@ -193,6 +250,7 @@ class SqlDocumentVault:
             if connection.dialect.name == "sqlite":
                 search = sa.table("oa_vault_search", sa.column("rowid"))
                 await connection.execute(search.delete().where(search.c.rowid.in_(ids)))
+            await delete_passages(connection, passage_rows.c.note_id.in_(ids))
             await connection.execute(properties.delete().where(properties.c.note_id.in_(ids)))
             for table in (read_receipts, dependencies, links, moves, import_origins,
                           folders, versions, edits, commits, notes):
@@ -201,6 +259,11 @@ class SqlDocumentVault:
             # Retain the empty lock row, with no journal or note data attached.
             await connection.execute(heads.update().filter_by(**scope).values(head=None, serial=0))
             await authorize()
+
+    def _passage_store(self, tenant, grants):
+        from .passage_store import SqlPassageStore
+
+        return SqlPassageStore(self.engine, tenant, grants)
 
     async def _scope(self, context, action):
         scope = await document_scope(context, action, self.authorizer, self.resolve_space)
@@ -362,31 +425,49 @@ class SqlDocumentVault:
         if not terms:
             return []
         postgres = self.engine.dialect.name == "postgresql"
-        source = "oa_vault_notes n"
-        predicate = "to_tsvector('simple', n.content) @@ plainto_tsquery('simple', :term)"
-        if not postgres:
-            source = "oa_vault_search JOIN oa_vault_notes n ON n.id=oa_vault_search.rowid"
-            predicate = "oa_vault_search MATCH :term"
-        scoped = (f" FROM {source} WHERE n.tenant=:tenant AND n.agent=:agent AND n.space=:space "
-                  f"AND n.content IS NOT NULL AND {predicate}")
         args = {**scope, "limit": limit}
+        matches = []
+        for index, term in enumerate(terms):
+            key = f"term{index}"
+            if postgres:
+                args[key] = term
+                match = f"plainto_tsquery('simple', :{key})"
+                if term.endswith("σ"):
+                    # The note index lowercases a capital "Σ" to "σ" but keeps
+                    # a lowercase final "ς", and recall terms fold "ς" to "σ".
+                    # Match a word ending in a sigma in both spellings.
+                    args[key + "f"] = term[:-1] + "ς"
+                    match = f"({match} || plainto_tsquery('simple', :{key}f))"
+            else:
+                args[key] = f'"{term}"'
+                match = ":" + key
+            matches.append(match)
+        if postgres:
+            source = "oa_vault_notes n"
+            predicate = "to_tsvector('simple', n.content) @@ ({})"
+            every = " && ".join(matches)
+        else:
+            source = "oa_vault_search JOIN oa_vault_notes n ON n.id=oa_vault_search.rowid"
+            predicate = "oa_vault_search MATCH {}"
+            args["every"] = " AND ".join(f'"{term}"' for term in terms)
+            every = ":every"
+
+        def scoped(match):
+            return (f" FROM {source} WHERE n.tenant=:tenant AND n.agent=:agent AND n.space=:space "
+                    f"AND n.content IS NOT NULL AND {predicate.format(match)}")
+
         # When enough documents match every term, their path order already
         # determines the top results. Buffer a small index window so a small
         # output limit does not favor scanning every path for a rare word.
-        exact_term = " ".join(terms) if postgres else " AND ".join(f'"{term}"' for term in terms)
         exact = ("WITH exact AS MATERIALIZED (SELECT n.path,n.title,n.revision"
-                 + scoped + " ORDER BY n.path LIMIT 128) "
+                 + scoped(every) + " ORDER BY n.path LIMIT 128) "
                  "SELECT path,title,revision FROM exact ORDER BY path LIMIT :limit")
         async with self.engine.connect() as con:
-            rows = (await con.execute(sa.text(exact), {**args, "term": exact_term})).mappings().all()
+            rows = (await con.execute(sa.text(exact), args)).mappings().all()
             if len(terms) > 1 and len(rows) < limit:
                 # Rank documents before limiting. A per-term path cutoff can
                 # discard the only note with several matches from every list.
-                postings = []
-                for index, term in enumerate(terms):
-                    key = f"term{index}"
-                    postings.append("SELECT n.id" + scoped.replace(":term", ":" + key))
-                    args[key] = term if postgres else f'"{term}"'
+                postings = ["SELECT n.id" + scoped(match) for match in matches]
                 statement = ("WITH hits AS (" + " UNION ALL ".join(postings) + "), "
                              "scores AS (SELECT id,count(*) AS overlap FROM hits GROUP BY id) "
                              "SELECT n.path,n.title,n.revision FROM scores "
@@ -407,17 +488,41 @@ class SqlDocumentVault:
             raise ValueError("Invalid vault search")
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError("Invalid vault page size")
+        params = {**scope, "limit": limit + int(paginate)}
         if self.engine.dialect.name == "postgresql":
-            stmt = """
+            # PostgreSQL parses and lowercases the query as it parsed and
+            # lowercased the note index, so the query is bound whole and as
+            # written. Python lowercases some letters differently, such as
+            # "İ", a database with LC_CTYPE C lowercases only ASCII letters,
+            # and the parser reads an HTML tag or comment, such as a block
+            # marker, as one token that may span whitespace and that the index
+            # drops: splitting the query on whitespace would turn its pieces
+            # into required words. The index lowercases a capital "Σ" to "σ"
+            # but keeps a lowercase final "ς", so a query with a word-final
+            # sigma is also parsed with every such sigma spelled "σ" and "ς".
+            # Respelling a letter moves no token boundary, so each word of the
+            # query as written matches in the spelling of any of them at its
+            # positions. Any other query is matched and ranked by the
+            # plainto_tsquery of earlier previews.
+            spellings = dict.fromkeys([query, *(_FINAL_SIGMA.sub(sigma, query) for sigma in "σς")])
+            if len(spellings) == 1:
+                params["query"] = query
+                words = "plainto_tsquery('simple',:query)"
+            else:
+                for index, spelling in enumerate(spellings):
+                    params[f"query{index}"] = spelling
+                words = _POSTGRES_SPELLINGS.format(
+                    spellings=",".join(f"(:query{index})" for index in range(len(spellings))))
+            stmt = f"""
                 SELECT path,title,revision FROM oa_vault_notes
                 WHERE tenant=:tenant AND agent=:agent AND space=:space AND content IS NOT NULL
-                AND to_tsvector('simple',content) @@ plainto_tsquery('simple',:query)
+                AND to_tsvector('simple',content) @@ {words}
             """
             path = "path"
-            rank = "ts_rank(to_tsvector('simple',content),plainto_tsquery('simple',:query)) DESC"
+            rank = f"ts_rank(to_tsvector('simple',content),{words}) DESC"
         else:
             # Treat user input as terms, independent of FTS5 query syntax.
-            query = " AND ".join('"' + word.replace('"', '""') + '"' for word in query.split())
+            params["query"] = " AND ".join('"' + word.replace('"', '""') + '"' for word in query.split())
             stmt = """
                 SELECT n.path,n.title,n.revision FROM oa_vault_search s
                 JOIN oa_vault_notes n ON n.id = s.rowid
@@ -425,7 +530,6 @@ class SqlDocumentVault:
                 AND n.space=:space AND n.content IS NOT NULL
             """
             path, rank = "n.path", "rank"
-        params = {**scope, "query": query, "limit": limit + int(paginate)}
         if after is not None:
             params["after"] = note_path(after, allow_generated=True)
             stmt += f" AND {path} > :after"
@@ -614,7 +718,7 @@ class SqlDocumentVault:
         elif erase:
             await con.execute(sa.delete(versions).filter_by(**key))
             await con.execute(sa.delete(import_origins).filter_by(**key))
-        await refresh_indexes(con, key, changed, parsed, content)
+        await refresh_indexes(con, key, changed, parsed, content, revision=revision)
         if is_document_dream(context):
             if self.dream_queue is None:
                 raise PermissionError("Document maintenance is disabled")

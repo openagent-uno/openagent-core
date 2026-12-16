@@ -255,6 +255,31 @@ async def test_mongodb_vault_keeps_revision_links_and_receipts_atomic(databases)
         await vault.write(ctx, "source.md", "Stale creation", expected_revision=0)
 
 
+async def test_mongodb_vault_search_normalizes_words_like_recall(databases):
+    # Case folding turned "Straße" into "strasse", which neither the text
+    # index nor the literal word in the note matches. Search terms are
+    # lowercased like recall terms, with a final sigma spelled "σ".
+    _, db = databases
+    vault = MongoDocumentVault(db, Policy(), select_space)
+    await vault.initialize()
+    ctx = context()
+    await vault.write(ctx, "strasse.md", "Die Straße ist gesperrt.", expected_revision=0)
+    await vault.write(ctx, "odos.md", "Η οδός είναι κλειστή.", expected_revision=0)
+    await vault.write(ctx, "caps.md", "Η ΟΔΟΣ ΕΙΝΑΙ ΚΛΕΙΣΤΗ.", expected_revision=0)
+    for query, paths in (
+        ("Straße", ["strasse.md"]),
+        ("STRAßE gesperrt", ["strasse.md"]),
+        ("οδός", ["odos.md"]),
+        ("ΟΔΟΣ ΚΛΕΙΣΤΗ", ["caps.md"]),
+    ):
+        assert [hit["path"] for hit in (await vault.search(ctx, query=query))["hits"]] == paths
+        page = await vault.search_page(ctx, query=query)
+        assert [hit["path"] for hit in page["hits"]] == paths
+    assert [hit["path"] for hit in await vault.recall(ctx, query="Welche Straße?")] == [
+        "strasse.md"
+    ]
+
+
 class HostCatalog:
     """A host settings file with independent persistence for test catalog changes."""
 

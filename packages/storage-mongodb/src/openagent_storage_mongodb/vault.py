@@ -24,6 +24,14 @@ from openagent_core.runtime import current_run_id
 
 from .db import MongoTransactions, check_limit, now_ms, stable_key
 
+try:
+    from openagent_core.memory.vault.document_store import lexical_form
+except ImportError:
+    # Runtimes before 1.2.0b1+vault.6 satisfy this distribution's pin but
+    # have no lexical_form. Lowercase as it does, with every "ς" spelled "σ".
+    def lexical_form(text: str) -> str:
+        return text.lower().replace("ς", "σ")
+
 PROJECTION = {"_id": 0, "path": 1, "revision": 1, "title": 1}
 SCOPE_INDEX = [("tenant", 1), ("agent", 1), ("space", 1)]
 
@@ -222,7 +230,10 @@ class MongoDocumentVault(MongoTransactions):
             query["$and"] = [
                 {
                     "content": {
-                        "$regex": r"(*UCP)(?<!\w)" + re.escape(term) + r"(?!\w)",
+                        # Terms spell a final sigma "σ"; the text may use "ς".
+                        "$regex": r"(*UCP)(?<!\w)"
+                        + re.escape(term).replace("σ", "[σς]")
+                        + r"(?!\w)",
                         "$options": "i",
                     }
                 }
@@ -254,7 +265,9 @@ class MongoDocumentVault(MongoTransactions):
     def _search_terms(query):
         if not isinstance(query, str) or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid vault search")
-        return tuple(dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())))
+        # Normalize like recall terms. Case folding would turn "ß" into "ss",
+        # which neither the text index nor the literal word match.
+        return tuple(dict.fromkeys(re.findall(r"[^\W_]+", lexical_form(query))))
 
     async def search(self, context, *, query, limit=20):
         hits, _ = await self._search(context, self._search_terms(query), limit=limit)

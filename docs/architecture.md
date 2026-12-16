@@ -220,6 +220,14 @@ state change in the same transaction. Agent recall and federated search consult
 the authorized document service. A local vault continues to use the files backend
 and the existing Git and quality tools.
 
+### Shared passage retrieval
+
+The [passage retrieval contract](vault-retrieval.md) lets a trusted host select
+live revisions and individual Markdown blocks across private and shared spaces.
+The SQL adapter indexes passages at publication and supports independent
+full-text and semantic ranking through one bounded read. Embedding and query
+calls use the caller's existing identity and audience.
+
 ### Personal API
 
 The HTTP gateway accepts an optional `resolve_personal_context(request, catalog)`
@@ -239,8 +247,9 @@ route. Python and TypeScript export `PersonalClient`.
 With automatic recall enabled, the document backend searches for bounded lexical
 overlap in the caller’s authorized space before the provider request. Explicit
 `vault_search` keeps its exact all-term query and pagination. Automatic recall
-uses up to 12 literal terms and returns up to eight references with at least
-one shared term. The SQL adapters rank by the number of distinct matching
+uses up to 12 literal terms, excluding function words in English, Italian,
+Spanish, French, German and Portuguese, and returns up to eight references with
+at least one shared term. The SQL adapters rank by the number of distinct matching
 terms and use path order for a single term. MongoDB uses its indexed text score.
 Each adapter breaks score ties by path.
 

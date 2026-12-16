@@ -9,7 +9,7 @@ from contextvars import ContextVar
 import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -103,9 +103,12 @@ class EphemeralTurnRequest:
     allowed_tools: tuple[str, ...] = ()
     max_tool_calls: int = 4
     timeout_seconds: float = 30
+    assess_response: bool = False
 
     def __post_init__(self):
         InferenceRequest(self.messages, self.instructions)
+        if type(self.assess_response) is not bool:
+            raise ValueError("assess_response must be boolean")
         if len(self.messages) > 128:
             raise ValueError("Too many input messages")
         if not isinstance(self.allowed_tools, tuple) or len(self.allowed_tools) > 64:
@@ -143,6 +146,7 @@ class EphemeralTurnResult:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    confidence: float | None = None
 
     @property
     def usage(self) -> dict[str, int]:
@@ -362,8 +366,12 @@ class EphemeralToolTurn:
         _arm_private_transport_logs()
         privacy = _private_io.set(True)
         try:
+            messages = []
             async with asyncio.timeout(request.timeout_seconds):
-                return await self._run(request, context, outstanding)
+                result = await self._run(request, context, outstanding, messages)
+            if request.assess_response:
+                return await self._assess(context, messages, result, min(30, request.timeout_seconds))
+            return result
         except TimeoutError:
             if outstanding:
                 raise EphemeralTurnError("tool_outcome_unavailable", call_key=outstanding[0]) from None
@@ -377,8 +385,25 @@ class EphemeralToolTurn:
         finally:
             _private_io.reset(privacy)
 
-    async def _run(self, request, context, outstanding):
-        messages = json.loads(_encode([dict(message) for message in request.messages]))
+    async def _assess(self, context, messages, result, timeout):
+        from .response_assessment import ASSESSMENT_INSTRUCTIONS, read_confidence
+
+        try:
+            evidence = _encode({"transcript": messages, "candidate": result.text}, limit=192 * 1024)
+            review = [{"role": "system", "content": ASSESSMENT_INSTRUCTIONS},
+                      {"role": "user", "content": evidence}]
+            async with asyncio.timeout(timeout):
+                verdict = await self.provider.reply(context, review, ())
+        except Exception:
+            # A completed answer is still useful for manual review.
+            return result
+        confidence = read_confidence(verdict)
+        counts = verdict.usage if isinstance(verdict, EphemeralProviderReply) else {}
+        totals = {key: value + counts[key] if key in counts else None for key, value in result.usage.items()}
+        return replace(result, confidence=confidence, **totals)
+
+    async def _run(self, request, context, outstanding, messages):
+        messages.extend(json.loads(_encode([dict(message) for message in request.messages])))
         # Validate the snapshot as callers may retain their original mutable mappings.
         InferenceRequest(tuple(messages), request.instructions)
         if request.instructions:

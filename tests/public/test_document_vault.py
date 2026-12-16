@@ -347,6 +347,13 @@ class DocumentVault(unittest.IsolatedAsyncioTestCase):
         await self.store.delete(owner, "hidden.md", expected_revision=1)
         await self.store.write(self.b, "same.md", "other space text", expected_revision=0)
         owner_scope = {"tenant": self.tenant, "agent": owner.agent_id, "space": "a"}
+        from openagent_core.memory.vault.passage_store import embeddings, passage_rows
+        async with self.engine.begin() as connection:
+            passages = sa.select(passage_rows.c.id).join(notes).filter_by(**owner_scope)
+            owned = list((await connection.scalars(passages)).all())
+            self.assertTrue(owned)
+            await connection.execute(embeddings.insert().values(
+                passage_id=owned[0], model="fixture", dims=1, embedding=[1.0]))
         tokens = await self.store.note_receipts(owner_scope, [("same.md", 1)])
         claim = await queue.claim(owner.agent_id, scope=owner_scope)
         self.assertIsNotNone(claim)
@@ -358,6 +365,11 @@ class DocumentVault(unittest.IsolatedAsyncioTestCase):
         await admin.erase_space(actor)
         self.policy.denied = False
 
+        async with self.engine.connect() as connection:
+            for column in (passage_rows.c.id, embeddings.c.passage_id):
+                self.assertIsNone(await connection.scalar(sa.select(column).where(column.in_(owned))))
+            sibling = sa.select(passage_rows.c.id).join(notes).filter_by(**{**owner_scope, "space": "b"})
+            self.assertIsNotNone(await connection.scalar(sibling))
         for table in (notes, versions, read_receipts, commits, edits, spaces, evidence):
             async with self.engine.connect() as connection:
                 self.assertEqual(await connection.scalar(sa.select(sa.func.count()).select_from(table)

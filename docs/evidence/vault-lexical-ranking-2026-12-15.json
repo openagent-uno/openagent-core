@@ -1,0 +1,250 @@
+{
+ "benchmark": "benchmarks/vault_lexical_plans.py",
+ "date": "2026-12-15",
+ "environment": {
+  "postgresql": "17.9, default settings, unix socket",
+  "sqlite": "3.50.4",
+  "python": "3.12.13",
+  "cpu": "Apple M2 Pro, shared with other workloads (load average 6 to 15)"
+ },
+ "corpus": {
+  "passages": 66200,
+  "tenants": 4,
+  "large": "1,000 granted notes, 22,000 authorized passages",
+  "small": "10 granted notes, 200 authorized passages"
+ },
+ "versions": {"vault.4": "1.2.0b1+vault.4", "vault.5": "1.2.0b1+vault.5", "vault.6": "1.2.0b1+vault.6"},
+ "databases": "vault.4 and vault.5 read a database provisioned by vault.5, with its GIN index; vault.6 read a copy upgraded by its initialize() and VACUUM ANALYZE. SQLite used one database for all three.",
+ "query_sets": "zipf-12: twelve words drawn with Zipf weights; selective-12: eight rare and four absent words; absent-12: absent words; uniform-120 and uniform-20: words drawn uniformly from the 8,000 most common, a tenth absent. Twelve questions each.",
+ "executions_per_pooled_connection": 12,
+ "unit": "ms, median of executions 6-12 and maximum",
+ "postgresql": {
+  "large": {
+   "zipf-12": {
+    "force_custom_plan": {"vault.4": [1672.0, 1907.2], "vault.5": [1215.7, 1532.6], "vault.6": [176.0, 185.9]},
+    "force_generic_plan": {"vault.4": [5264.6, 6169.9], "vault.5": [1099.8, 1329.5], "vault.6": [172.8, 185.1]},
+    "auto": {"vault.4": [4776.8, 6817.2], "vault.5": [1203.6, 1319.7], "vault.6": [172.5, 181.4]}
+   },
+   "selective-12": {
+    "force_custom_plan": {"vault.4": [1184.7, 1224.4], "vault.5": [1051.0, 1221.3], "vault.6": [138.3, 141.0]},
+    "force_generic_plan": {"vault.4": [115.5, 122.6], "vault.5": [1028.6, 1884.9], "vault.6": [141.8, 225.4]},
+    "auto": {"vault.4": [161.4, 217.2], "vault.5": [1185.8, 1562.4], "vault.6": [146.4, 160.9]}
+   },
+   "absent-12": {
+    "force_custom_plan": {"vault.4": [982.6, 1185.1], "vault.5": [1008.1, 1341.0], "vault.6": [132.3, 137.3]},
+    "force_generic_plan": {"vault.4": [20.1, 20.2], "vault.5": [1006.0, 1025.0], "vault.6": [133.8, 135.5]},
+    "auto": {"vault.4": [19.9, 20.6], "vault.5": [1150.5, 1304.5], "vault.6": [134.3, 136.2]}
+   },
+   "uniform-120": {
+    "force_custom_plan": {"vault.4": [1093.3, 1201.2], "vault.5": [1356.2, 1415.7], "vault.6": [227.8, 262.9]},
+    "force_generic_plan": {"vault.4": [1137.4, 2548.1], "vault.5": [1102.4, 1410.1], "vault.6": [227.6, 248.8]},
+    "auto": {"vault.4": [1068.6, 3303.9], "vault.5": [1377.2, 1588.8], "vault.6": [255.7, 326.0]}
+   },
+   "uniform-20": {
+    "force_custom_plan": {"vault.4": [1186.2, 1500.3], "vault.5": [1359.2, 1562.1], "vault.6": [166.9, 179.3]},
+    "force_generic_plan": {"vault.4": [1539.9, 2352.7], "vault.5": [1285.0, 1783.5], "vault.6": [167.5, 179.0]},
+    "auto": {"vault.4": [1499.0, 2235.0], "vault.5": [1433.0, 1883.0], "vault.6": [168.1, 179.8]}
+   }
+  },
+  "small": {
+   "zipf-12": {
+    "force_custom_plan": {"vault.4": [14.1, 19.9], "vault.5": [11.8, 19.2], "vault.6": [2.7, 3.4]},
+    "force_generic_plan": {"vault.4": [50.6, 69.5], "vault.5": [13.4, 15.5], "vault.6": [2.2, 2.6]},
+    "auto": {"vault.4": [13.9, 15.4], "vault.5": [11.8, 15.6], "vault.6": [2.2, 2.6]}
+   },
+   "selective-12": {
+    "force_custom_plan": {"vault.4": [11.1, 13.0], "vault.5": [10.8, 13.8], "vault.6": [2.2, 2.4]},
+    "force_generic_plan": {"vault.4": [2.7, 3.3], "vault.5": [30.3, 80.2], "vault.6": [1.8, 1.9]},
+    "auto": {"vault.4": [14.2, 18.1], "vault.5": [20.2, 32.9], "vault.6": [1.8, 2.1]}
+   },
+   "absent-12": {
+    "force_custom_plan": {"vault.4": [11.2, 12.9], "vault.5": [23.5, 39.0], "vault.6": [2.2, 2.3]},
+    "force_generic_plan": {"vault.4": [1.0, 1.6], "vault.5": [20.4, 27.6], "vault.6": [1.7, 1.9]},
+    "auto": {"vault.4": [12.0, 16.2], "vault.5": [16.3, 25.2], "vault.6": [1.8, 1.9]}
+   },
+   "uniform-120": {
+    "force_custom_plan": {"vault.4": [14.7, 18.7], "vault.5": [24.7, 26.9], "vault.6": [4.0, 5.1]},
+    "force_generic_plan": {"vault.4": [11.1, 31.5], "vault.5": [23.3, 29.3], "vault.6": [3.3, 3.6]},
+    "auto": {"vault.4": [14.9, 18.2], "vault.5": [30.0, 41.7], "vault.6": [3.6, 4.5]}
+   },
+   "uniform-20": {
+    "force_custom_plan": {"vault.4": [13.3, 17.5], "vault.5": [13.8, 20.9], "vault.6": [2.7, 2.8]},
+    "force_generic_plan": {"vault.4": [11.5, 19.8], "vault.5": [27.3, 58.3], "vault.6": [2.2, 2.5]},
+    "auto": {"vault.4": [11.5, 14.0], "vault.5": [25.3, 28.2], "vault.6": [2.2, 2.8]}
+   }
+  },
+  "refresh_22000_passages_ms": {
+   "vault.4": 4294,
+   "vault.5": 5601,
+   "vault.6": 5705,
+   "alternating_runs": {"vault.5": [4763, 4349, 4002, 5223, 5369], "vault.6": [3060, 2810, 3152, 3793, 4614]}
+  }
+ },
+ "sqlite": {
+  "large": {
+   "zipf-12": {
+    "sqlite": {"vault.4": [5362.8, 7887.4], "vault.5": [6685.3, 7561.3], "vault.6": [72.8, 82.9]}
+   },
+   "selective-12": {
+    "sqlite": {"vault.4": [77.6, 101.3], "vault.5": [95.5, 165.6], "vault.6": [47.1, 57.2]}
+   },
+   "absent-12": {
+    "sqlite": {"vault.4": [0.5, 0.6], "vault.5": [0.7, 0.8], "vault.6": [0.6, 0.8]}
+   },
+   "uniform-120": {
+    "sqlite": {"vault.4": [1222.4, 3406.6], "vault.5": [2658.3, 4993.2], "vault.6": [64.4, 70.0]}
+   },
+   "uniform-20": {
+    "sqlite": {"vault.4": [1571.8, 2358.8], "vault.5": [2537.9, 3151.7], "vault.6": [58.9, 63.5]}
+   }
+  },
+  "small": {
+   "zipf-12": {
+    "sqlite": {"vault.4": [28.1, 34.5], "vault.5": [51.0, 65.9], "vault.6": [54.8, 67.3]}
+   },
+   "selective-12": {
+    "sqlite": {"vault.4": [2.5, 5.5], "vault.5": [2.6, 3.8], "vault.6": [2.6, 2.9]}
+   },
+   "absent-12": {
+    "sqlite": {"vault.4": [0.4, 0.5], "vault.5": [0.5, 1.0], "vault.6": [0.7, 0.8]}
+   },
+   "uniform-120": {
+    "sqlite": {"vault.4": [6.9, 18.1], "vault.5": [106.0, 162.1], "vault.6": [79.6, 122.4]}
+   },
+   "uniform-20": {
+    "sqlite": {"vault.4": [7.3, 18.1], "vault.5": [23.0, 35.9], "vault.6": [23.3, 27.1]}
+   }
+  },
+  "refresh_22000_passages_ms": {"vault.4": 2263, "vault.5": 2339, "vault.6": 2203}
+ },
+ "ranked_ids_vault6_vs_vault5": {
+  "postgresql": {"queries": 360, "identical": 360},
+  "sqlite": {"queries": 120, "identical": 120}
+ },
+ "ranked_ids_vault5_vs_vault4": {
+  "postgresql": {"queries": 360, "identical": 216},
+  "sqlite": {"queries": 120, "identical": 72}
+ },
+ "postgresql_upgrade_66200_passages": {
+  "initialize_first_s": [8.07, 10.1],
+  "vacuum_analyze_s": [2.96, 3.12],
+  "initialize_again_s": [0.17, 0.2],
+  "before": {"heap_mb": 121, "table_with_indexes_mb": 150, "gin_index_mb": 25},
+  "after_vacuum": {"heap_mb": 190, "table_with_toast_and_indexes_mb": 278},
+  "after_vacuum_full": {"heap_mb": 79, "table_with_toast_and_indexes_mb": 164}
+ },
+ "vault7_rerun": {
+  "change": "vault.7 (1.2.0b1+vault.7), as first built from commit c8930a47, changed explicit search and added the initialize() warning; its recall statements are those of vault.6, built from commit 97413c28.",
+  "environment": "same machine, load average 5 to 6; a new PostgreSQL 17.9 cluster with default settings on a unix socket, SQLite 3.50.4, Python 3.12.13",
+  "databases": "one PostgreSQL database and one SQLite file loaded by the benchmark and read by both versions",
+  "executions_per_pooled_connection": 12,
+  "unit": "ms, median of executions 6-12 and maximum",
+  "ranked_ids_vault7_vs_vault6": {
+   "postgresql": {"queries": 360, "identical": 360},
+   "sqlite": {"queries": 120, "identical": 120}
+  },
+  "postgresql": {
+   "large/zipf-12/force_custom_plan": {"vault.6": [185.9, 245.5], "vault.7": [175.9, 181.4]},
+   "large/zipf-12/force_generic_plan": {"vault.6": [180.9, 188.7], "vault.7": [174.9, 186.1]},
+   "large/zipf-12/auto": {"vault.6": [178.5, 182.2], "vault.7": [173.5, 184.4]},
+   "large/selective-12/force_custom_plan": {"vault.6": [142.8, 157.3], "vault.7": [142.8, 145.7]},
+   "large/selective-12/force_generic_plan": {"vault.6": [141.3, 143.8], "vault.7": [143.4, 245.0]},
+   "large/selective-12/auto": {"vault.6": [142.3, 144.5], "vault.7": [140.9, 147.3]},
+   "large/absent-12/force_custom_plan": {"vault.6": [138.4, 139.7], "vault.7": [133.6, 135.9]},
+   "large/absent-12/force_generic_plan": {"vault.6": [138.3, 170.9], "vault.7": [134.5, 135.5]},
+   "large/absent-12/auto": {"vault.6": [136.2, 140.2], "vault.7": [135.0, 137.2]},
+   "large/uniform-120/force_custom_plan": {"vault.6": [226.7, 247.2], "vault.7": [227.0, 246.2]},
+   "large/uniform-120/force_generic_plan": {"vault.6": [226.1, 243.0], "vault.7": [228.3, 278.1]},
+   "large/uniform-120/auto": {"vault.6": [226.6, 246.3], "vault.7": [231.8, 243.5]},
+   "large/uniform-20/force_custom_plan": {"vault.6": [166.1, 169.1], "vault.7": [166.5, 170.5]},
+   "large/uniform-20/force_generic_plan": {"vault.6": [166.8, 168.9], "vault.7": [168.5, 172.6]},
+   "large/uniform-20/auto": {"vault.6": [163.0, 169.7], "vault.7": [165.1, 168.2]},
+   "small/zipf-12/force_custom_plan": {"vault.6": [2.4, 2.7], "vault.7": [2.4, 2.5]},
+   "small/zipf-12/force_generic_plan": {"vault.6": [2.0, 2.1], "vault.7": [2.1, 2.4]},
+   "small/zipf-12/auto": {"vault.6": [2.0, 2.2], "vault.7": [2.0, 2.4]},
+   "small/selective-12/force_custom_plan": {"vault.6": [1.9, 2.0], "vault.7": [1.9, 2.3]},
+   "small/selective-12/force_generic_plan": {"vault.6": [1.5, 1.8], "vault.7": [1.6, 1.7]},
+   "small/selective-12/auto": {"vault.6": [1.5, 2.0], "vault.7": [1.6, 1.9]},
+   "small/absent-12/force_custom_plan": {"vault.6": [1.8, 2.1], "vault.7": [1.9, 2.3]},
+   "small/absent-12/force_generic_plan": {"vault.6": [1.5, 1.6], "vault.7": [1.5, 1.7]},
+   "small/absent-12/auto": {"vault.6": [1.6, 1.8], "vault.7": [1.7, 1.9]},
+   "small/uniform-120/force_custom_plan": {"vault.6": [3.5, 3.8], "vault.7": [3.4, 3.9]},
+   "small/uniform-120/force_generic_plan": {"vault.6": [3.0, 3.3], "vault.7": [2.9, 3.3]},
+   "small/uniform-120/auto": {"vault.6": [2.9, 3.4], "vault.7": [2.9, 3.5]},
+   "small/uniform-20/force_custom_plan": {"vault.6": [2.4, 2.6], "vault.7": [2.4, 2.6]},
+   "small/uniform-20/force_generic_plan": {"vault.6": [1.9, 2.0], "vault.7": [2.0, 2.3]},
+   "small/uniform-20/auto": {"vault.6": [1.9, 2.4], "vault.7": [1.9, 2.5]},
+   "refresh_22000_passages_ms": {"vault.6": 2505, "vault.7": 2490}
+  },
+  "sqlite": {
+   "large/zipf-12/sqlite": {"vault.6": [89.9, 97.0], "vault.7": [75.0, 133.8]},
+   "large/selective-12/sqlite": {"vault.6": [48.3, 61.1], "vault.7": [46.5, 50.6]},
+   "large/absent-12/sqlite": {"vault.6": [0.7, 0.9], "vault.7": [0.6, 0.7]},
+   "large/uniform-120/sqlite": {"vault.6": [68.9, 101.1], "vault.7": [81.9, 100.9]},
+   "large/uniform-20/sqlite": {"vault.6": [61.6, 66.0], "vault.7": [74.2, 89.8]},
+   "small/zipf-12/sqlite": {"vault.6": [46.1, 66.8], "vault.7": [47.3, 97.1]},
+   "small/selective-12/sqlite": {"vault.6": [1.9, 2.3], "vault.7": [2.0, 2.5]},
+   "small/absent-12/sqlite": {"vault.6": [0.5, 0.5], "vault.7": [0.5, 0.6]},
+   "small/uniform-120/sqlite": {"vault.6": [70.6, 116.9], "vault.7": [74.5, 131.3]},
+   "small/uniform-20/sqlite": {"vault.6": [20.2, 42.6], "vault.7": [21.2, 34.7]},
+   "refresh_22000_passages_ms": {"vault.6": 2040, "vault.7": 1879}
+  }
+ },
+ "vault7_final_rerun": {
+  "change": "The final vault.7 build, still 1.2.0b1+vault.7, parses the whole explicit search query on PostgreSQL, warns in initialize() when PostgreSQL lowercases some capitals unlike Python, and adds the passage lexemes column once when initializers run concurrently. Its recall statements are those of commit c8930a47 and of vault.6.",
+  "environment": "same machine, load average 3 to 6; a new PostgreSQL 17.9 cluster with default settings on a unix socket, macOS 15.7, SQLite 3.50.4, Python 3.12.13",
+  "databases": "one PostgreSQL database and one SQLite file loaded by the benchmark and read by both builds, in two rounds that alternate commit c8930a47 and the final build",
+  "executions_per_pooled_connection": 12,
+  "unit": "ms, median of executions 6-12 and maximum, for round 1 and round 2",
+  "ranked_ids_final_vs_c8930a47": {
+   "postgresql": {"queries_per_round": 360, "identical": [360, 360]},
+   "sqlite": {"queries_per_round": 120, "identical": [120, 120]}
+  },
+  "postgresql": {
+   "large/zipf-12/force_custom_plan": {"c8930a47": [[175.6, 181.1], [175.5, 219.2]], "vault.7": [[165.7, 176.7], [166.9, 179.4]]},
+   "large/zipf-12/force_generic_plan": {"c8930a47": [[168.8, 180.0], [176.3, 195.2]], "vault.7": [[166.9, 174.2], [173.3, 180.2]]},
+   "large/zipf-12/auto": {"c8930a47": [[176.1, 187.7], [174.7, 181.2]], "vault.7": [[181.2, 330.6], [171.9, 179.1]]},
+   "large/selective-12/force_custom_plan": {"c8930a47": [[139.3, 141.0], [139.2, 142.9]], "vault.7": [[141.2, 143.9], [142.3, 144.8]]},
+   "large/selective-12/force_generic_plan": {"c8930a47": [[138.8, 141.2], [141.6, 277.9]], "vault.7": [[130.7, 135.5], [140.3, 142.6]]},
+   "large/selective-12/auto": {"c8930a47": [[139.2, 140.9], [140.4, 143.2]], "vault.7": [[137.2, 140.4], [139.9, 147.9]]},
+   "large/absent-12/force_custom_plan": {"c8930a47": [[161.5, 177.5], [135.8, 150.4]], "vault.7": [[127.8, 135.8], [136.7, 240.8]]},
+   "large/absent-12/force_generic_plan": {"c8930a47": [[131.6, 141.9], [135.4, 148.6]], "vault.7": [[128.0, 132.0], [135.3, 137.3]]},
+   "large/absent-12/auto": {"c8930a47": [[131.2, 138.2], [134.8, 137.6]], "vault.7": [[129.3, 192.4], [135.6, 139.5]]},
+   "large/uniform-120/force_custom_plan": {"c8930a47": [[223.8, 235.1], [241.7, 352.6]], "vault.7": [[215.7, 233.9], [231.7, 242.0]]},
+   "large/uniform-120/force_generic_plan": {"c8930a47": [[221.6, 231.4], [230.3, 243.5]], "vault.7": [[214.3, 233.0], [226.2, 245.7]]},
+   "large/uniform-120/auto": {"c8930a47": [[220.1, 232.5], [226.7, 307.7]], "vault.7": [[216.5, 231.0], [221.3, 245.8]]},
+   "large/uniform-20/force_custom_plan": {"c8930a47": [[158.2, 164.9], [163.4, 167.7]], "vault.7": [[156.7, 159.3], [160.5, 166.0]]},
+   "large/uniform-20/force_generic_plan": {"c8930a47": [[154.1, 170.4], [168.5, 221.3]], "vault.7": [[155.9, 163.9], [161.2, 166.3]]},
+   "large/uniform-20/auto": {"c8930a47": [[158.0, 161.2], [162.2, 168.0]], "vault.7": [[156.4, 158.0], [162.7, 167.9]]},
+   "small/zipf-12/force_custom_plan": {"c8930a47": [[2.2, 2.4], [2.3, 2.5]], "vault.7": [[2.5, 2.6], [2.7, 2.9]]},
+   "small/zipf-12/force_generic_plan": {"c8930a47": [[1.8, 2.0], [2.0, 2.3]], "vault.7": [[1.9, 2.1], [2.0, 2.3]]},
+   "small/zipf-12/auto": {"c8930a47": [[1.9, 2.1], [2.0, 2.3]], "vault.7": [[2.2, 2.6], [2.2, 2.6]]},
+   "small/selective-12/force_custom_plan": {"c8930a47": [[1.8, 2.0], [2.0, 2.3]], "vault.7": [[1.9, 2.0], [2.0, 2.2]]},
+   "small/selective-12/force_generic_plan": {"c8930a47": [[1.5, 1.7], [1.6, 1.7]], "vault.7": [[1.5, 1.5], [1.5, 1.7]]},
+   "small/selective-12/auto": {"c8930a47": [[1.5, 1.7], [1.7, 2.2]], "vault.7": [[1.5, 1.8], [1.6, 1.8]]},
+   "small/absent-12/force_custom_plan": {"c8930a47": [[1.8, 2.1], [1.8, 2.0]], "vault.7": [[1.7, 1.8], [2.1, 2.3]]},
+   "small/absent-12/force_generic_plan": {"c8930a47": [[1.4, 1.4], [1.4, 1.5]], "vault.7": [[1.5, 1.8], [1.5, 1.5]]},
+   "small/absent-12/auto": {"c8930a47": [[1.4, 1.9], [1.4, 1.9]], "vault.7": [[1.4, 1.8], [1.6, 1.9]]},
+   "small/uniform-120/force_custom_plan": {"c8930a47": [[3.1, 3.2], [3.4, 3.7]], "vault.7": [[3.2, 3.3], [3.3, 3.6]]},
+   "small/uniform-120/force_generic_plan": {"c8930a47": [[2.8, 2.9], [3.1, 3.3]], "vault.7": [[2.8, 2.9], [3.0, 3.2]]},
+   "small/uniform-120/auto": {"c8930a47": [[6.8, 13.2], [3.1, 3.4]], "vault.7": [[2.8, 3.1], [3.1, 3.7]]},
+   "small/uniform-20/force_custom_plan": {"c8930a47": [[5.1, 5.9], [2.4, 2.6]], "vault.7": [[2.2, 2.3], [2.3, 2.4]]},
+   "small/uniform-20/force_generic_plan": {"c8930a47": [[2.2, 2.9], [1.9, 2.0]], "vault.7": [[1.8, 1.8], [1.9, 2.3]]},
+   "small/uniform-20/auto": {"c8930a47": [[2.1, 2.3], [2.0, 2.5]], "vault.7": [[1.8, 2.3], [1.9, 2.3]]},
+   "refresh_22000_passages_ms": {"c8930a47": [2753.8, 2882.7], "vault.7": [2431.4, 2596.0]}
+  },
+  "sqlite": {
+   "large/zipf-12/sqlite": {"c8930a47": [[58.9, 63.3], [73.4, 94.0]], "vault.7": [[69.5, 90.6], [62.4, 67.1]]},
+   "large/selective-12/sqlite": {"c8930a47": [[39.8, 42.4], [44.1, 53.4]], "vault.7": [[44.8, 46.5], [37.8, 40.8]]},
+   "large/absent-12/sqlite": {"c8930a47": [[0.5, 0.6], [0.7, 0.8]], "vault.7": [[0.5, 0.6], [0.5, 0.6]]},
+   "large/uniform-120/sqlite": {"c8930a47": [[49.4, 61.1], [80.1, 115.6]], "vault.7": [[55.4, 59.5], [56.0, 62.4]]},
+   "large/uniform-20/sqlite": {"c8930a47": [[51.0, 52.7], [56.6, 76.0]], "vault.7": [[48.2, 54.1], [48.4, 51.6]]},
+   "small/zipf-12/sqlite": {"c8930a47": [[38.2, 54.0], [55.5, 116.2]], "vault.7": [[37.4, 53.8], [32.5, 48.1]]},
+   "small/selective-12/sqlite": {"c8930a47": [[1.9, 2.4], [1.9, 2.3]], "vault.7": [[1.6, 2.0], [1.8, 2.1]]},
+   "small/absent-12/sqlite": {"c8930a47": [[0.6, 0.6], [0.5, 0.5]], "vault.7": [[0.6, 0.6], [0.6, 0.9]]},
+   "small/uniform-120/sqlite": {"c8930a47": [[57.8, 95.3], [73.8, 95.4]], "vault.7": [[57.6, 91.2], [58.7, 87.7]]},
+   "small/uniform-20/sqlite": {"c8930a47": [[14.8, 21.5], [19.0, 30.7]], "vault.7": [[17.6, 24.2], [14.1, 22.1]]},
+   "refresh_22000_passages_ms": {"c8930a47": [1816.4, 1855.5], "vault.7": [2933.4, 2107.0]}
+  }
+ }
+}

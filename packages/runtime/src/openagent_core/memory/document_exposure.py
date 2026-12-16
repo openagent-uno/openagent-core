@@ -42,6 +42,20 @@ def document_turn(runtime, context, run_id):
             turn.staging.close()
 
 
+@contextmanager
+def unreleased_reads():
+    """Read notes only to choose what to release, without exposing them.
+
+    Reads inside this scope record no exposure in the admitted turn. The
+    caller must record exactly the revisions it then releases.
+    """
+    token = _active.set(None)
+    try:
+        yield
+    finally:
+        _active.reset(token)
+
+
 def note_sources(scope):
     turn = _active.get()
     if not turn:

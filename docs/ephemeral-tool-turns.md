@@ -1,5 +1,9 @@
 # Tool-enabled inference with caller-owned context
 
+Set `assess_response=True` on an ephemeral request to assess its final answer before using it. Core asks the same provider for an independent, tool-free review of the original instructions, transcript, actual tool results and candidate. The result exposes the lowest of the grounding, fitness and compliance scores as `confidence`. This is a model estimate. The host owns delivery policy and thresholds.
+
+Assessment has a separate timeout of up to 30 seconds, bounded by the configured turn timeout. An unavailable verdict, oversized review input or invalid score leaves the answer available for human review with `confidence=None`. Token counters include the review when reported. Core persists neither the transcript nor the verdict.
+
 The main source checkout provides `openagent_core.ephemeral.EphemeralToolTurn` for a bounded operation whose conversation and effect receipts belong to the caller. Install `python -m pip install ".[ephemeral]"` from that checkout for the Chat Completions, native Anthropic Messages and streamable HTTP MCP adapters. The regular durable Runtime and tool-free StatelessInference remain independent entry points.
 
 The host authenticates the operation, selects the provider and constructs its trusted context, allowed tool names and expiring MCP grants. Never accept these values from model output. An operation ID must be unique per logical operation and principal across apps. Reuse that ID only when reconciling the same operation. A receiver must bind each authenticated call key to the tool name, arguments and scope and reject conflicting reuse.
@@ -46,3 +50,14 @@ service in a `finally` block.
 The provider adapters accept an optional synchronous `on_quota` observer for quota headers reported on a response. It receives only the provider's quota-header families, including on rate-limit responses. The host owns normalization, storage and admission policy.
 
 `openagent_core.provider_catalog.provider_presets()` supplies connection presets. `discover_connection_models(vendor, base_url, credential, auth_scheme=...)` reads the connected endpoint's catalog without a completion, redirect or third-party catalog fallback. The host authorizes the endpoint before calling discovery.
+
+
+When an embedding host adds independently configured services, supply its
+network policy through `ScopedHttpMcpSource(client_factory=…)`. The factory
+receives credential headers and a timeout and must return a fresh HTTPX client
+context manager with redirects disabled. A grant can carry validated
+authentication headers instead of a bearer. Unauthenticated services require
+explicit `allow_anonymous` and still go through the same grant resolver.
+`response_limit_bytes` bounds each streamed MCP response. The host remains
+responsible for deciding which services and tools each principal may use and
+for retaining any operation receipts.
