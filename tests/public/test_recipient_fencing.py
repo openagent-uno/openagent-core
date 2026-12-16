@@ -210,21 +210,24 @@ class Dispatcher:
     """A host dispatcher whose 'node' is a release without recipient fencing."""
 
     def __init__(self):
-        self.refusal = None
+        self.node = None
 
     async def start(self, order):
         async def old_node():
             host, port = order.controller.rsplit(":", 1)
             reader, writer = await asyncio.open_connection(host, int(port))
-            writer.write((json.dumps({"type": "hello", "allocation": order.allocation, "machine": order.machine_id,
-                                      "generation": order.generation,
-                                      "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation)})
-                          + "\n").encode())
-            await writer.drain()
-            self.refusal = json.loads(await reader.readline())
-            writer.close()
+            try:
+                hello = {"type": "hello", "allocation": order.allocation, "machine": order.machine_id,
+                         "generation": order.generation,
+                         "mac": order_mac(order.secret, order.allocation, order.machine_id, order.generation)}
+                writer.write((json.dumps(hello) + "\n").encode())
+                await writer.drain()
+                return json.loads(await reader.readline())
+            finally:
+                writer.close()
+                await writer.wait_closed()
 
-        asyncio.get_running_loop().create_task(old_node())
+        self.node = asyncio.create_task(old_node())
 
     async def stop(self, allocation, machine_id):
         pass
@@ -249,13 +252,10 @@ class MixedVersions(unittest.IsolatedAsyncioTestCase):
                                    volumes=SealedVolumes(SqlVolumeStore(engine, authority)), authority=authority)
         await machines.start()
         try:
-            with self.assertRaises(CapabilityUnavailable):
+            with self.assertRaisesRegex(CapabilityUnavailable, "does not support recipient fencing"):
                 await machines._open(SimpleNamespace(key="alloc"), "machine-1", None)
-            for _ in range(100):
-                if dispatcher.refusal is not None:
-                    break
-                await asyncio.sleep(0.02)
-            self.assertEqual(dispatcher.refusal, {"type": "refused", "code": "recipient_fencing_unsupported"})
+            refusal = await asyncio.wait_for(dispatcher.node, 2)
+            self.assertEqual(refusal, {"type": "refused", "code": "recipient_fencing_unsupported"})
             self.assertIsNone(machines.volumes.state("alloc")["writer"])  # nothing was admitted
         finally:
             await machines.close()

@@ -969,7 +969,8 @@ Regressions:
 
 - `tests/public/test_recipient_fencing.py`: the record, wire compatibility,
   a delivered stale request refused with no effect, tokenless and stale
-  orders, at most once per key and the outcome, an unfenced node refused;
+  orders, at most once per key and the outcome. The mixed-version test checks
+  both the controller's rejection and the refusal received by the old node.
 - `tests/public/test_controller_failover.py`, second case: a command held
   before delivery has no effect after a takeover; a command in flight while
   its controller is lost is read back as `indeterminate` or `done` and never
