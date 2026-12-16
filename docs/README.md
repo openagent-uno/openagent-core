@@ -1,5 +1,8 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 7 candidate](releases/v1.2.0-beta.7.md) preserves verified
+source credit when an authorized tool result is projected as an attachment.
+
 [Core 1.2.0 beta 6](releases/v1.2.0-beta.6.md) adds host-authorized
 document-space erasure and qualifies Artifacts SQL 0.1.1 in the same
 embedding build.
