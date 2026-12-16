@@ -7,10 +7,18 @@ import inspect
 
 def _provider_call(method):
     """Hold cached resources until every overlapping model call has finished."""
+    signature = inspect.signature(method)
+
+    def scope(self, args, kwargs):
+        # Calls can bind session_id by position or keyword. Acquire the lease
+        # before the first await and hold it through async generator close.
+        sid = signature.bind(self, *args, **kwargs).arguments.get("session_id")
+        return self._call_scope(sid)
+
     if inspect.isasyncgenfunction(method):
         @functools.wraps(method)
         async def stream(self, *args, **kwargs):
-            async with self._call_scope():
+            async with scope(self, args, kwargs):
                 iterator = method(self, *args, **kwargs)
                 try:
                     async for item in iterator:
@@ -20,7 +28,7 @@ def _provider_call(method):
         return stream
     @functools.wraps(method)
     async def complete(self, *args, **kwargs):
-        async with self._call_scope():
+        async with scope(self, args, kwargs):
             return await method(self, *args, **kwargs)
     return complete
 
@@ -55,10 +63,15 @@ class ProviderResources:
         self._retired_runtimes.append(runtime)
 
     async def _release_retired(self) -> None:
-        from openagent_core.models.runtime_db_lifecycle import close_runtime_clients, close_runtime_databases
         if self._active_calls:
             return
         retired, self._retired_runtimes = self._retired_runtimes, []
+        await self._close_runtimes(retired)
+
+    @staticmethod
+    async def _close_runtimes(retired) -> None:
+        """Dispose only detached runtimes that no active call can still use."""
+        from openagent_core.models.runtime_db_lifecycle import close_runtime_clients, close_runtime_databases
         seen = set()
         for runtime in retired:
             if id(runtime) not in seen:
@@ -72,7 +85,7 @@ class ProviderResources:
                 await close_runtime_clients(runtime)
 
     @contextlib.asynccontextmanager
-    async def _call_scope(self):
+    async def _call_scope(self, session_id=None):
         await self._context_ready.wait()
         if self._closing:
             raise RuntimeError("Model provider is closed")

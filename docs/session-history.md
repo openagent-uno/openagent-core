@@ -68,6 +68,30 @@ identity, authorship, ACLs and transcript contents retain their existing owners.
 `tests/public/test_runtime_session_rename.py` exercises the real pending-change
 reconciler, readiness coverage, invalid/non-object metadata and explicit renames.
 
+## Lifetime of cached model sessions
+
+Each entry model's router keeps up to 32 idle sessions, ordered by the last
+completed model call. The dispatcher applies the same bound to its routing
+records. A call in progress stays outside the idle count until its last
+overlapping call or stream has finished. The agent checks for idle sessions
+once a minute and closes those unused for at least five minutes. Hosts using
+a router directly can call `await router.cleanup_idle()` for the time limit.
+The count limit applies as calls finish, even without a maintenance task.
+
+Eviction releases the runner's owned database connections and provider clients.
+It leaves stored history and background jobs alone. The next authorized turn
+rebuilds the runner from the current catalog and reads the same session's
+history. A dispatcher lookup for a recently selected model is a cache lookup
+and may return `None` after eviction. Read the saved turn for durable attribution.
+
+Run `python benchmarks/routed_sessions.py --trace` in a separate process for
+each source revision with the engine and SQLite adapter installed. It warms
+one session, drives 192 independent sessions through Runtime and AgentExecutor,
+counts reachable providers after collection and verifies that the first
+session resumes. The model response is scripted and no catalog is fetched.
+Run again without `--trace` to sample process RSS without tracing overhead.
+Allocation and RSS totals vary with the interpreter and operating system.
+
 ## Resuming a conversation and recovering omitted details
 
 Durable history, the model's working context and curated Vault notes are distinct
