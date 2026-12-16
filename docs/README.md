@@ -1,5 +1,8 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 9 candidate](releases/v1.2.0-beta.9.md) accepts a verified
+attachment as the complete final answer in strict mode.
+
 [Core 1.2.0 beta 8](releases/v1.2.0-beta.8.md) unifies scoped retrieval,
 revocable tool catalogs, authorized response delivery and logical instances.
 
