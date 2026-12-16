@@ -1,6 +1,9 @@
 # OpenAgent core documentation
 
 [Core 1.1.0](releases/v1.1.0.md) is the stable embedding release.
+
+[Core 1.1.0+sessionfix.1](releases/session-fix-core-110-20261216.1.md) backports session resource management for installations pinned to 1.1.0.
+
 [Embedding beta 193](releases/v1.1.0-beta.193.md) qualifies the remote controller and private files on Windows.
 
 [Embedding beta 190](releases/v1.1.0-beta.190.md) adds native Windows locks and record replacement for computer state.
