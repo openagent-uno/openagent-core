@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+- [Core beta 144 compatibility update for bounded session resources and search](releases/chat-catalog-core-2026-12-16.md).
+
 ## Architecture and use
 
 - [Beta138: nullable compatibility metadata keeps history available](releases/v1.1.0-beta.138.md).
