@@ -24,6 +24,11 @@ Older frames may omit the field. Neither case authorizes a consumer to extract
 the last line, classify paragraphs, strip progress by regex, or substitute the
 aggregate `text` as an attested final answer.
 
+With `AgentExecutor(require_final_answer=True)`, a verified attachment selected
+in the attested final answer satisfies the completion check. A file-only reply
+keeps its empty text and the authorized attachment part. Empty replies and
+unselected tool previews alone still fail the check.
+
 ## Reading the final answer directly
 
 `GET /api/v1/runs/{id}/final-answer` requires the same read and replay grants

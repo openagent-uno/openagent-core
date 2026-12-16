@@ -126,12 +126,14 @@ class AgentExecutor:
         with native_output_scope(request.run_id):
             async with run_model_scope(getattr(self.agent, "model", None), request, context, runtime):
                 result = await self._execute(request, context, runtime)
-        if self.require_final_answer and not result.strip():
+        # Text-only executor subclasses can still return a string.
+        text, delivered_file = (result, False) if isinstance(result, str) else result
+        if self.require_final_answer and not (text.strip() or delivered_file):
             raise RuntimeError("The agent did not produce a final answer.")
-        return result
+        return text
 
 
-    async def _execute(self, request: RunRequest, context: ExecutionContext, runtime: Runtime) -> str:
+    async def _execute(self, request: RunRequest, context: ExecutionContext, runtime: Runtime) -> tuple[str, bool]:
         from .core.agent import clear_run_failure, take_run_failure
         clear_run_failure()
         model = None
@@ -156,6 +158,7 @@ class AgentExecutor:
             await can_publish()
             await runtime.services.store.append_event(request.run_id,"run.status",{"text":text})
         final_text = None
+        final_answer = None
         from .mcp_apps import application_context_scope
         lookup = getattr(runtime, "service", None)
         apps = lookup("mcp_apps") if callable(lookup) else None
@@ -216,7 +219,7 @@ class AgentExecutor:
                         # marker cannot publish a file into another surface.
                         final_text = parsed.text
                         attested = event.get("final_answer")
-                        report = canonical_final_answer(attested["text"], attributions=attributions) if (
+                        final_answer = canonical_final_answer(attested["text"], attributions=attributions) if (
                             isinstance(attested, dict) and isinstance(attested.get("text"), str)
                         ) else None
                         canonical = canonical_final_answer(final_text, attributions=attributions)
@@ -224,7 +227,7 @@ class AgentExecutor:
                             final_text = canonical["text"]
                         await runtime.services.store.append_event(request.run_id, "run.stream", {
                             "kind": "done", "content_format": "openagent.canonical-content/v1",
-                            **canonical, "final_answer": report,
+                            **canonical, "final_answer": final_answer,
                         })
                         continue
                     verified_views = []
@@ -377,11 +380,12 @@ class AgentExecutor:
                         event = {**event, "text": final_text,
                                  "parts": [*parts, {"kind": "text", "text": suffix}]}
                     from .stream.final_answer import project_final_answer
-                    event = {**event, "content_format": "openagent.canonical-content/v1", "final_answer": project_final_answer(
+                    final_answer = project_final_answer(
                         event.get("final_answer"), attachment_bindings=attachment_bindings,
                         policy=policy, verified_views=verified_views,
                         attributions=attributions,
-                    )}
+                    )
+                    event = {**event, "content_format": "openagent.canonical-content/v1", "final_answer": final_answer}
                     # Let journal readers recover the verified suffix without
                     # replaying the done text over the original model deltas.
                     if credit_text:
@@ -394,7 +398,7 @@ class AgentExecutor:
                     raise RunTurnError(failure.public_message, code=failure.code)
                 await runtime.services.store.append_event(request.run_id,"run.stream",event)
         result = final_text if final_text is not None else "".join(chunks)
-        if final_text is None and is_document_dream(context):
+        if final_text is None and (self.require_final_answer or is_document_dream(context)):
             from .stream.content_parts import parse_response_content
             result = parse_response_content(result, allow_inline_ui=False).text
         failure = take_run_failure()
@@ -413,7 +417,7 @@ class AgentExecutor:
                 await runtime.services.store.append_event(
                     request.run_id, RESULT_ATTRIBUTION_EVENT, {"text": credit_text},
                 )
-        return result
+        return result, bool(final_answer and final_answer["attachments"])
 
 
 async def call_tool(pool_or_catalog: Any, source_ref: str, tool_name: str, arguments: dict | None = None) -> Any:

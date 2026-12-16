@@ -96,6 +96,43 @@ class EngineExecutor(unittest.IsolatedAsyncioTestCase):
         ]))
         self.assertEqual("hello", await executor.execute(self.request, self.context, self.runtime))
 
+    async def test_required_final_answer_accepts_only_attested_file_delivery_without_text(self):
+        from hashlib import sha256
+
+        from openagent_core.artifacts import OpaqueOutputPublisher
+
+        ident = "art_" + "3" * 32
+        marker = "[FILE:library:fixture]"
+        file = {"artifact_id": ident, "filename": "fixture.txt", "mime_type": "text/plain",
+                "kind": "file", "size_bytes": 4, "sha256": sha256(b"test").hexdigest()}
+
+        class Publisher:
+            reference_schemes = frozenset({"library"})
+
+            async def publish_reference(inner, context, reference):
+                self.assertEqual((context, reference), (self.context, "library:fixture"))
+                return {"artifact_id": ident}
+
+            async def resolve_session_output(inner, context, run, asset):
+                self.assertEqual((context, run, asset), (self.context, "run", ident))
+                return file
+
+        publisher = Publisher()
+        self.runtime.service = lambda key: publisher if key is OpaqueOutputPublisher else None
+        self.runtime.authorize = self.runtime.services.authorizer.authorize
+        done = {"kind": "done", "text": marker, "final_answer": {"text": marker}}
+        executor = AgentExecutor(_Agent([done]), require_final_answer=True)
+        self.assertEqual("", await executor.execute(self.request, self.context, self.runtime))
+        self.assertEqual({"text": "", "parts": [{"kind": "attachment", "attachment": file}],
+                          "attachments": [file]}, self.store.events[-1][2]["final_answer"])
+
+        for frame in ({**done, "final_answer": {"text": ""}}, {**done, "final_answer": None},
+                      {"kind": "done", "text": ""}, {"kind": "delta", "text": marker}):
+            with self.subTest(frame=frame):
+                executor = AgentExecutor(_Agent([frame]), require_final_answer=True)
+                with self.assertRaisesRegex(RuntimeError, "did not produce a final answer"):
+                    await executor.execute(self.request, self.context, self.runtime)
+
     async def test_output_marker_without_publisher_never_opens_arbitrary_file(self):
         self.assertIn("unavailable",await AgentExecutor(_Agent([
             {"kind":"done","text":"Result [FILE:/private/not-authorized.csv]"}
