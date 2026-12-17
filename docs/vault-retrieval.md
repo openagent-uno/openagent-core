@@ -38,6 +38,16 @@ combined excerpts. Keep the path, revision and block identity with derived
 output. Recheck publication authority immediately before dispatching output,
 including after retries.
 
+When the passage count or character budget is tight, recall reserves space
+for distinct blocks. Within the first twice as many unique excerpts as the
+requested limit, each block gets its highest-ranked passage before another
+passage from that block can consume the remaining space. Block identity
+includes the owner, space, document path and revision. Identical excerpts
+still count only once across sources. The chosen passages retain their
+original fusion scores and rank order. If all excerpts fit, nothing moves.
+This selection needs no extra query or embedding and leaves mandatory
+block reads unchanged.
+
 The returned list also carries `hits.diagnostics`, a `RecallDiagnostics`
 value. `passages`, `embedded` and `unembedded` count the authorized passages
 of this recall and those with and without a vector for the configured

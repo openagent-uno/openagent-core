@@ -186,6 +186,56 @@ class PassageRetrieval(unittest.IsolatedAsyncioTestCase):
         hits = await self.retrieval(embed=None).recall(self.actor, "Orange", limit=1)
         self.assertEqual(hits[0]["excerpt"], "Orange fruit")
 
+    async def test_repeat_passages_make_room_for_another_authorized_block(self):
+        await self.add(self.actor, "guide.md", (
+            "<!-- block:intro -->\n## North\nOrbit orbit orbit\n## South\nOrbit orbit orbit\n"
+            "<!-- block:other -->\nOrbit with a detailed schedule for the observatory."
+        ))
+        for reader in (self.retrieval(embed=None), self.single_space_retrieval()):
+            full = await reader.recall(self.actor, "orbit", limit=3)
+            self.assertEqual([h["block_id"] for h in full], ["intro", "intro", "other"])
+            short = await reader.recall(self.actor, "orbit", limit=2)
+            self.assertEqual(short, [full[0], full[2]])
+            budget = len(full[0]["excerpt"]) + 9
+            clipped = await reader.recall(self.actor, "orbit", limit=3, max_chars=budget)
+            self.assertEqual([h["block_id"] for h in clipped], ["intro", "other"])
+            self.assertEqual(clipped[1]["excerpt"], full[2]["excerpt"][:9])
+
+    async def test_repeated_local_id_does_not_hide_vector_only_source(self):
+        await self.add(self.actor, "guide.md", (
+            "<!-- block:intro -->\n## First\nOrbit orbit\n## Second\nOrbit orbit"
+        ))
+        await self.add(self.shared, "guide.md", "<!-- block:intro -->\nAstronomy")
+        reader = self.retrieval()
+        self.assertEqual(await reader.index(self.actor), 3)
+        self.calls.clear()
+        hits = await reader.recall(self.actor, "orbit", limit=2)
+        self.assertEqual([h["owner_agent"] for h in hits], ["reader", "library"])
+        self.assertEqual(hits[1]["excerpt"], "Astronomy")
+        self.assertEqual(self.calls, [["orbit"]])
+        self.assertEqual(hits.diagnostics.lexical, 2)
+        self.assertEqual(hits.diagnostics.semantic, 3)
+
+    async def test_repeats_fill_open_positions_when_sources_are_scarce(self):
+        await self.add(self.actor, "guide.md", (
+            "<!-- block:scales -->\n## Alpha\nOrbit\n## Beta\nOrbit\n## Gamma\nOrbit"
+        ))
+        reader = self.retrieval(embed=None)
+        complete = await reader.recall(self.actor, "orbit")
+        short = await reader.recall(self.actor, "orbit", limit=2)
+        self.assertEqual(len(complete), 3)
+        self.assertEqual(short, complete[:2])
+
+    async def test_diversity_does_not_promote_a_distant_match(self):
+        await self.add(self.actor, "guide.md", (
+            "<!-- block:near -->\n## A\nOrbit\n## B\nOrbit\n## C\nOrbit\n## D\nOrbit\n"
+            "<!-- block:distant -->\nA brief mention of an orbit among many other concepts."
+        ))
+        reader = self.retrieval(embed=None)
+        full = await reader.recall(self.actor, "orbit", limit=5)
+        self.assertEqual([hit["block_id"] for hit in full], ["near"] * 4 + ["distant"])
+        self.assertEqual(await reader.recall(self.actor, "orbit", limit=2), full[:2])
+
     async def test_duplicate_results_and_context_budget(self):
         await self.add(self.shared, "a.md", "Trains " * 200)
         await self.add(self.actor, "b.md", "Trains " * 200)
