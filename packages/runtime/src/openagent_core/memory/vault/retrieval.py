@@ -118,21 +118,39 @@ def _fuse(rankings, limit, max_chars):
         for rank, row in enumerate(ranking, start=1):
             scores[row["id"]] += 1 / (60 + rank)
             candidates[row["id"]] = row
-    results = []
-    seen = set()
-    for ident in sorted(scores, key=lambda key: -scores[key]):
-        row = candidates[ident]
-        canonical = " ".join(row["excerpt"].casefold().split())
-        if not canonical or canonical in seen:
-            continue
-        seen.add(canonical)
+    order = sorted(scores, key=lambda key: -scores[key])
+    ranked = (candidates[key] for key in order)
+    selected = {}
+    for row in _prioritize_blocks(ranked, limit):
         excerpt = row["excerpt"][:max_chars]
-        results.append({**_record(row), "title": row["title"], "block_id": row["block_id"],
-                        "excerpt": excerpt, "score": scores[ident]})
+        selected[row["id"]] = {**_record(row), "title": row["title"], "block_id": row["block_id"],
+                               "excerpt": excerpt, "score": scores[row["id"]]}
         max_chars -= len(excerpt)
-        if len(results) >= limit or max_chars <= 0:
+        if len(selected) >= limit or max_chars <= 0:
             break
-    return results
+    # Budget allocation can defer a passage, but the public order still follows fusion.
+    return [selected[key] for key in order if key in selected]
+
+
+def _prioritize_blocks(ranked, limit):
+    """Spend scarce context on distinct evidence within a bounded rank window."""
+    texts = set()
+    blocks = set()
+    deferred = []
+    for row in ranked:
+        canonical = " ".join(row["excerpt"].casefold().split())
+        if not canonical or canonical in texts:
+            continue
+        texts.add(canonical)
+        block = (*_key(row), row["revision"], row["block_id"])
+        if block in blocks:
+            deferred.append(row)
+        else:
+            blocks.add(block)
+            yield row
+        if len(texts) >= 2 * limit:
+            break
+    yield from deferred
 
 
 class VaultRetrieval:
