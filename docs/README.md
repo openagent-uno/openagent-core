@@ -78,6 +78,8 @@ with authenticated read-only discovery and unchanged original execution bounds.
 
 [Embedding beta 170](releases/v1.1.0-beta.170.md) covers manual automation request identity and recovery.
 
+[Core 1.2.0 beta 11](releases/v1.2.0-beta.11.md) preserves actionable subscription model failures.
+
 ## Architecture and use
 
 - [Beta169 SQLite writer contention and MCP recovery](releases/v1.1.0-beta.169.md).
