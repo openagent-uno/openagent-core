@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -15,6 +16,7 @@ log = logging.getLogger(__name__)
 USAGE_LIMIT = "subscription_usage_limit"
 RATE_LIMITED = "subscription_rate_limited"
 RECONNECT = "subscription_reconnect_required"
+MODEL_UNAVAILABLE = "subscription_model_unavailable"
 REFUSED = "subscription_refused"
 UNAVAILABLE = "subscription_upstream_unavailable"
 NOT_CONNECTED = "subscription_account_not_connected"
@@ -22,12 +24,15 @@ MESSAGES = {
     USAGE_LIMIT: "Subscription usage limit reached for this account.",
     RATE_LIMITED: "Subscription rate limit: too many requests right now, retry shortly.",
     RECONNECT: "Subscription authentication has expired or was revoked. Reconnect the account in Providers and models.",
+    MODEL_UNAVAILABLE: "The selected model is not available on this subscription account.",
     REFUSED: "The subscription provider refused this request.",
     UNAVAILABLE: "The subscription provider is temporarily unavailable. Retry shortly.",
     NOT_CONNECTED: "No AI account is configured for this subscription. Connect it in Providers and models.",
 }
 # A 429 whose reset is further away than this is a usage window, not a burst.
 USAGE_WINDOW_S = 15*60
+_MISSING_MODEL_CODES = {'model_not_found','model_not_supported','unsupported_model','model_not_available'}
+_CODEX_MODEL_REFUSAL = re.compile(r"""\b(?:the\s+)?['"][^'"]{1,160}['"]\s+model is not (?:supported|available)\b""")
 
 
 class SubscriptionError(Exception):
@@ -50,7 +55,7 @@ class SubscriptionError(Exception):
         headers={}
         # The OpenAI SDK in OpenAgent retries 429/5xx by default. Waiting will
         # not clear a usage window or a revoked login; say so explicitly.
-        if self.code in {USAGE_LIMIT,RECONNECT,REFUSED,NOT_CONNECTED}: headers['x-should-retry']='false'
+        if self.code in {USAGE_LIMIT,RECONNECT,MODEL_UNAVAILABLE,REFUSED,NOT_CONNECTED}: headers['x-should-retry']='false'
         # Standard Retry-After: OpenAgent's credential pool cools this account
         # down until then and moves the request to the next account.
         wait=self.retry_after_s
@@ -91,8 +96,8 @@ def _reset_ms(error, headers, now_s):
 def upstream_failure(vendor, status, body, headers=None, *, now_s=None):
     """Classify a non-200 vendor answer from a bounded, parsed error body.
 
-    Only the error's type/code and reset time are kept; the vendor's message
-    is used solely to recognise a usage window and is never forwarded.
+    Only the classified code and reset time are returned. The vendor's
+    diagnostic can distinguish a usage window or a model rejection.
     """
     if isinstance(body, dict):
         body = json.dumps(body).encode()
@@ -120,6 +125,12 @@ def upstream_failure(vendor, status, body, headers=None, *, now_s=None):
                  SubscriptionError(429,RATE_LIMITED,retry_after_s=max(0,int(resets/1000-now_s)) if resets else 0))
     elif status==401 or kind in {'authentication_error','invalid_grant','token_expired','invalid_token'}:
         failure=SubscriptionError(401,RECONNECT)
+    elif status in {400,403,404,422} and (
+        str(error.get('code') or '') in _MISSING_MODEL_CODES
+        or kind in _MISSING_MODEL_CODES
+        or (vendor=='codex' and kind=='invalid_request_error' and _CODEX_MODEL_REFUSAL.search(text))
+    ):
+        failure=SubscriptionError(404,MODEL_UNAVAILABLE)
     elif status==403:
         failure=SubscriptionError(403,REFUSED,message="The subscription provider denied access for this account. Reconnect the account or check its plan.")
     elif status in {400,404,409,413,422}:
@@ -134,7 +145,7 @@ def upstream_failure(vendor, status, body, headers=None, *, now_s=None):
 
 _STREAM_STATUS={'overloaded_error':503,'api_error':503,'server_error':503,'rate_limit_error':429,'rate_limit_exceeded':429,
                 'usage_limit_reached':429,'insufficient_quota':429,'authentication_error':401,'permission_error':403,
-                'invalid_request_error':400,'context_length_exceeded':400}
+                'invalid_request_error':400,'context_length_exceeded':400,**dict.fromkeys(_MISSING_MODEL_CODES,404)}
 
 
 def stream_failure(vendor, event):
@@ -195,7 +206,7 @@ def bounded_sse_lines(lines, *, max_line_bytes=4 << 20, max_total_bytes=32 << 20
 
 
 _PUBLIC_ERROR_STATUSES = {
-    USAGE_LIMIT: 429, RATE_LIMITED: 429, RECONNECT: 401,
+    USAGE_LIMIT: 429, RATE_LIMITED: 429, RECONNECT: 401, MODEL_UNAVAILABLE: 404,
     # Older relays used this code for several client errors. A generic refusal
     # alone cannot authorize retrying the request on another account.
     REFUSED: 400,

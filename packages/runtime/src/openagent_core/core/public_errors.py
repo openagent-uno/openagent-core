@@ -58,6 +58,10 @@ PUBLIC_MESSAGES: dict[str, str] = {
         "The selected AI model is unavailable. Check its identifier and your "
         "account's access in Models and Providers, or select another enabled model."
     ),
+    "provider_request_refused": (
+        "The AI provider rejected this request. Try a different model or remove "
+        "unsupported content from the request."
+    ),
     "quota_exhausted": (
         "The AI account's usage allowance is exhausted. Check usage and billing; "
         "wait for the quota reset or select another account. Retrying now will not help."
@@ -117,6 +121,7 @@ NON_RETRYABLE_CODES: frozenset[str] = frozenset({
     "provider_not_configured",
     "model_not_configured",
     "model_unavailable",
+    "provider_request_refused",
     "quota_exhausted",
     "credit_exhausted",
     "budget_exhausted",
@@ -138,6 +143,18 @@ def is_retryable(code: str | None) -> bool:
 # an empty account, and a 413 is the endpoint's request size limit, not a
 # transient failure. Checked before message text for that reason.
 _UNAMBIGUOUS_STATUS = {402: "credit_exhausted", 413: "request_too_large"}
+
+_PROVIDER_ERROR_CODES = {
+    "locality_refused": "locality_refused",
+    "request_outcome_unknown": "outcome_unknown",
+    "subscription_model_unavailable": "model_unavailable",
+    "subscription_refused": "provider_request_refused",
+    "subscription_usage_limit": "quota_exhausted",
+    "subscription_rate_limited": "rate_limit",
+    "subscription_reconnect_required": "auth_expired",
+    "subscription_account_not_connected": "provider_not_configured",
+    "subscription_upstream_unavailable": "provider_unavailable",
+}
 
 _DNS_MARKERS = (
     "could not resolve host",
@@ -215,10 +232,8 @@ def classify_run_error(error: BaseException | None) -> RunErrorClass:
         # A provider's own code, kept on ModelProviderError, names these
         # exactly whatever the message says.
         provider_code = getattr(error, "code", None)
-        if provider_code == "locality_refused":
-            return RunErrorClass("locality_refused")
-        if provider_code == "request_outcome_unknown":
-            return RunErrorClass("outcome_unknown")
+        if isinstance(provider_code, str) and provider_code in _PROVIDER_ERROR_CODES:
+            return RunErrorClass(_PROVIDER_ERROR_CODES[provider_code])
 
         diagnostic = ""
         if isinstance(error, BaseException):

@@ -40,12 +40,17 @@ def _stream_model_error(error: Exception, model_name: str | None, model_id: str)
     # structured body still carries the provider's status, including before
     # the first output frame when the account route can safely recover.
     status = None
+    code = None
     if isinstance(error, APIError) and isinstance(error.body, dict):
         body = error.body.get("error", error.body)
         if isinstance(body, dict):
             status = stream_error_status(body)
-    return ModelProviderError(message=str(error), status_code=status or 502,
-                              model_name=model_name, model_id=model_id)
+            code = body.get("code")
+    failure = ModelProviderError(message=str(error), status_code=status or 502,
+                                 model_name=model_name, model_id=model_id)
+    if isinstance(code, str):
+        failure.code = code
+    return failure
 
 
 @dataclass

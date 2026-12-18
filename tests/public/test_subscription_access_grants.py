@@ -214,6 +214,35 @@ def test_quota_error_has_safe_reset_retry_and_public_core_classification():
     assert 'SECRET' not in json.dumps(error.public())
     assert classify_run_error(RuntimeError('Error code: 429 - '+json.dumps({'error':error.public()}))).code=='quota_exhausted'
 
+@pytest.mark.parametrize(('diagnostic','relay_status','code'), [
+    ({'type': 'invalid_request_error', 'message': "The 'PRIVATE-MODEL' model is not supported on this account."},
+     404, 'model_unavailable'),
+    ({'type': 'invalid_request_error', 'code': 'model_not_found', 'message': 'PRIVATE-DIAGNOSTIC'},
+     404, 'model_unavailable'),
+    ({'type': 'invalid_request_error', 'message': 'PRIVATE-DIAGNOSTIC'},
+     400, 'provider_request_refused'),
+])
+def test_subscription_refusal_survives_the_sdk_stream_without_leaking_diagnostics(diagnostic, relay_status, code):
+    import httpx
+    from openai import APIError
+    from openagent_core.core.public_errors import classify_run_error
+    from openagent_core.models.providers.openai.chat import _stream_model_error
+    from openagent_core.subscriptions.errors import completion_failure, stream_failure
+
+    failure = stream_failure('codex', {'type': 'response.failed', 'response': {'error': diagnostic}})
+    body = {'error': failure.public()}
+    assert failure.status == relay_status
+    assert failure.headers()['x-should-retry'] == 'false'
+    assert completion_failure('codex', body, 200).status == relay_status
+    assert 'PRIVATE' not in json.dumps(body)
+
+    sdk_error = APIError('SDK response', httpx.Request('POST', 'https://models.example'), body=body)
+    error = _stream_model_error(sdk_error, 'Subscribed model', 'model')
+    public = classify_run_error(error)
+    assert public.code == code
+    assert not public.retryable
+    assert 'PRIVATE' not in public.public_message
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('vendor', ['claude', 'codex'])
 async def test_grant_http_quota_is_safe_and_retains_retry_metadata(tmp_path, vendor):

@@ -352,6 +352,12 @@ when a provider uses HTTP 429. Retry transient failures within the host's
 budget. A host may relax a forced tool choice only for an explicit
 `unsupported_tool_choice` classification.
 
+Subscription relays preserve an explicit model refusal as `model_unavailable`
+in the durable run. Other provider request refusals use
+`provider_request_refused`. The two outcomes also survive errors carried
+inside an HTTP 200 stream. Both advise changing the input or model before
+trying again. Provider diagnostics stay out of public run records.
+
 Use `reconcileTurnCompletion` with the authored final text and committed
 effect receipts. When no final text was authored, the contract keeps
 confirmed, pending and uncertain effects available for a localized host
