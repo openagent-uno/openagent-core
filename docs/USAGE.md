@@ -381,3 +381,28 @@ context)` and authorize again, as the MCP Apps reader does.
 Historical messages without a saved invocation, ambiguous matches and
 databases without saved invocations are left unchanged; other database errors
 propagate. Reading a transcript writes nothing.
+
+## Host references in OA-UI
+
+A version 1 list item can carry a declarative entity reference. Enable the
+response UI as usual and describe only the host's available kinds, verified ID
+sources and supported filters in the domain instructions. For example, a host
+that offers record navigation could return a block like this one.
+
+```oa-ui
+{"version":1,"type":"list","title":"Matches","fallback":"Entry 12","items":[{"title":"Entry 12","entity":{"kind":"record","id":"obj_12","params":{"category":"active"}}}]}
+```
+
+Kind is a lowercase identifier of at most 48 characters. The opaque ID is
+bounded to 256 UTF-16 units. Optional params contain up to eight named strings
+of at most 160 UTF-16 units each. Validation copies only this data and removes
+item follow-up actions. Malformed or disabled references leave display text.
+Use response.disable.entity to strip references in a reader projection.
+Older readers see ordinary list content. Revalidate at render and navigation,
+including after replay. The host resolves current authorized state and owns
+all actions and confirmations. Never dispatch the kind as a route or spread
+params into navigation arguments. No URLs, commands, credentials or grants
+belong in a reference. The TypeScript contract is exported by
+@openagent/response-ui 0.2.0 as EntityReference.
+
+See [compatibility builds and verification](entity-qualification.md).

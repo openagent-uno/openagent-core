@@ -14,7 +14,14 @@ export interface Options extends Policy {
   };
   mapStyle?: string | false;
 }
+/** Never a route, capability or grant. Resolve against the current reader's scope. */
+export type EntityReference = {
+  readonly kind: string;
+  readonly id: string;
+  readonly params?: Readonly<Record<string, string>>;
+};
 export type Block = {
+  items?: { title: string; entity?: EntityReference; [key: string]: unknown }[];
   version: 1;
   type: string;
   title: string;

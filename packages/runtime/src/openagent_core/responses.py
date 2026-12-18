@@ -139,6 +139,34 @@ def _fallback(value):
     return ""
 
 
+def _entity_text(value, limit):
+    return (_label(value, limit) and value == value.strip()
+            and len(value.encode("utf-16-le", "surrogatepass")) <= 2 * limit
+            and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]", value))
+
+
+def _entity(value):
+    """Opaque references only. The reader owns resolution and all actions."""
+    if not isinstance(value, dict) or set(value) - {"kind", "id", "params"}:
+        return None
+    kind, identifier = value.get("kind"), value.get("id")
+    if (not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", kind)
+            or not _entity_text(identifier, 256)
+            or re.search(r"^(?:[/\\]|[a-zA-Z][a-zA-Z0-9+.\-]*://|(?i:javascript|data|file):)", identifier)):
+        return None
+    params = value.get("params", {})
+    if not isinstance(params, dict) or len(params) > 8:
+        return None
+    for key, text in params.items():
+        if (not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,31}", key)
+                or key in {"constructor", "prototype"} or not _entity_text(text, 160)):
+            return None
+    result = {"kind": kind, "id": identifier}
+    if params:
+        result["params"] = dict(params)
+    return result
+
+
 def validate_block(value, policy: ResponsePolicy = ResponsePolicy()) -> dict | None:
     """Only copy typed display fields. No tool handles, URLs or raw HTML."""
     if not isinstance(value, Mapping) or type(value.get("version")) is not int or value["version"] != 1:
@@ -200,6 +228,12 @@ def validate_block(value, policy: ResponsePolicy = ResponsePolicy()) -> dict | N
             if not isinstance(item, dict) or not _label(item.get("title"), 160):
                 return None
             safe = {k: item[k] for k in _ITEM_TEXT if _label(item.get(k))}
+            if kind == "list" and "entity" in item:
+                safe.pop("ask", None)
+                safe.pop("label", None)
+                entity = _entity(item["entity"])
+                if entity and policy.permits("entity"):
+                    safe["entity"] = entity
             if ("imageId" in safe and (not policy.permits("image")
                     or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", safe["imageId"]))):
                 del safe["imageId"]

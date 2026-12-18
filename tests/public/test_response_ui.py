@@ -61,6 +61,29 @@ class ResponseUITests(unittest.TestCase):
                        items=[dict(BLOCK["items"][0], color="url(x)")])
         self.assertEqual(validate_block(invalid), BLOCK)
 
+    def test_scoped_list_references_survive_history_and_replay(self):
+        from openagent_core.responses import ResponsePolicy, replay_for_reader, validate_block
+
+        ref = {"kind": "record", "id": "obj_1", "params": {"category": "next"}}
+        block = {"version": 1, "type": "list", "title": "Results", "fallback": "One",
+                 "items": [{"title": "One", "entity": ref, "ask": "do it", "label": "act"}]}
+        answer = project_final_answer({"text": fenced(block)}, policy=ResponsePolicy())
+        expected = [{"title": "One", "entity": ref}]
+        self.assertEqual(answer["parts"][0]["block"]["items"], expected)
+        for disabled in (frozenset(), frozenset({"entity"}), frozenset({"ui"})):
+            frame = replay_for_reader({"final_answer": answer}, ResponsePolicy(disabled))
+            part = frame["final_answer"]["parts"][0]
+            if "ui" in disabled:
+                self.assertEqual(part, {"kind": "text", "text": "One"})
+            else:
+                self.assertEqual(part["block"]["items"], [{"title": "One"}] if disabled else expected)
+        self.assertEqual(answer["parts"][0]["block"]["items"], expected)
+        for invalid in [None, [], dict(ref, id="https://invalid"), dict(ref, kind="/route"),
+                        dict(ref, id="a\nb"), dict(ref, action="go"), dict(ref, params={"x": 1}),
+                        dict(ref, params={"__proto__": "bad"}), dict(ref, params={"x": "y" * 161})]:
+            block["items"][0]["entity"] = invalid
+            self.assertEqual(validate_block(block)["items"], [{"title": "One"}])
+
     def test_discovery(self):
         group, = group_sources([SimpleNamespace(source_id="media-gen", name="generate_image")])
         self.assertNotIn("audio", group["description"])

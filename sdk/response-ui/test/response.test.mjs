@@ -225,3 +225,21 @@ test("render and interact at phone width using the distributed browser bundle", 
   assert.equal(await page.locator("tr:visible").count(), 1);
   assert.deepEqual(errors, []);
 });
+
+test("list references survive ordered content and never grant commands", () => {
+  const ref = {kind: "record", id: "obj_1", params: { category: "next" }};
+  const list = (entity) => ({version:1, type:"list", title:"Results", fallback:"One",
+    items:[{title:"One", entity, ask:"do it", label:"act"}]});
+  const result = parseResponse("See\n```oa-ui\n" + JSON.stringify(list(ref)) + "\n```");
+  const parts = orderedResponseParts([...result.parts,
+    {kind:"attachment",attachment:{artifact_id:"approved"}}], ["approved"]);
+  assert.deepEqual(parts.map(p=>p.kind), ["text","ui_block","attachment"]);
+  assert.deepEqual(parts[1].block.items, [{title:"One",entity:ref}]);
+  for (const entity of [null, [], {...ref,id:"https://example.test"}, {...ref,kind:"/route"},
+    {...ref,id:"a\nb"}, {...ref,action:"go"}, {...ref,params:{x:1}},
+    {...ref,params:JSON.parse('{"__proto__":"bad"}')}, {...ref,params:{x:"y".repeat(161)}}]) {
+    assert.deepEqual(validateBlock(list(entity)).items, [{title:"One"}]);
+  }
+  assert.deepEqual(validateBlock(list(ref), {disabled:["entity"]}).items, [{title:"One"}]);
+  assert.equal(validateBlock({...list(ref),type:"table"}).items[0].entity, undefined);
+});

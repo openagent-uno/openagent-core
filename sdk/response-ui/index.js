@@ -24,6 +24,25 @@ export function responseInstructions(options = {}) {
     : "";
 }
 
+const entityText = (value, limit) =>
+  label(value, limit) && value === value.trim() &&
+  !/[\x00-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]/u.test(value);
+
+function entityReference(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).some(key => !["kind", "id", "params"].includes(key))) return null;
+  const { kind, id, params = {} } = value;
+  if (typeof kind !== "string" || !/^[a-z][a-z0-9_]{0,47}$/.test(kind) ||
+      !entityText(id, 256) || /^(?:[/\\]|[a-z][a-z0-9+.\-]*:\/\/|(?:javascript|data|file):)/i.test(id))
+    return null;
+  if (!params || typeof params !== "object" || Array.isArray(params)) return null;
+  const entries = Object.entries(params);
+  if (entries.length > 8 || entries.some(([key, text]) =>
+      !/^[a-zA-Z][a-zA-Z0-9_]{0,31}$/.test(key) ||
+      ["constructor", "prototype"].includes(key) || !entityText(text, 160))) return null;
+  return entries.length ? { kind, id, params: Object.fromEntries(entries) } : { kind, id };
+}
+
 export function validateBlock(value, options = {}) {
   if (
     value?.version !== 1 ||
@@ -100,6 +119,12 @@ export function validateBlock(value, options = {}) {
         "ask",
         "label",
       ]);
+      if (type === "list" && Object.prototype.hasOwnProperty.call(item, "entity")) {
+        delete safe.ask;
+        delete safe.label;
+        const entity = entityReference(item.entity);
+        if (entity && !options.disabled?.includes("entity")) safe.entity = entity;
+      }
       if (
         options.disabled?.includes("image") ||
         !/^[\w-]{1,128}$/.test(safe.imageId || "")
