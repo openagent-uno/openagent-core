@@ -251,3 +251,4 @@ export {
   type ModelFailureKind,
   type TurnCompletion,
 } from './host-turn.js';
+export * from './hosted-tool-turn.js';

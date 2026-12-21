@@ -412,3 +412,23 @@ belong in a reference. The TypeScript contract is exported by
 @openagent/response-ui 0.2.0 as EntityReference.
 
 See [compatibility builds and verification](entity-qualification.md).
+
+## Embedded TypeScript tool turns
+
+Use `runHostedToolTurn` from `@openagent/sdk` for bounded in-process execution
+when the host already owns admission, durable history and authorization.
+The remote client and durable Python Runtime remain independently selectable.
+Supply a request, a positive step budget, a per-step `prepare` snapshot, a model
+port and an authorized `invoke` port. The catalog defaults to the offered names.
+For deferred discovery pass the exact authorized set as `allowedNames`.
+Revalidate permissions and deadlines in the ports, propagate the abort signal
+through transport and persist effect receipts before acknowledging writes.
+
+Only streamed prose is replayed with calls. The executor serializes effects,
+rejects invalid batches before dispatch, and never retries a tool. An explicit
+unsupported-choice decision permits one buffered retry before any output.
+Use `replaceContext` after invalidating evidence to discard old history,
+staged files and unexecuted calls. A successful `finalReply` ends the turn.
+On cancellation, reconcile any operations already dispatched with their owner.
+A limit result has no final text. Never interpret it as a success receipt.
+See `sdk/typescript/test/hosted-tool-turn.test.mjs` for executable examples.
