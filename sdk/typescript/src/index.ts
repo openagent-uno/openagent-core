@@ -49,10 +49,18 @@ export type AnswerPart =
   | { kind: "attachment"; attachment: Record<string, unknown> }
   | { kind: "ui_view"; view_id: string; revision: number }
   | { kind: "ui_block"; block: { version: 1; type: string; title: string; fallback: string; [key: string]: unknown } };
+/** Source credit verified by a managed executor. The logo URL is display metadata. */
+export interface ResultAttribution {
+  label: string;
+  url: string;
+  detail?: string;
+  logo_url?: string;
+}
 export interface FinalAnswer extends Record<string, unknown> {
   text: string;
   parts?: AnswerPart[];
   attachments?: Record<string, unknown>[];
+  result_attributions?: ResultAttribution[];
 }
 export interface RunFinalAnswer {
   run_id: string;

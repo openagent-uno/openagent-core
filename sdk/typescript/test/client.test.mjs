@@ -104,12 +104,15 @@ test('requirements discovery binds identity and explicit revision; uncertain pos
   }finally{await new Promise(resolve=>server.close(resolve));}
 });
 
-test('final answer uses the origin and preserves the authorized completion segment and order', async () => {
+test('final answer uses the origin and preserves the completion segment, order and verified credits', async () => {
   const attachment = {artifact_id: 'document', type: 'file'};
   const block = {version: 1, type: 'list', title: 'Summary', fallback: 'First', items: [{title: 'First'}]};
   const result = {run_id: 'origin', segment_run_id: 'resumed', final_answer: {
     text: 'Results: First', attachments: [attachment],
     parts: [{kind: 'text', text: 'Results: '}, {kind: 'ui_block', block}, {kind: 'attachment', attachment}],
+    result_attributions: [{
+      label: 'Fixture Data Office', url: 'https://example.org/dataset', logo_url: 'https://assets.example.org/source.svg',
+    }],
   }};
   const server = createServer((req, res) => {
     if (req.method !== 'GET' || req.url !== '/api/v1/runs/origin/final-answer') res.statusCode = 404;

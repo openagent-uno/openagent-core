@@ -124,13 +124,14 @@ A host-managed executor can define the synchronous
 `verified_result_attributions(name, arguments, result, context)` hook.
 Return a tuple of `openagent_core.ResultAttribution` values or mappings for a
 successful result that must carry credit, or `()` when no credit applies.
-Each entry provides a plain-text `label`, a public HTTPS `url` and an optional
-`detail` describing the projection. A mapping has only these keys, so an
+Each entry provides a plain-text `label` and a public HTTPS `url`. It may also
+provide a `detail` describing the projection and a public HTTPS `logo_url`
+identifying a stable source logo. A mapping accepts only these keys, so an
 independent adapter can implement the hook without importing Core. Core checks
-URL syntax without contacting the URL. The trusted adapter ensures the URL is
-public and consistent with the source contract, and supplies credit without
-account links, credentials or recipient identifiers. Tool payload fields and
-remote metadata alone do not declare credit.
+URL syntax and rejects embedded credentials. The trusted adapter ensures the
+URLs are public and consistent with the source contract, and supplies credit
+without account links, credentials or recipient identifiers. Tool payload
+fields and remote metadata alone do not declare credit.
 
 Details may contain literal square brackets, such as a year or an edition
 in a credit notice. The structured input retains the original plain text.
@@ -175,6 +176,30 @@ assistant text while preserving the original message order. A missing model boun
 an errored or cancelled run has no attested final answer. Successful runs
 without credits retain the existing wire format and text. Custom executors
 and direct, non-admitted streams retain their own presentation paths.
+
+If a verified credit has a logo, the authorized done event and any attested
+`final_answer` also carry an optional `result_attributions` array with the
+verified credits in their original order. The same array is available when
+reading the final answer or the terminal event again. A delta-only run carries
+it on the `run.result_attribution` event without adding an attested answer.
+Runs that supply only text credits retain their existing envelope. The plain
+credit in `text` and `parts` remains the fallback for all clients.
+
+```json
+{
+  "result_attributions": [
+    {
+      "label": "Fixture Data Office",
+      "url": "https://example.org/dataset",
+      "logo_url": "https://assets.example.org/source.svg"
+    }
+  ]
+}
+```
+
+Core carries the logo URL as metadata. It does not resolve or fetch the asset,
+add an attachment, or authorize loading remote content. A consumer can render
+a recognized asset under its own presentation and network policy.
 
 Deterministic regressions in `tests/public/test_final_answer.py` and
 `tests/public/test_final_answer_media_scope.py` cover the real

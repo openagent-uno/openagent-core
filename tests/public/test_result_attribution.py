@@ -23,6 +23,12 @@ from openagent_storage_sqlite import SqliteRuntimeStore
 
 
 SOURCE_CREDIT = ResultAttribution("Fixture Data Office", "https://example.org/dataset#record", "Units normalized.")
+SOURCE_LOGO = "https://assets.example.org/source.svg"
+LOGO_CREDIT = {
+    "label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": SOURCE_CREDIT.detail, "logo_url": SOURCE_LOGO,
+}
+FORGED_CREDIT = {"label": "Unverified source", "url": "https://elsewhere.invalid",
+                 "logo_url": "https://elsewhere.invalid/forged.svg"}
 ANSWER = "The reported value is 41."
 CREDIT_LINE = "Source — Fixture Data Office (https://example.org/dataset#record) — Units normalized."
 BRACKET_DETAIL = "Database rights [2024]."
@@ -71,6 +77,10 @@ class _Source:
                 return ()
         if arguments.get("invalid_credit"):
             return ({"label": "Source", "url": "http://example.org/unsafe"},)
+        if arguments.get("invalid_logo"):
+            return ({**LOGO_CREDIT, "logo_url": "https://name:secret@example.org/asset.svg"},)
+        if arguments.get("logo_credit"):
+            return (LOGO_CREDIT,)
         if arguments.get("bracket_credit"):
             return ({"label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": BRACKET_DETAIL},)
         if arguments.get("structural"):
@@ -109,7 +119,8 @@ class _Agent:
         catalog = current_runtime().capabilities
         answer = ANSWER
         has_file = message in {"file", "file-binding-replaced"}
-        if message in {"journal", "journal-delta-only", "journal-bracket-credit"}:
+        journal = {"journal", "journal-delta-only", "journal-bracket-credit", "journal-logo", "journal-logo-delta-only"}
+        if message in journal:
             yield {"kind": "delta", "text": "Checking."}
         if message != "ordinary":
             source = "user-source" if message == "untrusted" else "trusted-source"
@@ -118,6 +129,9 @@ class _Agent:
                 "fail": message in {"tool-error", "native-error"}, "native_error": message == "native-error",
                 "structural": message == "trusted", "invalid_credit": message == "invalid-credit",
                 "bracket_credit": message == "journal-bracket-credit",
+                "invalid_logo": message == "invalid-logo",
+                "logo_credit": message in {"journal-logo", "journal-logo-delta-only", "logo-binding-replaced",
+                                           "untrusted"},
             }
             if has_file:
                 arguments["file"] = True
@@ -132,7 +146,7 @@ class _Agent:
                 same_credit = await catalog.resolve_tool_ref("another-source", "read", current)
                 await catalog.call_tool(same_credit, {}, current)
                 self.policy.revoked_tool = "another-source/read"
-            if message in {"binding-replaced", "file-binding-replaced"}:
+            if message in {"binding-replaced", "file-binding-replaced", "logo-binding-replaced"}:
                 self.source.replaced_binding = True
         if message == "revoked":
             self.policy.revoked = True
@@ -141,15 +155,18 @@ class _Agent:
             await asyncio.Event().wait()
         if message == "model-error":
             raise RuntimeError("Synthetic model error after a tool result")
-        if message in {"journal", "journal-delta-only", "journal-bracket-credit"}:
-            yield {"kind": "delta", "text": ANSWER}
-            if message == "journal-delta-only":
+        if message in journal:
+            yield {"kind": "delta", "text": ANSWER, "result_attributions": [FORGED_CREDIT]}
+            if message in {"journal-delta-only", "journal-logo-delta-only"}:
                 return
         else:
             yield {"kind": "delta", "text": "Checking. "}
         yield {"kind": "done", "text": "Checking. " + answer,
                "result_attribution": "Unverified credit from the model stream",
-               "final_answer": None if message == "no-attestation" else {"text": answer}}
+               "result_attributions": [FORGED_CREDIT],
+               "final_answer": None if message == "no-attestation" else {
+                   "text": answer, "result_attributions": [FORGED_CREDIT],
+               }}
 
 
 class ResultAttributionValidation(unittest.TestCase):
@@ -165,6 +182,16 @@ class ResultAttributionValidation(unittest.TestCase):
         for detail in ("Text\n[2024]", "<b>[2024]</b>", "Code `[2024]`", "x" * 319 + "[]"):
             with self.subTest(detail=detail), self.assertRaises(ValueError):
                 ResultAttribution(SOURCE_CREDIT.label, SOURCE_CREDIT.url, detail)
+
+    def test_logo_requires_a_bounded_https_url_without_credentials(self):
+        source = ResultAttribution(SOURCE_CREDIT.label, SOURCE_CREDIT.url, logo_url=SOURCE_LOGO)
+        self.assertEqual(SOURCE_LOGO, source.logo_url)
+        for logo in ("", "http://assets.example.org/source.svg", "//assets.example.org/source.svg",
+                     "https://account:secret@assets.example.org/source.svg",
+                     "data:image/svg+xml,fixture", "https://assets.example.org/source\n.svg",
+                     "https://assets.example.org/" + "a" * 1024, 17):
+            with self.subTest(logo=logo), self.assertRaises(ValueError):
+                ResultAttribution(SOURCE_CREDIT.label, SOURCE_CREDIT.url, logo_url=logo)
 
     def test_bracketed_detail_is_literal_in_text_and_markdown(self):
         from markdown_it import MarkdownIt
@@ -236,6 +263,7 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("result_attribution", (await self._frames(second, self.bob))[-1])
         live = (await self._frames(first, self.alice))[-1]
         self.assertEqual(first.output, live["text"])
+        self.assertNotIn("result_attributions", live)
         self.assertEqual(1, live["text"].count(CREDIT_LINE))
         self.assertEqual(first.output, "".join(part["text"] for part in live["parts"]))
         expected = {"text": ANSWER + "\n\n" + CREDIT_LINE,
@@ -252,6 +280,47 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.output, replay["text"])
         next_turn = await self._terminal(await self._submit("ordinary", self.alice), self.alice)
         self.assertEqual("Checking. " + ANSWER, next_turn.output)
+
+    async def test_logo_is_separate_metadata_in_terminal_and_reopened_replay(self):
+        run = await self._terminal(await self._submit("journal-logo", self.alice), self.alice)
+        self.assertEqual("success", run.status)
+        frames = await self._frames(run, self.alice)
+        self.assertTrue(all("result_attributions" not in frame for frame in frames[:-1]))
+        live = frames[-1]
+        self.assertEqual([LOGO_CREDIT], live["result_attributions"])
+        answer = live["final_answer"]
+        self.assertEqual(ANSWER + "\n\n" + CREDIT_LINE, answer["text"])
+        self.assertEqual([{"kind": "text", "text": answer["text"]}], answer["parts"])
+        self.assertEqual([], answer["attachments"])
+        self.assertEqual([LOGO_CREDIT], answer["result_attributions"])
+        self.assertEqual(answer, (await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+        with self.assertRaises(PermissionError):
+            await self.runtime.final_answer(run.run_id, self.bob)
+        with self.assertRaises(PermissionError):
+            await self.runtime.events(run.run_id, 0, self.bob)
+
+        await self.db.close()
+        await self.db.connect()
+        inspection = SessionInspection(self.db, self.policy)
+        context = ManagementContext(self.alice.initiator, "agent")
+        snapshot = await inspection.live_runs(context, self.alice.session_id)
+        replay = next(event["payload"] for event in snapshot["runs"][0]["events"]
+                      if event["payload"].get("kind") == "done")
+        self.assertEqual(answer, replay["final_answer"])
+        self.assertEqual([LOGO_CREDIT], replay["result_attributions"])
+        journal = await inspection.transcript(context, self.alice.session_id)
+        assistants = [m for m in journal["messages"] if m.get("runId") == run.run_id and m["role"] == "assistant"]
+        self.assertNotIn("result_attributions", assistants[0])
+        self.assertEqual([LOGO_CREDIT], assistants[-1]["result_attributions"])
+
+    async def test_delta_only_logo_replays_as_verified_credit_without_attesting_an_answer(self):
+        run = await self._terminal(await self._submit("journal-logo-delta-only", self.alice), self.alice)
+        self.assertEqual("success", run.status)
+        self.assertTrue(run.output.endswith(CREDIT_LINE))
+        events = await self.runtime.events(run.run_id, 0, self.alice)
+        credit, = (event.payload for event in events if event.kind == "run.result_attribution")
+        self.assertEqual({"text": CREDIT_LINE, "result_attributions": [LOGO_CREDIT]}, credit)
+        self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
 
     async def test_reopened_journal_keeps_credit_once_after_the_tool(self):
         for mode in ("journal", "journal-delta-only"):
@@ -303,17 +372,25 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
                 run = await self._terminal(await self._submit(mode, self.alice), self.alice)
                 self.assertEqual("success", run.status)
                 self.assertEqual("Checking. " + ANSWER, run.output)
-                self.assertEqual(ANSWER, (await self.runtime.final_answer(run.run_id, self.alice)).final_answer["text"])
+                live = (await self._frames(run, self.alice))[-1]
+                self.assertNotIn("result_attributions", live)
+                answer = (await self.runtime.final_answer(run.run_id, self.alice)).final_answer
+                self.assertEqual(ANSWER, answer["text"])
+                self.assertNotIn("result_attributions", answer)
 
     async def test_credit_does_not_invent_attestation_or_survive_failed_publication(self):
         run = await self._terminal(await self._submit("no-attestation", self.alice), self.alice)
         self.assertIn(CREDIT_LINE, (await self._frames(run, self.alice))[-1]["text"])
         self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
-        for mode in ("model-error", "invalid-credit", "revoked"):
+        for mode in ("model-error", "invalid-credit", "invalid-logo", "logo-binding-replaced", "revoked"):
             with self.subTest(mode=mode):
+                self.policy.revoked = False
+                self.source.replaced_binding = False
                 run = await self._terminal(await self._submit(mode, self.alice), self.alice)
                 self.assertEqual("failed", run.status)
-                self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
+                frames = await self._frames(run, self.alice)
+                self.assertNotIn(CREDIT_LINE, str(frames))
+                self.assertTrue(all("result_attributions" not in frame for frame in frames))
                 self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
 
     async def test_cancelled_run_has_no_attributed_final(self):

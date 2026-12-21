@@ -143,7 +143,10 @@ class AgentExecutor:
                 raise ValueError("A model override requires a host-supplied ModelCatalog adapter")
             model = await models.resolve(request.model_ref, context)
         chunks = []
-        from .result_attribution import RESULT_ATTRIBUTION_EVENT, attribution_suffix, run_result_attributions
+        from .result_attribution import (
+            RESULT_ATTRIBUTION_EVENT, RESULT_ATTRIBUTIONS_FIELD, attribution_metadata, attribution_suffix,
+            run_result_attributions,
+        )
         from .stream.content_parts import ContentMarkerStreamFilter
         marker_filter = ContentMarkerStreamFilter()
         async def can_publish() -> None:
@@ -180,6 +183,9 @@ class AgentExecutor:
             async for event in self.agent.run_stream(message,session_id=request.session_id,
                     attachments=list(request.attachments),on_status=status,model_override=model,
                     author={"kind":context.author.kind,"handle":context.author.key}):
+                if RESULT_ATTRIBUTIONS_FIELD in event:
+                    event = dict(event)
+                    event.pop(RESULT_ATTRIBUTIONS_FIELD)
                 kind = event.get("kind")
                 if final_only() and kind not in {"done", "error"}:
                     # Background proposals publish one authorized conclusion.
@@ -390,6 +396,7 @@ class AgentExecutor:
                     # replaying the done text over the original model deltas.
                     if credit_text:
                         event["result_attribution"] = credit_text
+                        event.update(attribution_metadata(attributions))
                     else:
                         event.pop("result_attribution", None)
                 elif kind == "error":
@@ -415,7 +422,7 @@ class AgentExecutor:
                 result += "\n\n" + credit_text
                 # Delta-only agents have no done frame to carry the suffix.
                 await runtime.services.store.append_event(
-                    request.run_id, RESULT_ATTRIBUTION_EVENT, {"text": credit_text},
+                    request.run_id, RESULT_ATTRIBUTION_EVENT, {"text": credit_text, **attribution_metadata(attributions)},
                 )
         return result, bool(final_answer and final_answer["attachments"])
 

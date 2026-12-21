@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from .contracts import ResourceRef, require_authorized
 from .memory.operational.repository import answering_model
+from .result_attribution import RESULT_ATTRIBUTIONS_FIELD, stored_attribution_metadata
 from .runtime import runtime_scope
 
 
@@ -241,10 +242,14 @@ class SessionInspection:
                     selected.append(ref)
             final = reauthorize_answer(answer, selected, unavailable=unavailable,
                 policy=response_policy, verified_views=[p for p in public if p["kind"] == "ui_view"])
-        return {**frame,"text":"".join(p["text"] if p["kind"]=="text" else p["block"]["fallback"]
+        result = {**frame,"text":"".join(p["text"] if p["kind"]=="text" else p["block"]["fallback"]
             for p in public if p["kind"] in ("text", "ui_block")).strip(),
             "parts":public,"attachments":[p["attachment"] for p in public if p["kind"]=="attachment"],
             "final_answer":final}
+        result.pop(RESULT_ATTRIBUTIONS_FIELD, None)
+        if not failed:
+            result.update(stored_attribution_metadata(frame))
+        return result
 
     async def live_runs(self,context,session_id,*,limit=8):
         """Bounded canonical stream snapshots, without authority/credential data.
@@ -307,7 +312,7 @@ class SessionInspection:
         for run in runs:
             run_id = str(run.get("run_id") or "")
             row = await (await conn.execute(
-                "SELECT id,input_json,metadata_json FROM session_runs WHERE tenant_id=? AND session_id=? AND "
+                "SELECT id,input_json,metadata_json,status FROM session_runs WHERE tenant_id=? AND session_id=? AND "
                 "(id=? OR (id=? AND (json_extract(raw_envelope_json,'$.run_id')=? OR json_extract(raw_envelope_json,'$.id')=?))) "
                 "ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END LIMIT 1",
                 (context.tenant_id,session_id,run_id,f"run:{session_id}:{run_id}",run_id,run_id,run_id))).fetchone()
@@ -382,13 +387,15 @@ class SessionInspection:
             if terminal is not None:
                 frame = await self._public_output_frame(
                     context, session_id, json.loads(terminal[0]), response_policy=policy,
+                    run_status=row["status"] if row is not None else None,
                     journal_messages=raw_messages if run.get("_journal_streamed") else None)
                 if isinstance(frame.get("parts"),list):
                     final = next((i for i in range(len(raw_messages)-1,-1,-1)
                         if isinstance(raw_messages[i],dict) and raw_messages[i].get("role")=="assistant"
                         and not raw_messages[i].get("from_history") and not raw_messages[i].get("tool_calls")),None)
                     if final is not None:
-                        public = {key:frame[key] for key in ("text","parts","attachments")}
+                        public = {key:frame[key] for key in ("text", "parts", "attachments", RESULT_ATTRIBUTIONS_FIELD)
+                                  if key in frame}
                         messages[(run_id,final,"assistant")] = public
             for key, message_id in forkable.items():
                 messages[key] = {**messages.get(key, {}), "message_id": message_id}
