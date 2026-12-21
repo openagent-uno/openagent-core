@@ -79,6 +79,7 @@ with authenticated read-only discovery and unchanged original execution bounds.
 [Embedding beta 170](releases/v1.1.0-beta.170.md) covers manual automation request identity and recovery.
 
 [Core 1.2.0 beta 11](releases/v1.2.0-beta.11.md) preserves actionable subscription model failures.
+[Core 1.2.0 beta 12](releases/v1.2.0-beta.12.md) preserves optional logo references in verified result attributions.
 
 ## Architecture and use
 
