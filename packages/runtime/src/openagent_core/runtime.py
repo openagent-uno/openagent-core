@@ -339,6 +339,7 @@ class Runtime:
         self._close_waiters = 0
         self._started_modules: list[RuntimeModule] = []
         self._tasks: dict[str, asyncio.Task] = {}
+        self._spawns: dict[str, set[asyncio.Task]] = {}
         self._child_slots: dict[int, asyncio.Semaphore] = {}
         self._child_chain_slots: dict[tuple[str, int], tuple[asyncio.Semaphore, int]] = {}
         self._sessions: dict[tuple[str, str], _SessionLock] = {}
@@ -1091,23 +1092,24 @@ class Runtime:
                             # webhook fence. Recheck its trusted inherited
                             # context immediately before executor/model IO.
                             await privacy.origins_for_execution(context,request.run_id)
-                        binding=self.service(RunContextBinding)
-                        if binding is None:
-                            result=await executor.execute(request,context,self)
-                        else:
-                            # The host's run-scoped capabilities exist for exactly
-                            # this execution; the executor sees the bound context.
-                            async with binding.bind(request,context) as bound:
-                                if (bound.tenant_id,bound.session_id,bound.initiator)!=(context.tenant_id,context.session_id,context.initiator):
-                                    raise PermissionError('A run binding must keep the verified identity')
-                                # Its sources were registered after admission: the run
-                                # sees the catalog as it is once they are mounted.
-                                bound_revision=self.capabilities.snapshot_revision()
-                                self._run_capability_revisions[request.run_id]=bound_revision
-                                with execution_scope(self,bound,request.run_id,
-                                                     module_generation=graph.profile.generation,
-                                                     capability_revision=bound_revision):
-                                    result=await executor.execute(request,bound,self)
+                        async with self._own_spawns(request.run_id):
+                            binding=self.service(RunContextBinding)
+                            if binding is None:
+                                result=await executor.execute(request,context,self)
+                            else:
+                                # The host's run-scoped capabilities exist for exactly
+                                # this execution; the executor sees the bound context.
+                                async with binding.bind(request,context) as bound:
+                                    if (bound.tenant_id,bound.session_id,bound.initiator)!=(context.tenant_id,context.session_id,context.initiator):
+                                        raise PermissionError('A run binding must keep the verified identity')
+                                    # Its sources were registered after admission: the run
+                                    # sees the catalog as it is once they are mounted.
+                                    bound_revision=self.capabilities.snapshot_revision()
+                                    self._run_capability_revisions[request.run_id]=bound_revision
+                                    with execution_scope(self,bound,request.run_id,
+                                                         module_generation=graph.profile.generation,
+                                                         capability_revision=bound_revision):
+                                        result=await executor.execute(request,bound,self)
                         await self._authorize(context,'run.publish',request.session_id,context.tenant_id)
                         # Cancellation is an intention until execution ends.
                         record=await self.services.store.get(request.run_id)
@@ -1311,15 +1313,40 @@ class Runtime:
         await self._authorize(context,'run.cancel',record.session_id,record.tenant_id)
         if record.terminal:
             return record
-        record=await self.services.store.request_cancel(run_id)
-        task=self._tasks.get(run_id)
-        if task is not None and not task.done():
+        # Self-cancellation or a member stopping its own ancestor cannot
+        # wait for the drain that includes this caller. Signal only after
+        # authorization and return the durable intention to that caller.
+        caller = current_run_id() if current_runtime() is self else None
+        seen = set()
+        while caller and caller not in seen:
+            if caller == run_id:
+                record = await self.services.store.request_cancel(run_id)
+                task = self._tasks.get(run_id)
+                if task is not None and not record.terminal and not task.cancelling():
+                    task.cancel()
+                return record
+            seen.add(caller)
+            caller_record = await self.services.store.get(caller)
+            caller = caller_record.parent_run_id if caller_record is not None else None
+        from .persistence import complete_before_cancelling
+        return await complete_before_cancelling(self._cancel_owned_run(run_id))
+
+    async def _cancel_owned_run(self, run_id: str) -> RunRecord:
+        """Stop the authorized run, or our own admitted child, by exact ID."""
+        record = await self.services.store.request_cancel(run_id)
+        task = self._tasks.get(run_id)
+        if task is None or record.terminal:
+            return record
+        if not task.cancelling():
             task.cancel()
-            await asyncio.gather(task,return_exceptions=True)
-            # Includes cancellation before the coroutine starts.
-            record=await self.services.store.transition(run_id,'cancelled')
-            self._tasks.pop(run_id,None)
-        return record
+        await asyncio.gather(task, return_exceptions=True)
+        # A task cancelled before its first instruction never entered
+        # _execute's finally block. Only release the exact task we own.
+        if self._tasks.get(run_id) is task:
+            self._tasks.pop(run_id)
+            self._run_capability_revisions.pop(run_id, None)
+            self._run_graphs.pop(run_id).release()
+        return await self.services.store.transition(run_id, "cancelled")
 
     async def wait(self, run_id: str, context: ExecutionContext) -> RunRecord:
         # The accepted run may belong to another runtime process sharing this
@@ -1390,6 +1417,26 @@ class Runtime:
                         agent = getattr(self.services.executor,'agent',None)
                         await agent.release_session(context.session_id)
 
+    @asynccontextmanager
+    async def _own_spawns(self, run_id: str):
+        """End structured delegations before releasing this turn's session.
+
+        A tool can run in a separate provider task. Its await chain need not
+        include the executor, so lifetime cannot depend on that chain alone.
+        Independent submissions and stream observers never join this set.
+        """
+        from .persistence import complete_before_cancelling
+        pending = self._spawns[run_id] = set()
+        try:
+            yield
+        finally:
+            del self._spawns[run_id]
+            if pending:
+                for task in pending:
+                    if not task.cancelling():
+                        task.cancel()
+                await complete_before_cancelling(asyncio.gather(*pending, return_exceptions=True))
+
     async def spawn(self, request: RunRequest, context: ExecutionContext, *, deferred: bool = False) -> RunRecord:
         parent_id=current_run_id()
         if parent_id is None or current_runtime() is not self or current_execution_context() != context:
@@ -1443,26 +1490,38 @@ class Runtime:
         # Authorization/parent liveness may change while awaiting capacity.
         await self._authorize(context,"run.delegate",context.session_id,context.tenant_id)
         parent = await self.get_run(parent_id, context)
-        if parent.status != "running":
+        pending = self._spawns.get(parent_id)
+        if pending is None or parent.status != "running" or parent.cancel_requested:
             raise PermissionError("The parent execution is no longer running")
-        author=PrincipalRef(context.authority.authority,context.tenant_id,self.settings.agent_id,"agent")
-        child=context.child(session_id=request.session_id,run_id=parent_id,agent=author,deferred=deferred)
-        record=await self.submit(request,child)
-        link = {"child_session_id": record.session_id, "child_run_id": record.run_id}
-        # Capture the exact in-flight invocation, even when parallel tools
-        # delegate to the same member. Child admission has already committed.
-        if call_id := current_provider_tool_call_id():
-            link["provider_tool_call_id"] = call_id
-        await self.services.store.append_event(parent_id, "run.child", link)
+        author = PrincipalRef(context.authority.authority, context.tenant_id, self.settings.agent_id, "agent")
+        child = context.child(session_id=request.session_id, run_id=parent_id, agent=author, deferred=deferred)
+        task = asyncio.create_task(self._run_spawn(request, child, parent_id))
+        pending.add(task)
         try:
-            return await self.wait(record.run_id,child)
-        except asyncio.CancelledError:
-            await self.services.store.request_cancel(record.run_id)
-            task=self._tasks.get(record.run_id)
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task,return_exceptions=True)
-            await self.services.store.transition(record.run_id,"cancelled")
+            return await task
+        finally:
+            pending.discard(task)
+
+    async def _run_spawn(self, request: RunRequest, child: ExecutionContext, parent_id: str) -> RunRecord:
+        from .persistence import complete_before_cancelling
+        record = None
+
+        async def admit():
+            nonlocal record
+            record = await self.submit(request, child)
+
+        try:
+            # Admission can commit after the caller was cancelled. Capture
+            # its actual record (including idempotent retries) before cleanup.
+            await complete_before_cancelling(admit())
+            link = {"child_session_id": record.session_id, "child_run_id": record.run_id}
+            if call_id := current_provider_tool_call_id():
+                link["provider_tool_call_id"] = call_id
+            await self.services.store.append_event(parent_id, "run.child", link)
+            return await self.wait(record.run_id, child)
+        except BaseException:
+            if record is not None and record.parent_run_id == parent_id and not record.terminal:
+                await complete_before_cancelling(self._cancel_owned_run(record.run_id))
             raise
 
     async def children(self, run_id: str, context: ExecutionContext) -> tuple[RunRecord,...]:

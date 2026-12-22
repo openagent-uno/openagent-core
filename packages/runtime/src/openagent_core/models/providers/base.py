@@ -31,6 +31,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from openagent_core.configuration import runtime_environment
+from openagent_core.persistence import complete_before_cancelling
 from openagent_core.core.runtime_errors import (
     AgentRunException,
     ContextWindowExceededError,
@@ -2819,7 +2820,6 @@ class Model(ABC):
         # Process async generators with real-time event streaming using asyncio.Queue
         async_generator_outputs: Dict[int, Tuple[Any, str, Optional[BaseException]]] = {}
         event_queue: asyncio.Queue = asyncio.Queue()
-        active_generators_count: int = len(async_generator_results)
 
         # Create background tasks for each async generator
         async def process_async_generator(result, generator_id):
@@ -2882,32 +2882,30 @@ class Model(ABC):
                 # Store the exception
                 async_generator_outputs[generator_id] = (result, "", e)
 
-            # Signal that this generator is done
-            await event_queue.put(("GENERATOR_DONE", generator_id))
+        # A lazy tool (including Team delegation) executes in the iterator
+        # worker. Its lifetime ends with this response even on aclose() at a
+        # yield. The completion callback also wakes us if the worker was
+        # cancelled before it could enter its coroutine.
+        pending = set()
+        try:
+            for i, result in enumerate(async_generator_results):
+                task = asyncio.create_task(process_async_generator(result, i))
+                pending.add(task)
+                task.add_done_callback(event_queue.put_nowait)
 
-        # Start all async generator tasks
-        generator_tasks = []
-        for i, result in enumerate(async_generator_results):
-            task = asyncio.create_task(process_async_generator(result, i))
-            generator_tasks.append(task)
-
-        # Stream events from the queue as they arrive
-        completed_generators_count = 0
-        while completed_generators_count < active_generators_count:
-            try:
+            while pending:
                 event = await event_queue.get()
-
-                # Check if this is a completion signal
-                if isinstance(event, tuple) and event[0] == "GENERATOR_DONE":
-                    completed_generators_count += 1
+                if isinstance(event, asyncio.Task):
+                    pending.remove(event)
+                    event.result()  # Propagate independent worker cancellation.
                     continue
-
-                # Yield the actual event
                 yield event
-
-            except Exception as e:
-                log_error(f"Error processing async generator event: {str(e)}")
-                break
+        finally:
+            if pending:
+                for task in pending:
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
+                await complete_before_cancelling(asyncio.gather(*pending, return_exceptions=True))
 
         # Now process all results (non-async generators and completed async generators)
         for i, original_result in enumerate(results):

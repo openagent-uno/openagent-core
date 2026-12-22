@@ -388,6 +388,101 @@ class TeamRuntimeDelegation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(children[0].parent_run_id, "parent")
         self.assertEqual(self.executor.outputs, [])
 
+    async def test_authorized_caller_does_not_wait_for_its_own_cancellation(self):
+        async def stop(request, ctx, runtime):
+            await runtime.cancel(request.run_id, ctx)
+            await asyncio.sleep(0)
+            self.fail("self-cancelled work continued")
+
+        self.executor.parent_hook = stop
+        self.assertEqual((await self.run_parent()).status, "cancelled")
+
+    async def test_authorized_member_can_stop_its_parent_without_cyclic_wait(self):
+        async def stop(request, ctx, runtime):
+            await runtime.cancel(ctx.parent_run_id, ctx)
+            await asyncio.Event().wait()
+
+        self.executor.child_hook = stop
+        self.assertEqual((await self.run_parent()).status, "cancelled")
+        children = await self.runtime.children("parent", self.context)
+        self.assertEqual([child.status for child in children], ["cancelled"])
+
+    async def test_cancelling_streamed_provider_iteration_stops_the_actual_member(self):
+        self.executor.provider_iteration = True
+        self.executor.stream = True
+        self.executor.child_mode = "hold"
+        await self.runtime.submit(self.request(), self.context)
+        await asyncio.wait_for(self.executor.child_started.wait(), 3)
+        result = await asyncio.wait_for(self.runtime.cancel("parent", self.context), 3)
+        self.assertEqual(result.status, "cancelled")
+        children = await self.runtime.children("parent", self.context)
+        self.assertEqual([child.status for child in children], ["cancelled"])
+        self.assertEqual(self.executor.outputs, [])
+
+    async def test_steer_drains_detached_member_before_replacement_can_act(self):
+        # A provider may consume a tool in its own task, outside the parent's
+        # await chain. Its admission still belongs to the exact old turn.
+        old_tool = []
+        released = asyncio.Event()
+        actions = []
+
+        async def child(request, ctx, runtime):
+            if ctx.parent_run_id == "parent":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0)
+                    released.set()
+            else:
+                actions.append((ctx.parent_run_id, released.is_set()))
+
+        async def parent(request, ctx, runtime):
+            if request.run_id == "parent":
+                old_tool.append(asyncio.create_task(
+                    self.invoke_team_tool(self.executor, request, ctx, runtime)))
+                await asyncio.Event().wait()
+
+        self.executor.parent_hook = parent
+        self.executor.child_hook = child
+        await self.runtime.submit(self.request(), self.context)
+        await asyncio.wait_for(self.executor.child_started.wait(), 3)
+        replacement = replace(self.request(run_id="replacement"), steer_run_id="parent")
+        await self.runtime.submit(replacement, self.context)
+        result = await asyncio.wait_for(self.runtime.wait("replacement", self.context), 4)
+        self.assertEqual(result.status, "success")
+        self.assertEqual(actions, [("replacement", True)])
+        self.assertTrue(old_tool[0].done())
+        self.assertEqual([r.status for r in await self.runtime.children("parent", self.context)],
+                         ["cancelled"])
+
+    async def test_cancellation_after_accept_before_submit_returns_owns_child(self):
+        self.executor.child_mode = "hold"
+        admitted = asyncio.Event()
+        release = asyncio.Event()
+        submit = self.runtime.submit
+
+        async def paused(request, ctx):
+            record = await submit(request, ctx)
+            if ctx.parent_run_id is not None:
+                admitted.set()
+                await release.wait()
+            return record
+
+        with patch.object(self.runtime, "submit", paused):
+            await self.runtime.submit(self.request(), self.context)
+            await asyncio.wait_for(admitted.wait(), 3)
+            await asyncio.wait_for(self.executor.child_started.wait(), 3)
+            stop = asyncio.create_task(self.runtime.cancel("parent", self.context))
+            try:
+                async with asyncio.timeout(3):
+                    while not (await self.runtime.get_run("parent", self.context)).cancel_requested:
+                        await asyncio.sleep(0)
+            finally:
+                release.set()
+            self.assertEqual((await asyncio.wait_for(stop, 3)).status, "cancelled")
+            self.assertEqual([r.status for r in await self.runtime.children("parent", self.context)],
+                             ["cancelled"])
+
     async def test_default_policy_refuses_a_subagent_spawning_a_subagent(self):
         self.executor.nested_children = 1
         self.assertEqual((await self.run_parent()).status, "failed")

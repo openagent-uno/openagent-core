@@ -30,6 +30,18 @@ Reading the target for this check does not attribute its documents to a
 queued follow-up. The new executor records protected sources when it actually
 uses the history. Revoked access still prevents steering.
 
+An executor owns the members it starts with `Runtime.spawn`. Cancellation,
+timeout or closing a provider tool stream stops its outstanding iterator
+workers and waits for cleanup. If a provider started a member in a separate
+task, the runtime also drains that member before the next turn can use the
+session. Cancellation during admission waits for the actual accepted child
+ID. A caller stopping itself or its ancestor receives the cancellation
+request immediately so that it can unwind. Independent submissions retain
+their own lifetimes. Detaching a chat reader leaves execution active.
+
+Stopping a tool cannot undo work already accepted by an external service.
+Inspect the destination before retrying an action with an uncertain result.
+
 A detached, failed or cancelled stream must not bind text or attachments to
 a later turn by sequence. For older conversations the reader can recognize
 a lone stale text part from the preceding question. It displays the current
