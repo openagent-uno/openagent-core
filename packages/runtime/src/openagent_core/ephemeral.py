@@ -372,7 +372,7 @@ class EphemeralToolTurn:
             async with asyncio.timeout(request.timeout_seconds):
                 result = await self._run(request, context, outstanding, messages)
             if request.assess_response:
-                return await self._assess(context, messages, result, min(30, request.timeout_seconds))
+                return await self._assess(context, messages, result, request.instructions, min(30, request.timeout_seconds))
             return result
         except TimeoutError:
             if outstanding:
@@ -387,8 +387,11 @@ class EphemeralToolTurn:
         finally:
             _private_io.reset(privacy)
 
-    async def _assess(self, context, messages, result, timeout):
+    async def _assess(self, context, messages, result, instructions, timeout):
         try:
+            if instructions:
+                numbered = "\n".join(f"[L{i}] {line}" for i, line in enumerate(instructions.splitlines(), 1))
+                messages = [{"role": "system", "content": numbered}, *messages[1:]]
             evidence = _encode({"transcript": messages, "candidate": result.text}, limit=192 * 1024)
             review = [{"role": "system", "content": ASSESSMENT_INSTRUCTIONS},
                       {"role": "user", "content": evidence}]
@@ -397,7 +400,7 @@ class EphemeralToolTurn:
         except Exception:
             # A completed answer is still useful for manual review.
             return result
-        assessment = read_assessment(verdict)
+        assessment = read_assessment(verdict, instructions=instructions)
         counts = verdict.usage if isinstance(verdict, EphemeralProviderReply) else {}
         totals = {key: value + counts[key] if key in counts else None for key, value in result.usage.items()}
         return replace(result, assessment=assessment, confidence=assessment.confidence if assessment else None, **totals)

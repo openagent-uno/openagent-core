@@ -53,6 +53,17 @@ class ResponseAssessmentTests(unittest.TestCase):
                       {"content": verdict()["content"].replace('"score": 1', '"score": 1, "extra": 0')}):
             self.assertIsNone(read_assessment({**verdict(), **value}))
 
+    def test_only_host_instruction_lines_can_be_cited_and_invalid_citations_never_erase_a_block(self):
+        for candidate in (True, "3", 0, -1, 2, 4, "private text", 3):
+            reply = verdict(compliance=(1, "rule_violation"))
+            data = json.loads(reply["content"])
+            data["compliance"]["instruction_line"] = candidate
+            result = read_assessment({**reply, "content": json.dumps(data)}, instructions="First\n  \nLast")
+            self.assertEqual(result.status, "blocked")
+            self.assertEqual(result.instruction_line, 3 if candidate == 3 else None)
+            self.assertNotIn("private text", str(result.as_dict()))
+        self.assertIsNone(read_assessment(reply).instruction_line)
+
     def test_legacy_numbers_are_only_read_by_legacy_helper(self):
         old = {"role": "assistant", "content": '{"fitness":0.97,"grounding":0.85,"compliance":1}'}
         self.assertEqual(read_confidence(old), .85)

@@ -84,7 +84,7 @@ class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
         verdict = {"role": "assistant", "content": json.dumps({
             "fitness": {"score": 1, "reason": "complete"},
             "grounding": {"score": 1, "reason": "supported"},
-            "compliance": {"score": .7, "reason": "minor_format"},
+            "compliance": {"score": .7, "reason": "minor_format", "instruction_line": 1},
         })}
         provider = Reviewer(answer(call()), answer(), verdict)
         result = await EphemeralToolTurn(provider, Tools()).run(request(assess_response=True), context())
@@ -94,6 +94,8 @@ class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(review["transcript"][-1]["content"]), {"value": "x"})
         self.assertAlmostEqual(result.confidence, 0.9)
         self.assertEqual(result.assessment.compliance.reason, "minor_format")
+        self.assertEqual(review["transcript"][0]["content"], "[L1] summarize")
+        self.assertEqual(result.assessment.as_dict()["compliance"]["instruction_line"], 1)
         self.assertEqual(result.total_tokens, 12)
 
     async def test_missing_or_invalid_assessment_preserves_answer(self):

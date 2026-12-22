@@ -4,6 +4,12 @@ Set `assess_response=True` on an ephemeral request to assess its final answer be
 
 Check the status before applying thresholds. A `blocked` finding (a material false claim, unverified completed action, critical violation, unauthorized act, privacy risk or unsafe advice) sets confidence to zero and the host must withhold the candidate even at a zero threshold. Missing evidence, an essential omission, an off-topic answer, a missed requirement or any score below 0.5 requires `review` and uses the lowest score. A `quality` finding such as unclear wording or minor formatting and a `passed` verdict both use the arithmetic mean. A necessary clarification can fully answer the current request.
 
+For compliance findings the reviewer can cite an `instruction_line`. This is a one-based
+index into `request.instructions.splitlines()`. The response generator sees the original
+instructions. Only the reviewer sees line numbers. Missing, blank or invalid references
+have no effect on severity. A host may associate the index with a source it authorized
+for the turn. Never expose private system text through a citation.
+
 Only version 2 responses with all three findings qualify. Free-form reasons, duplicate fields and legacy score-only responses are invalid. The separate `read_confidence` helper still reads stored legacy scores. Never authorize operations based on the rating. The host must enforce its own permissions and delivery policy.
 
 Assessment has a separate timeout of up to 30 seconds, bounded by the configured turn timeout. An unavailable verdict, oversized review input or invalid score leaves the answer available for human review with `confidence=None`. Token counters include the review when reported. Core persists neither the transcript nor the verdict.
