@@ -98,12 +98,22 @@ as `source/tool(arguments, * required) @ target: first sentence`, built from
 the authorized descriptor of that turn, so the model calls it by name without
 searching. A pair the turn may not use is left out; nothing grants access.
 
-### Schemas in short pages
+### Schemas in short pages and exact searches
 
-A `tool_search_list_tools` page of up to three tools includes each tool's
-`input_schema` (when it is at most 4000 characters), so finding and calling one
-tool takes one discovery call. Longer pages stay compact; `describe_tool` still
-returns the schema.
+On pages of up to three tools, `tool_search_list_tools` includes each
+`input_schema` that fits within 4,000 serialized characters. On longer pages
+it includes a schema within that limit only for a unique exact name. The
+trimmed query must match the name including case across the full authorized
+result set for the search. If two targets expose that name, narrow the
+search with `source_ref` or inspect the reference for the intended target.
+Ranking, page boundaries and authorization stay the same.
+
+Check the target and use the schema to build arguments for
+`tool_search_call_tool`. Call `tool_search_describe_tool` when the schema
+is missing or you need the full description. For example, a browser action
+may offer a compact observation of the resulting page. When available, use
+that observation to check the outcome before taking another action. If the
+outcome remains unclear, inspect the same tab before deciding whether to retry.
 
 The [targeted qualification](evidence/discovery-presentation-v1-2026-11-02.json)
 uses a real built-in discovery toolkit, neutral capability sources and54 tools.

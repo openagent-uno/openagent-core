@@ -342,6 +342,55 @@ class DiscoveryPresentationContract(unittest.IsolatedAsyncioTestCase):
                          [tool["input_schema"] for tool in short["tools"]])
         self.assertTrue(all("input_schema" not in tool for tool in long["tools"]))
 
+    async def test_unique_exact_name_carries_one_schema_even_with_many_fuzzy_hits(self):
+        _, tools = await self.make_pool()
+        list_tools = tools["tool_search_list_tools"].entrypoint
+        with execution_scope(self.runtime, self.context, "run-a"):
+            page = await list_tools(query=" operation_42 ", limit=5)
+            self.assertEqual(54, page["total"])
+            self.assertTrue(page["has_more"])
+            self.assertEqual(5, len(page["tools"]))
+            self.assertEqual(["operation_42"], [t["name"] for t in page["tools"] if "input_schema" in t])
+            match = page["tools"][0]
+            self.assertIn("value", match["input_schema"]["properties"])
+            result = await tools["tool_search_call_tool"].entrypoint(
+                tool_ref=match["tool_ref"], args={"value": "test"}
+            )
+            self.assertEqual({"selected": "operation_42"}, result)
+            self.assertEqual([("operation_42", {"value": "test"})], self.calls)
+            for other in (await list_tools(query="operation_42", offset=5, limit=5),
+                          await list_tools(query="operation 42", limit=5)):
+                self.assertTrue(all("input_schema" not in t for t in other["tools"]))
+
+    async def test_exact_name_checks_all_targets_and_the_existing_schema_bound(self):
+        async def execute(arguments, context):
+            raise AssertionError("Discovery must not invoke a tool")
+
+        schema = {"type": "object", "description": "x" * 4000}
+        source = FunctionSource((ToolDefinition("operation_42", "Inspect records", {}),
+                                 ToolDefinition("operation_export", "Export records", schema)),
+                                {"operation_42": execute, "operation_export": execute})
+        self.catalog.register("other", source, source, target_label="service-b")
+        _, tools = await self.make_pool()
+        list_tools = tools["tool_search_list_tools"].entrypoint
+        with execution_scope(self.runtime, self.context, "run-a"):
+            ambiguous = await list_tools(query="operation_42", limit=5)
+            self.assertEqual({"service-a", "service-b"}, {
+                t["target_label"] for t in ambiguous["tools"] if t["name"] == "operation_42"
+            })
+            self.assertTrue(all("input_schema" not in t for t in ambiguous["tools"]))
+            # Only one exact match is visible after skipping the first target.
+            later = await list_tools(query="operation_42", offset=1, limit=5)
+            self.assertEqual("operation_42", later["tools"][0]["name"])
+            self.assertNotIn("input_schema", later["tools"][0])
+            scoped = await list_tools(source_ref="records", query="operation_42", limit=5)
+            self.assertIn("input_schema", scoped["tools"][0])
+            oversized = await list_tools(query="operation_export", limit=5)
+            export = oversized["tools"][0]
+            self.assertNotIn("input_schema", export)
+            described = await tools["tool_search_describe_tool"].entrypoint(tool_ref=export["tool_ref"])
+            self.assertEqual(schema, described["input_schema"])
+
     def test_hot_tools_are_bounded_exact_pairs_that_need_named_calls(self):
         presentation = DiscoveryPresentation(named_calls="authorized",
                                              hot_tools=[("vault-gate", "vault_search"), ("vault-gate", "vault_search")])

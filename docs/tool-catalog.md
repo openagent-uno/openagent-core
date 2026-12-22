@@ -13,9 +13,9 @@ By default, the model receives four discovery functions:
 
 - `tool_search_list_servers()` returns authorized source references and target labels.
 - `tool_search_list_tools(source_ref?, query?, limit?, offset?)` returns a compact,
-  ranked page of opaque references. It deliberately omits full JSON schemas;
-  large sources should be narrowed with capability words such as `create adset`.
-  In the unreleased source candidate, omit `source_ref` and provide `query` to
+  ranked page of opaque references. [Short pages and unique exact names](discovery-presentation.md#schemas-in-short-pages-and-exact-searches)
+  can include `input_schema`. Narrow large sources with an exact name or
+  capability words such as `create adset`. Omit `source_ref` and provide `query` to
   search across all currently authorized sources. Start with `limit=5` rather
   than listing each server. An empty query is allowed only for a selected source.
 - `tool_search_describe_tool(tool_ref)` resolves one current definition.
@@ -23,8 +23,8 @@ By default, the model receives four discovery functions:
 
 The list response includes `total`, `has_more` and the current page. Page size
 defaults to 20 and is bounded at 50, so a server with dozens of verbose schemas
-cannot truncate later references inside a provider result. After selecting a
-compact entry, describe and call its exact reference in the same run. A revoked
+cannot truncate later references inside a provider result. Describe the selected
+entry if needed and call its exact reference in the same run. A revoked
 or replaced registration invalidates the reference immediately and requires a
 fresh discovery; pagination never creates or persists an authorization grant.
 
@@ -166,10 +166,9 @@ lease takes effect through the existing catalog, and invocation remains bound to
 the exact source, executor and registration generation. A query cannot grant
 access or authorize substitution of another target.
 
-The default still exposes four model-facing gateway functions. Compact results omit
-schemas and remain paginated (20 by default, 50 maximum); global searches require
-a nonblank query of at most 512 characters. Full schemas are loaded only for the
-selected reference. No embeddings, additional model calls or vector database
+The default still exposes four model-facing gateway functions. Results remain
+paginated (20 by default, 50 maximum). Global searches require a nonblank query
+of at most 512 characters. No embeddings, additional model calls or vector database
 are required. Dynamic replacement of the cached skills/system prefix is not part
 of this change. Token savings for complete tasks require a separate provider A/B
 measurement including cache reads, retries, discovery turns and task success.

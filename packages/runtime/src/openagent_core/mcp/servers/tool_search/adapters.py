@@ -553,16 +553,15 @@ def _named_miss_hint(discovered, source_ref: str, tool_name: str) -> str:
     return message + " list_tools shows the current names."
 
 
-# A short page carries each tool's input schema, so the usual "find one tool,
-# then call it" takes one discovery call instead of two. Larger pages, or a
-# schema too big to inline, stay compact; describe_tool still returns it.
+# Inline small schemas for a short page or a single exact name on a longer
+# page. describe_tool remains available for full guidance and larger schemas.
 _INLINE_SCHEMA_PAGE = 3
 _INLINE_SCHEMA_CHARS = 4000
 
 
-def _listed_descriptor_wire(tool, page_size: int) -> dict[str, Any]:
+def _listed_descriptor_wire(tool, *, include_schema: bool) -> dict[str, Any]:
     compact = _compact_descriptor_wire(tool)
-    if page_size > _INLINE_SCHEMA_PAGE:
+    if not include_schema:
         return compact
     schema = dict(tool.input_schema)
     try:
@@ -620,6 +619,11 @@ async def _list_scoped_tools_impl(
         candidates = [tool for tool in discovered if tool.source_id == source_ref]
     ranked = rank_tools(candidates, query or "")
     page = ranked[offset : offset + limit]
+    short_page = len(page) <= _INLINE_SCHEMA_PAGE
+    name = (query or "").strip()
+    # A name may refer to another target outside this page. Count all authorized
+    # matches before singling out a tool, without changing rank or pagination.
+    unique = not short_page and bool(name) and sum(tool.name == name for tool in ranked) == 1
     result = {
         "source_ref": source_ref,
         "query": query or "",
@@ -627,7 +631,10 @@ async def _list_scoped_tools_impl(
         "offset": offset,
         "limit": limit,
         "has_more": offset + len(page) < len(ranked),
-        "tools": [_listed_descriptor_wire(tool, len(page)) for tool in page],
+        "tools": [
+            _listed_descriptor_wire(tool, include_schema=short_page or (unique and tool.name == name))
+            for tool in page
+        ],
     }
     if resolved_from is not None:
         result["resolved_from"] = resolved_from
@@ -1164,20 +1171,18 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
     ) -> dict[str, Any]:
         """Find the tool for a job and return its exact tool_ref.
 
-        Use it first for any action: pass the source_ref from <capabilities>
-        and a few words for the action, or omit source_ref to search every
-        source. It ranks tool names, descriptions and parameter names, so use
-        verbs and nouns ("create recurring task"), not sentences; with no
-        query it lists the source's tools. Results are compact (no schemas):
-        call describe_tool on the one you pick, then call_tool. When nothing
-        matches, the result suggests likely sources; retry with other words
-        or list a suggested source before concluding the tool is missing.
+        Pass the source_ref from <capabilities> and an exact tool name or a
+        few words for the action. Omit source_ref to search every source.
+        With no query it lists the source's tools. Check the target and use
+        input_schema to build call_tool arguments. Use describe_tool for
+        missing schemas or fuller guidance. If nothing matches, retry with
+        other words or list a suggested source.
 
         Args:
             source_ref: Source from <capabilities> or list_servers (an older
                 name such as ``scheduler`` also resolves). Omit to search
                 every source; a query is then required.
-            query: Words for the action, for example ``create adset``. Use a
+            query: An exact tool name or words such as ``create adset``. Use a
                 narrow query and limit=5 to find an unknown capability.
             limit: Page size from 1 to 50. Defaults to 20.
             offset: Zero-based page offset. Increase it while ``has_more`` is true.
@@ -1187,11 +1192,9 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
     async def tool_search_describe_tool(tool_ref: str) -> dict[str, Any]:
         """Return a tool's full description and JSON input schema.
 
-        Call it on a tool_ref from list_tools before the first call_tool, so
-        you pass the required arguments with the right names and types. Use
-        the description's guidance on when to use the tool and what it
-        returns. The reference must be copied exactly; a stale or revoked one
-        fails, and you should run list_tools again.
+        Use it when list_tools omitted input_schema or you need the full
+        instructions. Copy tool_ref exactly. Run list_tools again if the
+        reference is stale or revoked.
 
         Args:
             tool_ref: Exact reference returned by list_tools.
@@ -1205,7 +1208,7 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
         """Call a discovered tool and return its result.
 
         Every tool except discovery itself is called this way, with the exact
-        tool_ref from list_tools and the arguments its describe_tool schema
+        tool_ref from list_tools and the arguments its input_schema
         requires. The reference fixes the tool and the computer it runs on: on
         failure, read the error and fix the arguments (describe_tool shows
         the schema) rather than calling a similar tool on another target. A
@@ -1215,7 +1218,7 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
         Args:
             tool_ref: Exact opaque reference returned by discovery. It fixes the target and tool.
             args: Target tool arguments as a nested object. Copy required
-                properties from describe_tool's input_schema into this object.
+                properties from the tool's input_schema into this object.
                 A JSON-encoded object string is also accepted for provider
                 compatibility.
             result_cursor: To read a further page from openagent_pages, pass
