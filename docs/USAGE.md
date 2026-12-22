@@ -77,6 +77,15 @@ The shared text stream applies the same continuation behavior when
 consecutive inputs come from the same authenticated conversation and
 execution origin. An explicit stop discards the pending continuation.
 
+When a `StreamSession` only reads an independently owned run, configure
+that reader to leave execution running on cancellation. After admitting
+the successor, call `await stream.detach_turn_observer()` to release the
+old reader. Core skips session-wide provider cancellation on this path.
+Only the runtime decides whether to cancel the targeted run. Use
+`await runtime.wait(run_id, context)` to observe its durable outcome.
+For a stream that directly executes an agent, keep the ordinary interrupt
+path so the agent can persist its interrupted turn.
+
 ## Model stream inactivity
 
 Asynchronous model calls bound each wait for provider output to 480 seconds.

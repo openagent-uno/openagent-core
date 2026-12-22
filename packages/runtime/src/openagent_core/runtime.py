@@ -1061,9 +1061,15 @@ class Runtime:
                         # The new message already has a durable identity and its
                         # own verified authority. Never merge into the target's
                         # execution context or select a newer run on retry.
-                        target = await self._steering_target(request,context)
-                        await self.services.store.append_event(request.run_id,'run.steering',{'target_run_id':target.run_id})
-                        await self.cancel(target.run_id,context)
+                        # This is a control operation. Recheck access, audience
+                        # and revisions, but do not bind the target's documents
+                        # to a queued successor. The executor inherits them when
+                        # it actually consumes authorized history while running.
+                        from .memory.document_exposure import document_turn
+                        with document_turn(self, context, None):
+                            target = await self._steering_target(request,context)
+                            await self.services.store.append_event(request.run_id,'run.steering',{'target_run_id':target.run_id})
+                            await self.cancel(target.run_id,context)
                     wait_turn = getattr(self.services.store, "wait_session_turn", None)
                     if wait_turn is not None:
                         await wait_turn(request.run_id)

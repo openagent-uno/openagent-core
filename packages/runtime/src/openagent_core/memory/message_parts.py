@@ -524,7 +524,7 @@ async def canonical_parts_for_messages_on_connection(
     # catalog also must not prevent loading ordinary text and artifacts.
     views_enabled = access is not None and await _view_catalog_available(conn)
     rich = access is not None and await _has_blocks(conn)
-    block_column = "b.block_json" if rich else "NULL AS block_json"
+    block_column = "b.block_json" if rich else "NULL"
     block_join = ("LEFT JOIN session_response_blocks b ON b.part_id=p.id "
                   "AND b.session_id=p.session_id AND b.message_id=p.message_id ") if rich else ""
     view_columns = (
@@ -533,6 +533,31 @@ async def canonical_parts_for_messages_on_connection(
         "v.status AS view_status, v.frozen AS view_frozen, v.expires_at_ms AS view_expires_at "
     ) if views_enabled else "NULL AS view_title "
     view_join = "LEFT JOIN ui_views v ON v.id=p.ui_view_id AND v.tenant_id=p.tenant_id " if views_enabled else ""
+    # A detached legacy observer could write its text onto the next
+    # question. Only substitute the authorized row when the stale part
+    # matches the preceding user message and the new run confirms its text.
+    # Keep redactions, mixed content and the journal untouched.
+    accepted_text = f"""
+        CASE WHEN p.kind='text' AND p.ordinal=0 AND {block_column} IS NULL THEN (
+            SELECT m.text FROM session_messages m
+            JOIN session_runs r ON r.id=m.run_id AND r.tenant_id=m.tenant_id
+                               AND r.session_id=m.session_id
+            WHERE m.id=p.message_id AND m.session_id=p.session_id AND m.tenant_id=p.tenant_id
+              AND m.role='user' AND m.text<>p.text_content AND m.ordinal=0
+              AND m.visibility='user_visible' AND m.status='complete'
+              AND m.source_version=1 AND m.legacy_inferred=0
+              AND m.raw_envelope_json ->> '$.privacy_redacted' IS NOT 1
+              AND m.raw_envelope_json ->> '$.from_history' IS NOT 1
+              AND r.metadata_json ->> '$.runtime_contract'=1
+              AND length(CAST(m.text AS BLOB))<=?
+              AND m.text=json_extract(r.input_json,'$')
+              AND NOT EXISTS (SELECT 1 FROM session_message_parts q
+                              WHERE q.message_id=m.id AND q.ordinal<>0)
+              AND p.text_content=(SELECT prior.text FROM session_messages prior
+                                  WHERE prior.session_id=m.session_id AND prior.tenant_id=m.tenant_id
+                                    AND prior.role='user' AND prior.sequence<m.sequence
+                                  ORDER BY prior.sequence DESC LIMIT 1)
+        ) END AS accepted_text"""
     output: dict[str, list[dict[str, Any]]] = {}
     for start in range(0, len(identifiers), 300):
         chunk = identifiers[start : start + 300]
@@ -544,14 +569,14 @@ async def canonical_parts_for_messages_on_connection(
                 "a.tenant_id AS artifact_tenant, a.metadata_json AS artifact_origins, "
                 "a.original_filename, a.sha256, a.size_bytes, a.storage_state, "
                 "a.deleted_at_ms AS artifact_deleted_at, "
-                f"{block_column}, {view_columns}"
+                f"{accepted_text}, {block_column} AS block_json, {view_columns}"
                 "FROM session_message_parts p "
                 "LEFT JOIN artifact_links l ON l.id=p.artifact_link_id "
                 "LEFT JOIN artifacts a ON a.id=l.artifact_id AND a.tenant_id=l.tenant_id "
                 f"{block_join}{view_join}"
                 f"WHERE p.message_id IN ({placeholders}) "
                 "ORDER BY p.message_id, p.ordinal",
-                tuple(chunk),
+                (MAX_TEXT_PART_BYTES, *chunk),
             )
         ).fetchall()
         allowed = await visible_linked_ids(conn, rows, access, projection)
@@ -568,7 +593,7 @@ async def canonical_parts_for_messages_on_connection(
                         output.setdefault(message_id, []).append({"kind": "ui_block", "block": block})
                         continue
                 output.setdefault(message_id, []).append(
-                    {"kind": "text", "text": str(row["text_content"] or "")}
+                    {"kind": "text", "text": str(row["accepted_text"] if row["accepted_text"] is not None else row["text_content"] or "")}
                 )
                 continue
             if kind == "attachment":

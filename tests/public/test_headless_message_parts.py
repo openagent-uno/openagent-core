@@ -177,3 +177,39 @@ class HeadlessMessageParts(unittest.IsolatedAsyncioTestCase):
         await conn.rollback()
         await conn.execute("DELETE FROM session_messages WHERE id=?", (message_id,))
         self.assertEqual(await self.rows(conn, "SELECT id FROM session_message_parts"), [])
+
+    async def test_wrong_text_part_from_previous_turn_cannot_hide_accepted_input(self):
+        db, conn = await self.open()
+        await db.upsert_session("session", client_id="reader", title="chat")
+        await self.write_runs(conn, "session", 1)
+        runs = json.loads((await self.rows(conn, "SELECT runs FROM sessions"))[0][0])
+        runs.insert(0, {
+            "run_id": "previous", "status": "COMPLETED", "created_at": 1_700_000_000,
+            "messages": [{"id": "previous-user", "role": "user", "content": "Earlier input"}],
+        })
+        await conn.execute("UPDATE sessions SET runs=?", (json.dumps(runs),))
+        await project_legacy_session_async(conn, "session")
+        await conn.commit()
+        mid = await persist_parts_for_latest_message(
+            db, "session", role="user", parts=[{"kind": "text", "text": "Earlier input"}]
+        )
+        self.assertIsNotNone(mid)
+        await conn.execute("UPDATE session_messages SET source_version=1, legacy_inferred=0 "
+                           "WHERE id=?", (mid,))
+        await conn.execute("UPDATE session_runs SET metadata_json=?,input_json=? "
+                           "WHERE id=(SELECT run_id FROM session_messages WHERE id=?)",
+                           (json.dumps({"runtime_contract": 1}), json.dumps("Question 1"), mid))
+        await conn.commit()
+        self.assertEqual(await canonical_parts_for_messages_on_connection(
+            conn, [mid], access=None), {mid: [{"kind": "text", "text": "Question 1"}]})
+        self.assertEqual(await self.rows(conn, "SELECT text_content FROM session_message_parts "
+                                        "WHERE message_id=?", (mid,)), [("Earlier input",)])
+        for value in ({"privacy_redacted": True}, {"from_history": True}):
+            await conn.execute("UPDATE session_messages SET raw_envelope_json=? WHERE id=?",
+                               (json.dumps(value), mid))
+            self.assertEqual(await canonical_parts_for_messages_on_connection(
+                conn, [mid], access=None), {mid: [{"kind": "text", "text": "Earlier input"}]})
+        await conn.execute("UPDATE session_messages SET raw_envelope_json='{}' WHERE id=?", (mid,))
+        await conn.execute("UPDATE session_message_parts SET text_content='Edited' WHERE message_id=?", (mid,))
+        self.assertEqual(await canonical_parts_for_messages_on_connection(
+            conn, [mid], access=None), {mid: [{"kind": "text", "text": "Edited"}]})

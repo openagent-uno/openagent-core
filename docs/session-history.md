@@ -24,6 +24,18 @@ same missing binding after validating the original request fingerprint. A
 session already bound to another agent cannot be claimed. Quarantined sessions
 continue to require the separate owner-approved adoption flow.
 
+When a follow-up interrupts a running turn, the runtime verifies cancellation
+authority and current document access before signalling that exact turn.
+Reading the target for this check does not attribute its documents to a
+queued follow-up. The new executor records protected sources when it actually
+uses the history. Revoked access still prevents steering.
+
+A detached, failed or cancelled stream must not bind text or attachments to
+a later turn by sequence. For older conversations the reader can recognize
+a lone stale text part from the preceding question. It displays the current
+accepted input only when the visible message and its own admitted run agree.
+This does not rewrite history or restore redacted content.
+
 Cancellation does not erase an already recorded user, partial answer or tool.
 Interrupted/cancelled output diagnostics are not assistant answers. The model's
 own working history keeps a failed or cancelled run as well: its user message

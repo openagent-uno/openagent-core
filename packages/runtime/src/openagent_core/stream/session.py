@@ -740,6 +740,17 @@ class StreamSession:
             return True
         return bool(self._pending_burst)
 
+    async def detach_turn_observer(self) -> None:
+        """Stop the current reader of an independently owned execution.
+
+        For transports whose stream task only observes a durable run. The
+        runtime owns cancellation by run ID, including any steering decision.
+        """
+        observer = self._current_turn
+        async with self._dispatch_lock:
+            if observer is not None and observer is self._current_turn:
+                await self._cancel_active_turn(reason="detach", cancel_execution=False)
+
     def next_seq(self) -> int:
         self._seq += 1
         return self._seq
@@ -1526,6 +1537,7 @@ class StreamSession:
         self,
         *,
         reason: str = "manual",
+        cancel_execution: bool = True,
         suppress_completion: bool = False,
         salvage_to_burst: bool = False,
     ) -> None:
@@ -1561,7 +1573,7 @@ class StreamSession:
         # ``salvage`` (typed-burst merge) skips this — that path wants instant
         # preemption and re-merges the input forward.
         cancelled_cleanly = False
-        if salvaged_msg is None:
+        if cancel_execution and salvaged_msg is None:
             try:
                 if await self._agent.request_cancel(self.session_id):
                     await asyncio.wait_for(
@@ -2252,11 +2264,19 @@ class StreamTurnRunner:
                             validated_parts.append(dict(validated))
                 content_parts = validated_parts
 
+            # Without a verified terminal frame the latest visible row may
+            # belong to a newer turn. Never project a stopped observer's
+            # input, partial output or artifact links by sequence alone.
+            project_turn = (
+                artifact_db is not None
+                and not cancelled and stream_error is None
+                and (admitted_run is not None or not getattr(turn_context, "request_id", None))
+            )
             # Upgrade coarse session links to precise normalized-message links
             # after the provider run has been persisted/projected. New history
             # responses can now hydrate path-free AttachmentRefs in their
             # original message rather than reparsing temporary paths.
-            if artifact_db is not None and (attachments or att_list):
+            if project_turn and (attachments or att_list):
                 try:
                     from openagent_core.memory.artifacts import link_attachments_to_latest_message
 
@@ -2288,7 +2308,7 @@ class StreamTurnRunner:
             # JSON and carrier markers.  The helper waits for normalized v2
             # projection beyond the captured sequence boundary, so a slow
             # projection cannot attach these parts to the preceding turn.
-            if artifact_db is not None:
+            if project_turn:
                 try:
                     from openagent_core.memory.message_parts import persist_parts_for_latest_message
 

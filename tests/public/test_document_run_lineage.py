@@ -195,6 +195,39 @@ class DocumentRunLineageTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(PermissionError):
                     await runtime.final_answer(before.run_id, self.user)
 
+    async def test_steer_live_reader_does_not_bind_sources_to_a_queued_run(self):
+        old, new = uuid4().hex, uuid4().hex
+        session = self.user.session_id
+        await self.rt.submit(RunRequest(old, session, old, "read and wait"), self.user)
+        await asyncio.wait_for(self.reader.started.wait(), 4)
+        try:
+            await self.rt.submit(
+                RunRequest(new, session, new, "continue", steer_run_id=old), self.user
+            )
+            result = await asyncio.wait_for(self.rt.wait(new, self.user), 6)
+            self.assertEqual(result.status, "success", result.output)
+            self.assertEqual((await self.rt.get_run(old, self.user)).status, "cancelled")
+            self.assertTrue(any(event.kind == "run.steering"
+                                for event in await self.rt.events(new, 0, self.user)))
+        finally:
+            self.reader.finish.set()
+
+    async def test_steering_cannot_cancel_a_reader_after_its_revision_is_revoked(self):
+        old, new = uuid4().hex, uuid4().hex
+        session = self.user.session_id
+        await self.rt.submit(RunRequest(old, session, old, "read and wait"), self.user)
+        await asyncio.wait_for(self.reader.started.wait(), 4)
+        try:
+            await self.vault.forget(self.user, "source.md", expected_revision=1)
+            with self.assertRaises(PermissionError):
+                await self.rt.submit(
+                    RunRequest(new, session, new, "continue", steer_run_id=old), self.user
+                )
+            self.assertIsNone(await self.rt.services.store.get(new))
+            self.assertFalse((await self.rt.services.store.get(old)).cancel_requested)
+        finally:
+            self.reader.finish.set()
+
     async def test_forget_during_work_fences_future_model_output(self):
         ident = uuid4().hex
         await self.rt.submit(
