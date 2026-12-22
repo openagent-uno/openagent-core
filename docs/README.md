@@ -80,6 +80,7 @@ with authenticated read-only discovery and unchanged original execution bounds.
 
 [Core 1.2.0 beta 11](releases/v1.2.0-beta.11.md) preserves actionable subscription model failures.
 [Core 1.2.0 beta 12](releases/v1.2.0-beta.12.md) preserves optional logo references in verified result attributions.
+[Core 1.2.0 beta 13](releases/v1.2.0-beta.13.md) adds private delivery of accepted capability decisions.
 
 ## Architecture and use
 

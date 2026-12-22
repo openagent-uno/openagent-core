@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 import re
 import secrets
 from typing import Literal, Protocol
 from unicodedata import category
 
-from .contracts import PrincipalRef, ResourceRef
+from .contracts import PrincipalRef, ResourceRef, canonical_json
 
 
 _LINK = re.compile(r"//|\bwww\.|\b[a-z][a-z0-9+.-]*:\S", re.IGNORECASE)
@@ -110,6 +112,36 @@ class CapabilityDecisionHost(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class CapabilityDecisionReceipt:
+    """Private receipt for the tool invocation whose allowing option was accepted."""
+
+    request_id: str
+    recipient: PrincipalRef
+    session_id: str
+    run_id: str
+    call_id: str
+    agent_id: str
+    source_id: str
+    tool_name: str
+    tool_ref: str
+    effects: frozenset[str]
+    arguments_sha256: str
+    option_index: int
+    expires_at: datetime
+    protocol: Literal["openagent.capability-decision.v1"] = "openagent.capability-decision.v1"
+
+
+class CapabilityDecisionHandoff(Protocol):
+    async def deliver(self, receipt: CapabilityDecisionReceipt) -> None:
+        """Stage a claimed receipt inside the trusted host boundary.
+
+        Delivery stages a transient claim. The dispatcher checks domain
+        authority and expiry and consumes that claim once before acting.
+        """
+        ...
+
+
 class _ToolDecisionOption(Protocol):
     @property
     def label(self) -> str: ...
@@ -137,6 +169,30 @@ class CapabilityDecisionUnavailable(PermissionError):
         super().__init__("The capability decision is unavailable")
 
 
+def _decision_arguments(arguments: Mapping[str, object]) -> str:
+    try:
+        if not isinstance(arguments, Mapping):
+            raise TypeError("Tool arguments require a mapping")
+        snapshot = dict(arguments)
+        payload = canonical_json(snapshot)
+        payload.encode("utf-8")
+        if json.loads(payload) != snapshot:
+            raise ValueError("Tool arguments must round trip as JSON")
+        return payload
+    except (TypeError, ValueError, RecursionError):
+        raise CapabilityDecisionUnavailable() from None
+
+
+@dataclass(frozen=True, slots=True)
+class _DecisionEffect:
+    agent_id: str
+    tool_ref: str
+    effects: frozenset[str]
+    arguments_json: str = field(repr=False)
+    bridge: CapabilityDecisionHandoff
+    get_bridge: Callable[[], CapabilityDecisionHandoff | None]
+
+
 @dataclass(slots=True)
 class _DecisionInvocation:
     recipient: PrincipalRef
@@ -150,6 +206,8 @@ class _DecisionInvocation:
     task: asyncio.Task
     used: bool = False
     active: tuple[CapabilityDecisionHost, CapabilityDecisionRequest] | None = None
+    effect: _DecisionEffect | None = None
+    accepted: tuple[CapabilityDecisionHost, CapabilityDecisionRequest, CapabilityDecision] | None = None
 
 
 _decision_invocation: ContextVar[_DecisionInvocation | None] = ContextVar("capability_decision_invocation", default=None)
@@ -208,6 +266,47 @@ async def request_tool_capability_decision(_context: object, prompt: _ToolDecisi
     return await _await_capability_decision(invocation, typed_prompt)
 
 
+async def handoff_capability_decision(decision: CapabilityDecision, arguments: Mapping[str, object]) -> None:
+    """Deliver this task's accepted decision once to its bound host bridge."""
+    invocation = _decision_invocation.get()
+    if (invocation is None or invocation.task is not asyncio.current_task()
+            or invocation.effect is None or invocation.accepted is None):
+        raise CapabilityDecisionUnavailable()
+    effect = invocation.effect
+    host, request, accepted = invocation.accepted
+    option_index = accepted.option_index
+    if decision is not accepted or option_index is None or _decision_arguments(arguments) != effect.arguments_json:
+        raise CapabilityDecisionUnavailable()
+    # Claim before an await. Even an uncertain bridge delivery cannot retry
+    # this handoff. A copied context cannot claim another task's decision.
+    invocation.accepted = None
+
+    def time_remaining() -> float:
+        remaining = (request.prompt.expires_at - datetime.now(timezone.utc)).total_seconds()
+        if (remaining <= 0 or invocation.task.cancelling() or invocation.get_host() is not host
+                or effect.get_bridge() is not effect.bridge):
+            raise CapabilityDecisionUnavailable()
+        return remaining
+
+    try:
+        async with asyncio.timeout(time_remaining()) as timeout:
+            await invocation.reauthorize()
+            time_remaining()
+            receipt = CapabilityDecisionReceipt(
+                request_id=request.request_id, recipient=request.recipient, session_id=request.session_id,
+                run_id=request.run_id, call_id=request.call_id, agent_id=effect.agent_id, source_id=request.source_id,
+                tool_name=request.tool_name, tool_ref=effect.tool_ref, effects=effect.effects,
+                arguments_sha256=sha256(effect.arguments_json.encode("utf-8")).hexdigest(),
+                option_index=option_index, expires_at=request.prompt.expires_at,
+            )
+            await effect.bridge.deliver(receipt)
+            if timeout.expired():
+                raise CapabilityDecisionUnavailable()
+            time_remaining()
+    except Exception:
+        raise CapabilityDecisionUnavailable() from None
+
+
 async def _await_capability_decision(invocation: _DecisionInvocation, prompt: CapabilityDecisionPrompt) -> CapabilityDecision:
     def remaining_seconds() -> float:
         return (prompt.expires_at - datetime.now(timezone.utc)).total_seconds()
@@ -243,4 +342,6 @@ async def _await_capability_decision(invocation: _DecisionInvocation, prompt: Ca
     await invocation.reauthorize()
     if invocation.get_host() is not host or remaining_seconds() <= 0 or invocation.task.cancelling():
         raise CapabilityDecisionUnavailable()
+    if invocation.effect is not None and decision.action == "accept":
+        invocation.accepted = (host, request, decision)
     return decision
