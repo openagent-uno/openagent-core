@@ -1,6 +1,10 @@
 # Tool-enabled inference with caller-owned context
 
-Set `assess_response=True` on an ephemeral request to assess its final answer before using it. Core asks the same provider for an independent, tool-free review of the original instructions, transcript, actual tool results and candidate. The result exposes the lowest of the grounding, fitness and compliance scores as `confidence`. This is a model estimate. The host owns delivery policy and thresholds.
+Set `assess_response=True` on an ephemeral request to assess its final answer before using it. Core asks the same provider for an independent, tool-free review of the original instructions, transcript, actual tool results and candidate. Read the versioned verdict from `result.assessment.as_dict()`. Each dimension (grounding, fitness and compliance) contains a score from 0 to 1 and one reason from the [closed vocabulary](../packages/runtime/src/openagent_core/response_assessment.py). The provider selects findings. Core determines their severity and computes `confidence`, a model estimate.
+
+Check the status before applying thresholds. A `blocked` finding (a material false claim, unverified completed action, critical violation, unauthorized act, privacy risk or unsafe advice) sets confidence to zero and the host must withhold the candidate even at a zero threshold. Missing evidence, an essential omission, an off-topic answer, a missed requirement or any score below 0.5 requires `review` and uses the lowest score. A `quality` finding such as unclear wording or minor formatting and a `passed` verdict both use the arithmetic mean. A necessary clarification can fully answer the current request.
+
+Only version 2 responses with all three findings qualify. Free-form reasons, duplicate fields and legacy score-only responses are invalid. The separate `read_confidence` helper still reads stored legacy scores. Never authorize operations based on the rating. The host must enforce its own permissions and delivery policy.
 
 Assessment has a separate timeout of up to 30 seconds, bounded by the configured turn timeout. An unavailable verdict, oversized review input or invalid score leaves the answer available for human review with `confidence=None`. Token counters include the review when reported. Core persists neither the transcript nor the verdict.
 

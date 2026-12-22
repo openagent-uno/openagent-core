@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from .capabilities import ToolDefinition
 from .contracts import PrincipalRef, canonical_json
 from .inference import InferenceRequest
+from .response_assessment import ASSESSMENT_INSTRUCTIONS, ResponseAssessment, read_assessment
 from .mcp.scoped_http import ScopedHttpMcpSource
 from .provider_catalog import AuthScheme, provider_headers, trusted_http_url
 
@@ -147,6 +148,7 @@ class EphemeralTurnResult:
     completion_tokens: int | None = None
     total_tokens: int | None = None
     confidence: float | None = None
+    assessment: ResponseAssessment | None = None
 
     @property
     def usage(self) -> dict[str, int]:
@@ -386,8 +388,6 @@ class EphemeralToolTurn:
             _private_io.reset(privacy)
 
     async def _assess(self, context, messages, result, timeout):
-        from .response_assessment import ASSESSMENT_INSTRUCTIONS, read_confidence
-
         try:
             evidence = _encode({"transcript": messages, "candidate": result.text}, limit=192 * 1024)
             review = [{"role": "system", "content": ASSESSMENT_INSTRUCTIONS},
@@ -397,10 +397,10 @@ class EphemeralToolTurn:
         except Exception:
             # A completed answer is still useful for manual review.
             return result
-        confidence = read_confidence(verdict)
+        assessment = read_assessment(verdict)
         counts = verdict.usage if isinstance(verdict, EphemeralProviderReply) else {}
         totals = {key: value + counts[key] if key in counts else None for key, value in result.usage.items()}
-        return replace(result, confidence=confidence, **totals)
+        return replace(result, assessment=assessment, confidence=assessment.confidence if assessment else None, **totals)
 
     async def _run(self, request, context, outstanding, messages):
         messages.extend(json.loads(_encode([dict(message) for message in request.messages])))
