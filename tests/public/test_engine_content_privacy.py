@@ -301,8 +301,16 @@ class EnginePrivacy(unittest.IsolatedAsyncioTestCase):
             self.db.upsert_session(session)
             return 'PRIVATE CHILD ANSWER'
         self.runtime.services.executor=SimpleNamespace(execute=execute)
-        with execution_scope(self.runtime,self.context,'run'):
-            child=await self.runtime.spawn(RunRequest('child','child-session','child-key','PRIVATE CHILD MISSION'),self.context)
+        # asyncSetUp admitted this parent directly in the store to inject
+        # privacy evidence. Reproduce the executor lifetime as well as its
+        # context. A copied context alone cannot start a late child.
+        mission = RunRequest('child','child-session','child-key','PRIVATE CHILD MISSION')
+        with execution_scope(self.runtime, self.context, 'run'):
+            with self.assertRaises(PermissionError):
+                await self.runtime.spawn(mission, self.context)
+            self.assertIsNone(await self.store.get('child'))
+            async with self.runtime._own_spawns('run'):
+                child = await self.runtime.spawn(mission, self.context)
         self.assertEqual(child.status,'success')
         self.assertIn('PRIVATE CHILD MISSION',str(self.db.get_session('child-session',deserialize=False)))
         request=PrivacyRequest('child-event','tenant','shopify/app','group',10,'redact',('customer:23',))
