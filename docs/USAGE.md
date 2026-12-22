@@ -251,6 +251,11 @@ Run replay and model tool results retain the regular tool invocation and its
 authorized outcome. The private prompt and submitted answer use these opt-in
 routes with private, non-cacheable responses.
 
+For applications with a separate trusted dispatcher, Core offers a
+[private handoff of the accepted decision](tool-catalog.md#private-handoff-of-an-accepted-decision).
+The Gateway returns HTTP 204 for a submitted answer. The optional handoff
+stays within the trusted host.
+
 ## Python and TypeScript remote clients
 
 The Python SDK supplies `openagent_sdk.RunClient`. In an authenticated async

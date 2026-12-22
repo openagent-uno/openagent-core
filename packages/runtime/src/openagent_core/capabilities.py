@@ -8,8 +8,9 @@ import asyncio
 import copy
 import secrets
 import json
-from .capability_decisions import (CapabilityDecisionHost, CapabilityDecisionUnavailable,
-                                   _DecisionInvocation, _decision_invocation)
+from .capability_decisions import (CapabilityDecisionHandoff, CapabilityDecisionHost,
+                                   CapabilityDecisionUnavailable, _DecisionEffect, _DecisionInvocation,
+                                   _decision_arguments, _decision_invocation)
 from .content_privacy import ContentOrigin, ToolResultPrivacyPublisher, ToolResultProvenance
 from .contracts import Authorizer, CapabilityLease, ExecutionContext, ResourceRef, require_authorized
 
@@ -729,10 +730,10 @@ class CapabilityCatalog:
         if surface not in {"model", "app"}:
             raise ValueError("Unknown tool presentation surface")
         call_id = call_id or secrets.token_urlsafe(24)
-        binding = self._refs.get(tool_ref)
-        if binding is None:
+        reference_binding = self._refs.get(tool_ref)
+        if reference_binding is None:
             raise await self.reference_failure(tool_ref, context, call_id=call_id)
-        registration, definition = binding
+        registration, definition = reference_binding
         from .responses import ResponsePolicy
         if not ResponsePolicy.for_turn(context).permits_tool(definition.name, definition.metadata):
             raise CapabilityUnavailable("This response format is disabled for the destination")
@@ -785,11 +786,31 @@ class CapabilityCatalog:
             if definition not in latest or not self._available(registration, context):
                 raise CapabilityUnavailable("The exact tool binding changed during admission or execution")
 
-        def decision_host() -> CapabilityDecisionHost | None:
+        def host_binding(key):
             registry = getattr(runtime.services, "registry", None) if durable else None
-            if registry is not None and registry.owner(CapabilityDecisionHost) == "host":
-                return registry.optional(CapabilityDecisionHost)
+            if registry is not None and registry.owner(key) == "host":
+                return registry.optional(key)
             return None
+
+        def decision_host() -> CapabilityDecisionHost | None:
+            return host_binding(CapabilityDecisionHost)
+
+        def decision_bridge() -> CapabilityDecisionHandoff | None:
+            if self._refs.get(tool_ref) is reference_binding:
+                return host_binding(CapabilityDecisionHandoff)
+            return None
+
+        bridge = decision_bridge() if registration.managed and decision_host() is not None else None
+        effect = None
+        if bridge is not None:
+            arguments = copy.deepcopy(dict(arguments))
+            try:
+                effect = _DecisionEffect(context.agent_id, tool_ref, definition.effects,
+                                         _decision_arguments(arguments), bridge, decision_bridge)
+            except CapabilityDecisionUnavailable:
+                # An optional host handoff only accepts JSON effects. The
+                # existing tool and decision contracts still apply.
+                pass
 
         async def reauthorize_decision():
             record = await runtime.get_run(run_id, context)
@@ -844,7 +865,7 @@ class CapabilityCatalog:
                     and context.author == context.initiator and context.initiator.kind == "user"):
                 decision_invocation = _DecisionInvocation(
                     context.initiator, context.session_id, run_id, call_id, registration.source_id, definition.name,
-                    decision_host, reauthorize_decision, task,
+                    decision_host, reauthorize_decision, task, effect=effect,
                 )
             token = _current_tool_call.set(call_id if durable else None)
             decision_token = _decision_invocation.set(decision_invocation)

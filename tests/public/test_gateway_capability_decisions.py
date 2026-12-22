@@ -10,9 +10,9 @@ from unittest import IsolatedAsyncioTestCase
 
 from aiohttp import ClientSession, web
 from openagent_core import (
-    CapabilityCatalog, CapabilityDecisionHost, CapabilityDecisionOption, CapabilityDecisionPrompt,
-    ExecutionContext, FunctionSource, PrincipalRef, Runtime, RuntimeServices, RuntimeSettings, ToolDefinition,
-    request_capability_decision,
+    CapabilityCatalog, CapabilityDecisionHandoff, CapabilityDecisionHost, CapabilityDecisionOption,
+    CapabilityDecisionPrompt, ExecutionContext, FunctionSource, PrincipalRef, Runtime, RuntimeServices,
+    RuntimeSettings, ToolDefinition, handoff_capability_decision, request_capability_decision,
 )
 from openagent_gateway import CapabilityDecisionGateway, create_app
 from openagent_core.runtime import current_run_id
@@ -44,6 +44,7 @@ class GatewayCapabilityDecisions(IsolatedAsyncioTestCase):
         self.choice_message = "Private capability fixture prompt."
         self.denied = set()
         self.revoke_in_run = False
+        self.forward_decision = False
         self.store = SqliteRuntimeStore(path / "state.sqlite3")
         policy = SimpleNamespace(authorize=self.authorize)
         self.catalog = CapabilityCatalog(policy)
@@ -86,6 +87,8 @@ class GatewayCapabilityDecisions(IsolatedAsyncioTestCase):
         )
         response = await request_capability_decision(prompt)
         self.choices.append(response.action)
+        if self.forward_decision and response.action == "accept":
+            await handoff_capability_decision(response, arguments)
         return {"completed": response.action == "accept"}
 
     async def start(self, *, opted_in=True, prefix="/api/v1/runs"):
@@ -164,6 +167,33 @@ class GatewayCapabilityDecisions(IsolatedAsyncioTestCase):
             for private in (identifier, self.choice_message, detail["question"], '"option_index"', '"respondent"', '"accept"'):
                 self.assertNotIn(private, data)
         self.assertEqual((await self.http("GET", path))[0], 404)
+
+    async def test_host_handoff_preserves_the_public_answer_and_replay_contract(self):
+        receipts = []
+
+        async def deliver(receipt):
+            receipts.append(receipt)
+
+        self.runtime.services.registry.bind(CapabilityDecisionHandoff, SimpleNamespace(deliver=deliver))
+        self.forward_decision = True
+        await self.start()
+        await self.submit()
+        path, identifier = await self.pending()
+        answer = {"action": "accept", "option_index": 0}
+        self.assertEqual((await self.http("POST", path, user="bob", json=answer))[0], 404)
+        self.assertEqual(receipts, [])
+        status, body, _ = await self.http("POST", path, json=answer)
+        self.assertEqual((status, body), (204, ""))
+        self.assertEqual((await self.terminal()).output, {"completed": True})
+
+        receipt, = receipts
+        self.assertEqual((receipt.request_id, receipt.run_id, receipt.call_id), (identifier, "run", "source-call"))
+        self.assertEqual((await self.http("POST", path, json=answer))[0], 404)
+        status, replay, _ = await self.http("GET", "/run/events")
+        self.assertEqual(status, 200)
+        for private in (receipt.protocol, receipt.arguments_sha256, identifier):
+            self.assertNotIn(private, json.dumps(replay))
+        self.assertEqual(receipts, [receipt])
 
     async def test_other_recipient_session_tenant_or_run_never_receives_prompt(self):
         await self.start()

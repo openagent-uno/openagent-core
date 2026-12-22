@@ -92,6 +92,64 @@ same-invocation reconciliation. A terminal tool receipt must precede any
 provider-loop continuation. The pre-dispatch approval flags and staged
 operation checkpoints retain their existing contracts.
 
+### Private handoff of an accepted decision
+
+A host with a separate trusted dispatcher can bind a
+`CapabilityDecisionHandoff` implementation through
+`runtime.services.registry.bind(CapabilityDecisionHandoff, bridge)` before the
+tool call starts. The managed adapter calls
+`await handoff_capability_decision(decision, arguments)` in the same tool task
+after an allowing answer, using the original decision object and the exact
+admitted arguments. Core rechecks the run, caller, tool and lease, and claims
+the decision once before forwarding it to the registered bridge.
+
+The bridge receives a private `CapabilityDecisionReceipt` for the
+authenticated recipient, session, run, call, agent, exact tool reference,
+trusted effects and selected option. The receipt carries only the SHA-256
+digest of the canonical argument JSON encoded as UTF-8. The bridge stages a
+transient claim and keeps receipt fields inside the trusted host boundary,
+outside tool results, transcripts and logs. At dispatch, the host checks the
+exact source, option, effect, current domain permissions and original expiry,
+then atomically consumes the claim before any side effect.
+
+An adapter can pass its own arguments over its existing trusted dispatch
+channel. Use `openagent_core.contracts.canonical_json` to encode the argument
+object. A separate dispatcher compares the digest over those exact bytes
+before decoding them for execution. This avoids dependence on another
+language's JSON re-encoding.
+
+```python
+from openagent_core import (
+    CapabilityDecisionHandoff, handoff_capability_decision, request_capability_decision,
+)
+from openagent_core.contracts import canonical_json
+from openagent_core.runtime import current_run_id, current_tool_call_id
+
+runtime.services.registry.bind(CapabilityDecisionHandoff, bridge)
+
+
+async def approved_call(arguments, context):
+    payload = canonical_json(arguments).encode("utf-8")
+    decision = await request_capability_decision(prompt)
+    if decision.action != "accept":
+        return {"completed": False}
+    await handoff_capability_decision(decision, arguments)
+    return await dispatcher.claim_and_dispatch(
+        context, current_run_id(), current_tool_call_id(), payload,
+    )
+```
+
+In this example, the host supplies the prompt, the receipt-staging bridge and
+the dispatcher. The authenticated context and live run and call identifiers
+select the stored claim. The dispatcher still validates the bound effect and
+arguments before acting.
+
+Delivery runs inside the registered host through this in-process API.
+Decline, cancellation, expiry, a changed binding and a lost authorization
+prevent delivery. A failure after the claim consumes its one delivery slot.
+When the dispatcher may already have acted, reconcile the original tool
+invocation before any new attempt.
+
 ### Lexical retrieval (unreleased source candidate)
 
 Discovery ranks authorized candidates in-process with dependency-free BM25,

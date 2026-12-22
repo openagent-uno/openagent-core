@@ -1,14 +1,17 @@
 import asyncio
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
 
 from openagent_core import (
     CapabilityCatalog,
     CapabilityDecision,
+    CapabilityDecisionHandoff,
     CapabilityDecisionHost,
     CapabilityDecisionOption,
     CapabilityDecisionPrompt,
@@ -22,6 +25,7 @@ from openagent_core import (
     RuntimeServices,
     RuntimeSettings,
     ToolDefinition,
+    handoff_capability_decision,
     request_capability_decision,
     request_tool_capability_decision,
 )
@@ -59,6 +63,17 @@ class FixtureHost:
             self.withdrawn.set()
 
 
+class FixtureBridge:
+    def __init__(self):
+        self.receipts = []
+        self.failure = None
+
+    async def deliver(self, receipt):
+        self.receipts.append(receipt)
+        if self.failure:
+            raise self.failure
+
+
 class PromptContract(TestCase):
     def test_rejects_links_control_text_ambiguous_options_and_invalid_decisions(self):
         fields = {"message": "Follow https://provider.invalid/secret", "question": "a\x00b",
@@ -89,6 +104,7 @@ class DurableRuntimeDecisions(IsolatedAsyncioTestCase):
         self.host = FixtureHost()
         self.invocations = []
         self.continuations = []
+        self.arguments = {}
         self.services = RuntimeServices(self.store, SimpleNamespace(execute=self.execute), policy, self.catalog)
         self.services.registry.bind(CapabilityDecisionHost, self.host)
         self.runtime = Runtime(RuntimeSettings("agent", path), self.services)
@@ -100,7 +116,8 @@ class DurableRuntimeDecisions(IsolatedAsyncioTestCase):
 
     async def execute(self, request, context, runtime):
         reference, = await runtime.capabilities.discover(context)
-        return await runtime.capabilities.call_tool(reference.tool_ref, {}, context, call_id="same-call")
+        self.reference = reference
+        return await runtime.capabilities.call_tool(reference.tool_ref, self.arguments, context, call_id="same-call")
 
     async def invoke(self, arguments, context):
         self.invocations.append(context)
@@ -108,11 +125,14 @@ class DurableRuntimeDecisions(IsolatedAsyncioTestCase):
         self.continuations.append(decision)
         return {"continued": decision.action == "accept"}
 
-    async def start(self, *, executor=None, managed=True, deadline_seconds=None, name="run"):
-        source = FunctionSource((ToolDefinition("operation", "Fixture operation", {}),),
+    async def start(self, *, executor=None, managed=True, deadline_seconds=None, name="run", effects=frozenset()):
+        source = FunctionSource((ToolDefinition("operation", "Fixture operation", {}, effects=effects),),
                                 {"operation": executor or self.invoke})
-        register = self.catalog.register if managed else self.catalog.register_user_source
-        register("fixture", source, source, target_label="Fixture")
+        self.source = source
+        if managed:
+            self.catalog.register("fixture", source, source, target_label="Fixture", trusted_effects=effects)
+        else:
+            self.catalog.register_user_source("fixture", source, source, target_label="Fixture")
         await self.runtime.start()
         await self.runtime.submit(RunRequest(name, "session", name, "input", deadline_seconds), self.context)
 
@@ -121,6 +141,179 @@ class DurableRuntimeDecisions(IsolatedAsyncioTestCase):
 
     async def terminal(self, name="run"):
         return await asyncio.wait_for(self.runtime.wait(name, self.context), 3)
+
+    async def test_handoff_only_delivers_the_exact_accepted_effect_once(self):
+        bridge = FixtureBridge()
+        self.services.registry.bind(CapabilityDecisionHandoff, bridge)
+        self.arguments = {"name": "fixture", "details": {"name": "café", "values": [1, False]}}
+        effects = frozenset({"resource.update"})
+
+        async def invoke(arguments, context):
+            decision = await request_capability_decision(prompt())
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(CapabilityDecision("accept", 0), arguments)
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(decision, {**arguments, "name": "changed"})
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                details = {"name": "café", "values": (1, False)}
+                await handoff_capability_decision(decision, {**arguments, "details": details})
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await asyncio.create_task(handoff_capability_decision(decision, arguments))
+            self.assertEqual(bridge.receipts, [])
+            await handoff_capability_decision(decision, arguments)
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(decision, arguments)
+            return {"delivered": True}
+
+        await self.start(executor=invoke, effects=effects)
+        request, responder = await self.pending()
+        self.assertEqual(bridge.receipts, [])
+        responder.set_result(CapabilityDecisionResponse(request.request_id, self.alice, CapabilityDecision("accept", 0)))
+        self.assertEqual((await self.terminal()).output, {"delivered": True})
+        receipt, = bridge.receipts
+        expected = '{"details":{"name":"café","values":[1,false]},"name":"fixture"}'
+        self.assertEqual(receipt.protocol, "openagent.capability-decision.v1")
+        self.assertEqual(receipt.recipient, self.alice)
+        self.assertEqual((receipt.request_id, receipt.run_id, receipt.session_id, receipt.call_id),
+                         (request.request_id, "run", "session", "same-call"))
+        self.assertEqual((receipt.agent_id, receipt.source_id, receipt.tool_name, receipt.tool_ref, receipt.effects),
+                         ("agent", "fixture", "operation", self.reference.tool_ref, effects))
+        self.assertEqual((receipt.option_index, receipt.expires_at), (0, request.prompt.expires_at))
+        self.assertEqual(receipt.arguments_sha256, sha256(expected.encode("utf-8")).hexdigest())
+        self.assertNotIn("arguments_json", asdict(receipt))
+        self.assertNotIn(expected, repr(receipt))
+        transcript = str(await self.runtime.events("run", 0, self.context))
+        self.assertNotIn(request.request_id, transcript)
+        self.assertNotIn(receipt.arguments_sha256, transcript)
+
+    async def test_declined_decision_cannot_be_handed_off(self):
+        bridge = FixtureBridge()
+        self.services.registry.bind(CapabilityDecisionHandoff, bridge)
+
+        async def invoke(arguments, context):
+            decision = await request_capability_decision(prompt())
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(decision, arguments)
+            return {"choice": decision.action}
+
+        await self.start(executor=invoke)
+        request, responder = await self.pending()
+        responder.set_result(CapabilityDecisionResponse(request.request_id, self.alice, CapabilityDecision("decline")))
+        self.assertEqual((await self.terminal()).output, {"choice": "decline"})
+        self.assertEqual(bridge.receipts, [])
+
+    async def test_replaced_bridge_cannot_receive_an_accepted_decision(self):
+        original, replacement = FixtureBridge(), FixtureBridge()
+        self.services.registry.bind(CapabilityDecisionHandoff, original)
+
+        async def invoke(arguments, context):
+            decision = await request_capability_decision(prompt())
+            self.runtime.services.registry.bind(CapabilityDecisionHandoff, replacement, replace=True)
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(decision, arguments)
+            return {"delivered": False}
+
+        await self.start(executor=invoke)
+        request, responder = await self.pending()
+        responder.set_result(CapabilityDecisionResponse(request.request_id, self.alice, CapabilityDecision("accept", 0)))
+        self.assertEqual((await self.terminal()).output, {"delivered": False})
+        self.assertEqual(original.receipts, [])
+        self.assertEqual(replacement.receipts, [])
+
+    async def test_module_owned_bridge_cannot_receive_a_decision(self):
+        bridge = FixtureBridge()
+        self.services.registry.bind(CapabilityDecisionHandoff, bridge, owner="fixture-module")
+
+        async def invoke(arguments, context):
+            decision = await request_capability_decision(prompt())
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(decision, arguments)
+            return {"delivered": False}
+
+        await self.start(executor=invoke)
+        request, responder = await self.pending()
+        responder.set_result(CapabilityDecisionResponse(request.request_id, self.alice, CapabilityDecision("accept", 0)))
+        self.assertEqual((await self.terminal()).output, {"delivered": False})
+        self.assertEqual(bridge.receipts, [])
+
+    async def test_reissued_reference_cannot_receive_the_old_decision(self):
+        bridge = FixtureBridge()
+        self.services.registry.bind(CapabilityDecisionHandoff, bridge)
+
+        async def invoke(arguments, context):
+            decision = await request_capability_decision(prompt())
+            original, = self.source.tools
+            self.source.tools = (replace(original, description="Revised fixture operation"),)
+            await self.catalog.discover(context)
+            self.source.tools = (original,)
+            replacement, = await self.catalog.discover(context)
+            self.assertNotEqual(replacement.tool_ref, self.reference.tool_ref)
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(decision, arguments)
+            return {"delivered": False}
+
+        await self.start(executor=invoke)
+        request, responder = await self.pending()
+        responder.set_result(CapabilityDecisionResponse(request.request_id, self.alice, CapabilityDecision("accept", 0)))
+        self.assertEqual((await self.terminal()).output, {"delivered": False})
+        self.assertEqual(bridge.receipts, [])
+
+    async def test_handoff_reauthorizes_after_acceptance(self):
+        bridge = FixtureBridge()
+        self.services.registry.bind(CapabilityDecisionHandoff, bridge)
+
+        async def invoke(arguments, context):
+            decision = await request_capability_decision(prompt())
+            self.denied.add("tool.decide")
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(decision, arguments)
+            self.denied.remove("tool.decide")
+            with self.assertRaises(CapabilityDecisionUnavailable):
+                await handoff_capability_decision(decision, arguments)
+            return {"delivered": False}
+
+        await self.start(executor=invoke)
+        request, responder = await self.pending()
+        responder.set_result(CapabilityDecisionResponse(request.request_id, self.alice, CapabilityDecision("accept", 0)))
+        self.assertEqual((await self.terminal()).output, {"delivered": False})
+        self.assertEqual(bridge.receipts, [])
+
+    async def test_bridge_failure_stays_private_and_cannot_repeat_delivery(self):
+        bridge = FixtureBridge()
+        bridge.failure = RuntimeError("private bridge failure details")
+        self.services.registry.bind(CapabilityDecisionHandoff, bridge)
+
+        async def invoke(arguments, context):
+            decision = await request_capability_decision(prompt())
+            for _ in range(2):
+                with self.assertRaisesRegex(CapabilityDecisionUnavailable, "^The capability decision is unavailable$"):
+                    await handoff_capability_decision(decision, arguments)
+            return {"delivered": False}
+
+        await self.start(executor=invoke)
+        request, responder = await self.pending()
+        responder.set_result(CapabilityDecisionResponse(request.request_id, self.alice, CapabilityDecision("accept", 0)))
+        self.assertEqual((await self.terminal()).output, {"delivered": False})
+        self.assertEqual(len(bridge.receipts), 1)
+
+    async def test_receipt_expires_at_the_original_prompt_deadline(self):
+        bridge = FixtureBridge()
+        self.services.registry.bind(CapabilityDecisionHandoff, bridge)
+        request_prompt = prompt()
+
+        async def invoke(arguments, context):
+            decision = await request_capability_decision(request_prompt)
+            expired = request_prompt.expires_at + timedelta(seconds=1)
+            with patch("openagent_core.capability_decisions.datetime", SimpleNamespace(now=lambda tz: expired)):
+                with self.assertRaises(CapabilityDecisionUnavailable):
+                    await handoff_capability_decision(decision, arguments)
+            return {"delivered": False}
+
+        await self.start(executor=invoke)
+        request, responder = await self.pending()
+        responder.set_result(CapabilityDecisionResponse(request.request_id, self.alice, CapabilityDecision("accept", 0)))
+        self.assertEqual((await self.terminal()).output, {"delivered": False})
+        self.assertEqual(bridge.receipts, [])
 
     async def test_structural_tool_prompt_uses_the_admitted_recipient_and_shared_attempt(self):
         display = tool_prompt()
