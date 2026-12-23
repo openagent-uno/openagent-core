@@ -81,6 +81,7 @@ with authenticated read-only discovery and unchanged original execution bounds.
 [Core 1.2.0 beta 11](releases/v1.2.0-beta.11.md) preserves actionable subscription model failures.
 [Core 1.2.0 beta 12](releases/v1.2.0-beta.12.md) preserves optional logo references in verified result attributions.
 [Core 1.2.0 beta 16](releases/v1.2.0-beta.16.md) drains delegated tools before the next turn.
+[Core 1.2.0 beta 17 candidate](releases/v1.2.0-beta.17.md) adds transactional PostgreSQL provenance and public run content erasure.
 
 [Core 1.2.0 beta 14](releases/v1.2.0-beta.14.md) keeps interrupted turns distinct and improves exact tool discovery.
 
