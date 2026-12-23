@@ -8,6 +8,29 @@ from openagent_core.execution_adapters import ToolInventoryContext
 from test_mcp_catalog import Policy
 
 class InventoryAdapter(unittest.IsolatedAsyncioTestCase):
+    async def test_inventory_discovery_only_queries_its_selected_source(self):
+        policy = Policy()
+        catalog = CapabilityCatalog(policy)
+        principal = PrincipalRef('host', 'tenant', 'person')
+        context = ExecutionContext(principal, principal, principal, 'session', 'agent', (principal,))
+
+        async def inventory(args, context):
+            return {'content': [{'type': 'text', 'text': json.dumps([{'id': 'available'}])}]}
+
+        class UnrelatedSource(FunctionSource):
+            async def discover(self, context):
+                raise AssertionError('The selected inventory must not depend on unrelated discovery')
+
+        selected = FunctionSource((ToolDefinition('inventory', '', {}),), {'inventory': inventory})
+        unrelated = UnrelatedSource((ToolDefinition('other', '', {}),), {'other': inventory})
+        catalog.register('unrelated', unrelated, unrelated, target_label='Other')
+        catalog.register('selected', selected, selected, target_label='Selected')
+        adapter = ToolInventoryContext(source_id='selected', tool_name='inventory', key='inventory',
+                                       normalize=lambda item: item['id'])
+        result = await adapter.prepare(SimpleNamespace(capabilities=catalog), context)
+        self.assertEqual('available', result['inventory']['status'])
+        self.assertEqual(['available'], result['inventory']['items'])
+
     async def test_optional_bounded_scoped_inventory_and_deferred_work(self):
         policy=Policy();catalog=CapabilityCatalog(policy);p=PrincipalRef('host','tenant','person');ctx=ExecutionContext(p,p,p,'session','agent',(p,))
         async def inventory(args,context):return {'content':[{'type':'text','text':json.dumps([{'id':'a'},{'id':'b'}])}]}

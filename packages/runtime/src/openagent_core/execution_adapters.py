@@ -29,7 +29,7 @@ class ToolInventoryContext:
             return {}
         try:
             async with asyncio.timeout(self.timeout):
-                tools = await runtime.capabilities.discover(context)
+                tools = await runtime.capabilities.discover(context, source_id=self.source_id)
                 matches = [tool for tool in tools if tool.source_id == self.source_id and tool.name == self.tool_name]
                 if len(matches) != 1:
                     raise LookupError("Inventory capability unavailable")

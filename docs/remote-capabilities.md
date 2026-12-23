@@ -52,7 +52,9 @@ transport. Without it the source has no live media.
 
 `ToolInventoryContext` exposes a bounded current tool result through an ephemeral
 execution scope. The host selects the source/tool, context key, normalizer,
-instructions and list key; Core interprets no domain identities. Deferred work
+instructions and list key; Core interprets no domain identities. Discovery
+is scoped to the selected source and checks its current authorization and
+principal context before invoking the inventory tool. Deferred work
 receives no interactive inventory. `AgentExecutor` accepts optional
 `request_scope`, `command_handler` and `require_final_answer` arguments. The
 request scope yields the resolved request; commands return a handled answer or
