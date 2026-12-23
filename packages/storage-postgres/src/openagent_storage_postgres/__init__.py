@@ -79,6 +79,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
         self._dsn, self._pool_size = dsn, pool_size
         self._pool = self._heartbeat = self._maintenance = self._worker = None
         self._executing = {}
+        self._content_privacy_publication = None
         self._notices = RunNotifications(dsn, schema, agent_id)
 
     @asynccontextmanager
@@ -93,6 +94,15 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                     )
                 )
                 yield db
+
+    @asynccontextmanager
+    async def _privacy_db(self):
+        async with self._db() as db:
+            if self._content_privacy_publication is not None:
+                # The canonical writer acquires the metadata fence before any
+                # run/session row locks, matching the erasure lock order.
+                await self._content_privacy_publication.ledger._lock(db)
+            yield db
 
     async def start(self):
         if self._pool is not None:
@@ -119,12 +129,21 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                     sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema))
                 )
                 await db.execute(files(__package__).joinpath("schema.sql").read_text())
+                if self._content_privacy_publication is None:
+                    installed = await (await db.execute("SELECT to_regclass('privacy_runtime_origins') AS name")).fetchone()
+                    if installed["name"] is not None and await (await db.execute(
+                        "SELECT 1 FROM privacy_runtime_origins WHERE agent=%s LIMIT 1", (self.agent_id,)
+                    )).fetchone():
+                        from openagent_core.content_privacy import PrivacyFence
+                        raise PrivacyFence("Protected history requires its canonical publisher")
                 self._heartbeat_ack = asyncio.get_running_loop().time()
                 await db.execute(
                     """INSERT INTO workers(id,agent,expires_at)
                     VALUES (%s,%s,clock_timestamp()+make_interval(secs=>%s))""",
                     (self._worker, self.agent_id, self.lease_seconds),
                 )
+            if self._content_privacy_publication is not None:
+                await self._content_privacy_publication.initialize()
             self._notices.start()
             self._maintenance = asyncio.create_task(self._maintain(), name="openagent-pg-recovery")
             self._heartbeat = asyncio.create_task(self._renew_worker(), name="openagent-pg-lease")
@@ -240,7 +259,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
             raise WorkerLeaseExpired("Worker lease expired")
 
     async def recover(self):
-        async with self._db() as db:
+        async with self._privacy_db() as db:
             victims = await (
                 await db.execute(
                     """SELECT r.* FROM runs r LEFT JOIN workers w ON r.worker=w.id
@@ -278,7 +297,13 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
             """INSERT INTO events(agent,run_id,kind,payload) VALUES (%s,%s,%s,%s) RETURNING seq""",
             (self.agent_id, ident, kind, Jsonb(payload)),
         )
-        return RunEvent((await cur.fetchone())["seq"], ident, kind, payload)
+        event = RunEvent((await cur.fetchone())["seq"], ident, kind, payload)
+        if self._content_privacy_publication is not None and (
+            kind == "run.status" or (kind == "run.stream" and payload.get("kind") in {"delta", "done"})
+            or (kind.startswith("run.") and payload.get("output") is not None)
+        ):
+            await self._content_privacy_publication.generated_event(db, event)
+        return event
 
     async def _run(self, db, ident, *, locked=False):
         query = "SELECT * FROM runs WHERE agent=%s AND id=%s" + (" FOR UPDATE" if locked else "")
@@ -296,6 +321,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
 
     async def _message(self, db, row, role, author, body, *, call_id=None, status="complete"):
         # The row lock serializes public sequence allocation for this session only.
+        identity = str(uuid4())
         await db.execute(
             """UPDATE sessions SET updated_at=statement_timestamp(),last_activity_at=statement_timestamp()
                          WHERE agent=%s AND id=%s""",
@@ -306,7 +332,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
             SELECT %s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(max(session_seq),-1)+1
             FROM messages WHERE agent=%s AND session_id=%s""",
             (
-                str(uuid4()),
+                identity,
                 self.agent_id,
                 row["session_id"],
                 row["id"],
@@ -319,6 +345,9 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                 row["session_id"],
             ),
         )
+        publisher = self._content_privacy_publication
+        if publisher is not None and (role == "assistant" or role == "user" and author.kind == "agent"):
+            await publisher.generated_message(db, row, identity, body)
 
     def _agent(self, row):
         return PrincipalRef(
@@ -339,7 +368,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
             raise ValueError("Operation continuation requires an operation-capable store")
         if request.session_id != context.session_id or context.agent_id != self.agent_id:
             raise ValueError("Mismatched execution context")
-        async with self._db() as db:
+        async with self._privacy_db() as db:
             await self._fence(db)
             await self._guard_id(db, request.run_id)
             await self._guard_session(db, request.session_id)
@@ -424,6 +453,8 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                     JOIN runs r ON r.id=d.run_id AND r.agent=d.agent WHERE r.tenant=%s AND d.agent=%s
                     AND d.run_id=ANY(%s) ON CONFLICT DO NOTHING""",
                     (request.run_id,request.session_id,context.tenant_id,self.agent_id,ancestors))
+            if self._content_privacy_publication is not None:
+                await self._content_privacy_publication.inherit(db, row, ancestors, record_input=True)
             await self._message(db, row, "user", context.author, request.input)
             await self._event(
                 db, request.run_id, "run.accepted", dict(status=status, request_digest=digest)
@@ -502,11 +533,16 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
         )
 
     async def _terminal(self, db, row, status, output):
+        publisher = self._content_privacy_publication
+        if publisher is not None and output is not None:
+            output = await publisher.terminal_output(db, row, status, output)
         cur = await db.execute(
             "UPDATE runs SET status=%s,output=%s,finished_at=clock_timestamp() WHERE agent=%s AND id=%s RETURNING *",
             (status, Jsonb(output), self.agent_id, row["id"]),
         )
         updated = await cur.fetchone()
+        if publisher is not None and output is not None:
+            await publisher.generated_output(db, row, output)
         if status == "success" and output is not None:
             await self._message(db, row, "assistant", self._agent(row), output)
         await self._event(db, row["id"], "run." + status, dict(status=status, output=output))
@@ -597,7 +633,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
     async def transition(self, ident, status, *, output=None):
         if status != "running" and status not in TERMINAL_STATUSES:
             raise ValueError("Unsupported transition")
-        async with self._db() as db:
+        async with self._privacy_db() as db:
             await self._fence(db)
             row = await self._run(db, ident, locked=True)
             if row["status"] in TERMINAL_STATUSES:
@@ -706,7 +742,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
             )
 
     async def append_event(self, ident, kind, payload):
-        async with self._db() as db:
+        async with self._privacy_db() as db:
             await self._owned(db, ident)
             return await self._event(db, ident, kind, dict(payload))
 
@@ -763,24 +799,35 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
         return tuple(map(_record, rows))
 
     async def begin_tool(self, ident, call_id, binding, arguments):
-        async with self._db() as db:
+        async with self._privacy_db() as db:
             row = await self._owned(db, ident)
-            if row["status"] != "running" or row["cancel_requested"]:
-                raise RuntimeError("Tool execution is unavailable")
-            intent = dict(call_id=call_id, binding=dict(binding), arguments=dict(arguments))
-            cur = await db.execute(
-                """INSERT INTO tool_calls(agent,run_id,id,intent,invocation_id) VALUES(%s,%s,%s,%s,%s)
-                ON CONFLICT DO NOTHING""",
-                (self.agent_id, ident, call_id, Jsonb(intent), uuid5(NAMESPACE_URL, canonical_json([ident, call_id]))),
-            )
-            if not cur.rowcount:
-                raise IdempotencyConflict("This tool invocation already has a durable intent")
-            await self._message(
-                db, row, "tool", self._agent(row), "", call_id=call_id, status="streaming"
-            )
-            await self._event(db, ident, "tool.invoking", intent)
+            event = await self._begin_tool(db, row, call_id, binding, arguments)
+            if self._content_privacy_publication is not None:
+                await self._content_privacy_publication.record_invocation_intent(db, row, event)
 
-    async def _finish(self, db, row, call, *, result=None, error=None):
+    async def _begin_tool(self, db, row, call_id, binding, arguments):
+        if row["status"] != "running" or row["cancel_requested"]:
+            raise RuntimeError("Tool execution is unavailable")
+        ident = row["id"]
+        intent = dict(call_id=call_id, binding=dict(binding), arguments=dict(arguments))
+        cur = await db.execute(
+            """INSERT INTO tool_calls(agent,run_id,id,intent,invocation_id) VALUES(%s,%s,%s,%s,%s)
+            ON CONFLICT DO NOTHING""",
+            (self.agent_id, ident, call_id, Jsonb(intent), uuid5(NAMESPACE_URL, canonical_json([ident, call_id]))),
+        )
+        if not cur.rowcount:
+            raise IdempotencyConflict("This tool invocation already has a durable intent")
+        await self._message(db, row, "tool", self._agent(row), "", call_id=call_id, status="streaming")
+        return await self._event(db, ident, "tool.invoking", intent)
+
+    async def _finish(self, db, row, call, *, result=None, error=None, provenance=None):
+        publisher = self._content_privacy_publication
+        if publisher is not None:
+            return await publisher.finish_tool_in_transaction(db, row, call, result=result, error=error,
+                                                               provenance=provenance)
+        return await self._write_tool_result(db, row, call, result=result, error=error)
+
+    async def _write_tool_result(self, db, row, call, *, result=None, error=None):
         cur = await db.execute(
             """UPDATE tool_calls SET result=%s,error=%s,finished=true
             WHERE agent=%s AND run_id=%s AND id=%s AND NOT finished""",
@@ -796,10 +843,10 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
             WHERE agent=%s AND run_id=%s AND call_id=%s""",
             (Jsonb(error if error is not None else result), self.agent_id, row["id"], call["id"]),
         )
-        await self._event(db, row["id"], "tool.completed", event)
+        return await self._event(db, row["id"], "tool.completed", event)
 
     async def finish_tool(self, ident, call_id, *, result=None, error=None):
-        async with self._db() as db:
+        async with self._privacy_db() as db:
             row = await self._owned(db, ident)
             call = await (
                 await db.execute(

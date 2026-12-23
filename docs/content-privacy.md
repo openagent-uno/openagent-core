@@ -64,7 +64,7 @@ blocked readers prevent completion. The ledger snapshots export targets at
 request admission and fences matching late redaction writes. Replays are
 idempotent only for the same immutable request.
 
-## PostgreSQL metadata ledger
+## PostgreSQL ledger and canonical public-run publisher
 
 Start `PostgresRuntimeStore` and initialize
 `openagent_storage_postgres.content_privacy.PostgresContentPrivacyStore` for its
@@ -76,11 +76,25 @@ recovery intent and retains the lock until the admitted writer finishes, includi
 on cancellation. Parent revisions, generation bounds, tenant isolation and
 required sink coverage follow the existing contract.
 
-The PostgreSQL candidate qualifies the metadata transaction and generic sink
-protocol. Complete runtime-content coverage additionally requires the canonical
-tool-result publisher and sinks for run messages, events, replay, engine context,
-compaction, journal, managed files, Vault and enabled external copies. Bind
-these adapters and qualify the history baseline before using the ledger to admit
+To bind the canonical public-run adapter, construct
+`PostgresContentPrivacyStore` and
+`openagent_storage_postgres.runtime_privacy.PostgresToolResultPrivacyPublisher`
+before the runtime store starts. Register that same publisher as the
+`ToolResultPrivacyPublisher` in the runtime services. The store initializes its
+ledger and provenance schema before recovery. Its public-run writer and the
+ledger use the same PostgreSQL transaction, including invocation scope,
+tool results, canonical tool messages/events, generated output, and lineage
+from previous or parent runs. Known invocation scope must be supplied before
+provider IO to protect the initial arguments and fence dispatch. A result-only
+callback binds provenance from its trusted result at publication.
+
+`PostgresRuntimeContentPrivacySink` redacts or exports exact logical JSON
+fragments from this public-run storage, retaining unchanged identities and
+unrelated fragments. A changed canonical revision blocks erasure. PostgreSQL
+MVCC, backups and physical WAL retention remain host custody. Complete
+runtime-content coverage additionally requires qualification of engine context,
+compaction, journal, managed files, Vault, in-memory context, and enabled external
+copies. Bind those adapters and qualify the history baseline before admitting
 protected tool execution or reporting an erasure complete. A metadata ledger,
 including an empty target list, needs the same immutable coverage attestation.
 
