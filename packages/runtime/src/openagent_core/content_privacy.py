@@ -12,6 +12,10 @@ from typing import Callable, Literal, Protocol
 import re
 
 
+REQUIRED_CONTENT_SURFACES = frozenset({"transcripts", "compaction", "children", "vault",
+    "attachments", "files", "search", "run-replay", "session-journal"})
+
+
 class PrivacyFence(PermissionError):
     """A revoked origin cannot publish a new derived revision."""
 

@@ -21,11 +21,7 @@ import uuid
 from openagent_core.persistence import run_sync
 
 from openagent_core.content_privacy import (ContentOrigin, ContentRevision, PrivacyRequest,
-    PrivacyProgress, PrivacyConflict, PrivacyFence)
-
-
-REQUIRED_CONTENT_SURFACES = frozenset({"transcripts", "compaction", "children", "vault",
-    "attachments", "files", "search", "run-replay", "session-journal"})
+    PrivacyProgress, PrivacyConflict, PrivacyFence, REQUIRED_CONTENT_SURFACES)
 
 
 def _json(value):

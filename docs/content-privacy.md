@@ -1,6 +1,6 @@
 # Product-local derived content privacy
 
-These are opt-in public Core and SQLite contracts. The host authenticates the
+These are opt-in public Core contracts. The host authenticates the
 provider receipt, checks local access, binds provider/app/store/consent identities,
 and owns its durable delivery queue. Core supplies provenance, canonical writers,
 local export/redaction and durable per-revision progress. Core exposes no internal
@@ -63,6 +63,26 @@ SQLite cell erasure and a successful truncating WAL checkpoint are required;
 blocked readers prevent completion. The ledger snapshots export targets at
 request admission and fences matching late redaction writes. Replays are
 idempotent only for the same immutable request.
+
+## PostgreSQL metadata ledger
+
+Start `PostgresRuntimeStore` and initialize
+`openagent_storage_postgres.content_privacy.PostgresContentPrivacyStore` for its
+schema. It implements the same `ContentPrivacyStore` contract, persists immutable
+provenance and requests, and uses the database clock to lease erasure processing
+across workers. Writers and request admission serialize on the same transactional
+metadata lock. External synchronous publication requires a previously recorded
+recovery intent and retains the lock until the admitted writer finishes, including
+on cancellation. Parent revisions, generation bounds, tenant isolation and
+required sink coverage follow the existing contract.
+
+The PostgreSQL candidate qualifies the metadata transaction and generic sink
+protocol. Complete runtime-content coverage additionally requires the canonical
+tool-result publisher and sinks for run messages, events, replay, engine context,
+compaction, journal, managed files, Vault and enabled external copies. Bind
+these adapters and qualify the history baseline before using the ledger to admit
+protected tool execution or reporting an erasure complete. A metadata ledger,
+including an empty target list, needs the same immutable coverage attestation.
 
 ## Pending text delivery and cached context
 
