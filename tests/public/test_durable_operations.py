@@ -380,14 +380,18 @@ class DurableOperationsTests(unittest.IsolatedAsyncioTestCase):
 
         async def read(args, context):
             if not ready:
-                await asyncio.Future()
+                # The read can report pending after its checkpoint was persisted.
+                # A wall-clock deadline could expire during PostgreSQL admission.
+                raise OperationPending(retry_after_seconds=.1)
             return {'ready': True}
 
         runtime, runner = await self.runtime(read)
-        await runtime.submit(replace(self.request(), deadline_seconds=.15), self.context)
-        await runtime.wait('run-a', self.context)
-        await runtime.submit(RunRequest('run-m', 'session-a', 'legacy-resume', json.dumps({'resume': 'run-a'}), .15), self.context)
-        self.assertEqual((await runtime.wait('run-m', self.context)).status, 'timed_out')
+        await runtime.submit(self.request(), self.context)
+        initial = await runtime.wait('run-a', self.context)
+        self.assertEqual((initial.status, initial.output['reason']), ('timed_out', 'operation_pending'))
+        await runtime.submit(RunRequest('run-m', 'session-a', 'legacy-resume', json.dumps({'resume': 'run-a'})), self.context)
+        resumed = await runtime.wait('run-m', self.context)
+        self.assertEqual((resumed.status, resumed.output['reason']), ('timed_out', 'operation_pending'))
         ready = True
         await runner.submit(RunRequest('run-b', 'session-a', 'handoff-a', json.dumps({'handoff': 'run-m'})), self.context)
         result = await self.finished(runner, 'run-b')
