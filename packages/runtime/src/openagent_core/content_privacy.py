@@ -215,6 +215,22 @@ class ContentPrivacyStore(Protocol):
                       covered_surfaces: frozenset[str]) -> PrivacyProgress: ...
 
 
+class ContentPrivacyCompletionReader(Protocol):
+    """Authoritative readback from a host-owned privacy ledger."""
+
+    async def completed_redaction(self, request: PrivacyRequest, *,
+                                  required_surfaces: frozenset[str]) -> PrivacyProgress | None:
+        """Return completion for the exact persisted redaction and coverage.
+
+        Compare the whole typed request, including its scope, in one read
+        snapshot with completion and the revision targets. Missing or
+        incomplete work returns None. A reused request identity for a
+        different scope raises PrivacyConflict. This does not admit work.
+        The host must authenticate access to its canonical storage owner.
+        """
+        ...
+
+
 class ContentPrivacySink(Protocol):
     """Canonical-content adapter with idempotent compare-and-swap semantics.
 

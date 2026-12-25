@@ -75,12 +75,16 @@ class SqliteContentPrivacyStore:
             db.execute('INSERT OR IGNORE INTO privacy_configuration VALUES(1,?)', (surfaces,))
 
     @contextmanager
-    def _db(self):
-        db = sqlite3.connect(self.path, isolation_level=None, timeout=10)
+    def _db(self, *, read_only=False):
+        if read_only and self.path.is_symlink():
+            raise PrivacyConflict("Privacy metadata must be host-owned")
+        filename = self.path.as_uri() + '?mode=ro' if read_only else self.path
+        db = sqlite3.connect(filename, uri=read_only, isolation_level=None, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
-        db.execute('PRAGMA synchronous=FULL')
-        db.execute('PRAGMA secure_delete=ON')
+        if not read_only:
+            db.execute('PRAGMA synchronous=FULL')
+            db.execute('PRAGMA secure_delete=ON')
         try:
             yield db
         finally:
@@ -254,6 +258,39 @@ class SqliteContentPrivacyStore:
             with self._db() as db:
                 return self._progress(db, request_id)
         return await run_sync(read)
+
+    async def completed_redaction(self, request: PrivacyRequest, *,
+                                  required_surfaces: frozenset[str]) -> PrivacyProgress | None:
+        if not isinstance(request, PrivacyRequest) or request.operation != 'redact':
+            raise ValueError("An exact redaction request is required")
+        if (not isinstance(required_surfaces, frozenset) or not required_surfaces
+                or not all(isinstance(surface, str) and surface for surface in required_surfaces)):
+            raise ValueError("Explicit immutable privacy coverage is required")
+        if not required_surfaces <= self.required_surfaces:
+            return None
+        return await run_sync(self._completed_redaction, request)
+
+    def _completed_redaction(self, request):
+        with self._db(read_only=True) as db:
+            db.execute('BEGIN')
+            configuration = db.execute('SELECT surfaces FROM privacy_configuration WHERE id=1').fetchone()
+            if configuration is None or configuration['surfaces'] != _json(sorted(self.required_surfaces)):
+                raise PrivacyConflict("Privacy coverage does not match the host ledger")
+            row = db.execute('SELECT request,status,reason,lease,lease_until FROM privacy_requests WHERE id=?',
+                             (request.request_id,)).fetchone()
+            if row is None:
+                return None
+            if row['request'] != _json(asdict(request)):
+                raise PrivacyConflict("Request identity was reused for another scope")
+            if (row['status'] != 'complete' or row['reason'] is not None
+                    or row['lease'] is not None or row['lease_until'] != 0):
+                return None
+            targets = db.execute('''SELECT count(*) AS total,
+                coalesce(sum(complete=1 AND tenant=?),0) AS complete
+                FROM privacy_targets WHERE request_id=?''', (request.tenant_id, request.request_id)).fetchone()
+            if targets['complete'] != targets['total']:
+                return None
+            return PrivacyProgress(request.request_id, 'complete', targets['complete'], 0)
 
     def _claim(self, request_id, covered):
         with self._db() as db:

@@ -1,7 +1,9 @@
 import asyncio
+from contextlib import closing
 from dataclasses import replace
 import hashlib
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -43,6 +45,71 @@ class Privacy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final.status, 'complete')
         self.assertEqual(set(calls), {'result', 'child-summary'})
         self.assertEqual((await self.store.enqueue(self.request)).status, 'complete')
+
+    async def test_completion_readback_matches_exact_durable_scope(self):
+        required = REQUIRED_CONTENT_SURFACES
+        readback = self.store.completed_redaction
+        self.assertIsNone(await readback(self.request, required_surfaces=required))
+        with self.assertRaises(LookupError):
+            await self.store.progress(self.request.request_id)
+
+        await self.store.record(self.revision, origins=(self.origin,))
+        await self.store.enqueue(self.request)
+        self.assertIsNone(await readback(self.request, required_surfaces=required))
+        blocked = await self.store.process(self.request.request_id, (), covered_surfaces=frozenset())
+        self.assertEqual(blocked.reason, 'coverage_incomplete')
+        self.assertIsNone(await readback(self.request, required_surfaces=required))
+
+        class FixtureSink:
+            sink_id = 'sink'
+
+            async def apply(self, request, revision):
+                return 'complete'
+
+        expected = await self.store.process(self.request.request_id, (FixtureSink(),), covered_surfaces=required)
+        self.assertEqual((expected.status, expected.remaining_revisions), ('complete', 0))
+        store = SqliteContentPrivacyStore(self.store.path)
+        before = store.path.read_bytes()
+        self.assertEqual(await store.completed_redaction(self.request, required_surfaces=required), expected)
+        for value in (replace(self.request, tenant_id='tenant-b'),
+                      replace(self.request, source_id='source-b'),
+                      replace(self.request, group_id='group-b'),
+                      replace(self.request, through_generation=11),
+                      replace(self.request, subjects=('subject-b',))):
+            with self.subTest(request=value), self.assertRaises(PrivacyConflict):
+                await store.completed_redaction(value, required_surfaces=required)
+        self.assertEqual(store.path.read_bytes(), before)
+
+    async def test_completion_readback_requires_stored_coverage_and_redaction(self):
+        narrow = frozenset({'transcripts'})
+        store = SqliteContentPrivacyStore(self.root/'limited.sqlite', required_surfaces=narrow)
+        await store.enqueue(self.request)
+        completed = await store.process(self.request.request_id, (), covered_surfaces=narrow)
+        self.assertEqual(completed.status, 'complete')
+        self.assertIsNone(await store.completed_redaction(self.request, required_surfaces=REQUIRED_CONTENT_SURFACES))
+        self.assertEqual(await store.completed_redaction(self.request, required_surfaces=narrow), completed)
+        export = replace(self.request, request_id='an-export', operation='export')
+        await store.enqueue(export)
+        self.assertEqual((await store.process(export.request_id, (), covered_surfaces=narrow)).status, 'complete')
+        with self.assertRaises(ValueError):
+            await store.completed_redaction(export, required_surfaces=narrow)
+        with self.assertRaises(ValueError):
+            await store.completed_redaction(self.request, required_surfaces=frozenset())
+
+    async def test_completion_readback_refuses_inconsistent_targets_and_never_recreates_ledger(self):
+        await self.store.enqueue(self.request)
+        await self.store.process(self.request.request_id, (), covered_surfaces=REQUIRED_CONTENT_SURFACES)
+        # Simulate a damaged local snapshot with a target from the wrong tenant.
+        with closing(sqlite3.connect(self.store.path)) as db:
+            db.execute('INSERT INTO privacy_targets VALUES(?,?,?,?,1)',
+                       (self.request.request_id, 'tenant-b', 'artifact', 'revision'))
+            db.commit()
+        self.assertIsNone(await self.store.completed_redaction(self.request, required_surfaces=REQUIRED_CONTENT_SURFACES))
+
+        self.store.path.unlink()
+        with self.assertRaises(sqlite3.OperationalError):
+            await self.store.completed_redaction(self.request, required_surfaces=REQUIRED_CONTENT_SURFACES)
+        self.assertFalse(self.store.path.exists())
 
     async def test_revocation_fences_new_writes_including_descendants_after_restart(self):
         await self.store.record(self.revision, origins=(self.origin,))
