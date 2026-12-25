@@ -64,6 +64,22 @@ blocked readers prevent completion. The ledger snapshots export targets at
 request admission and fences matching late redaction writes. Replays are
 idempotent only for the same immutable request.
 
+For an authenticated host to acknowledge a completed redaction,
+`SqliteContentPrivacyStore` implements `ContentPrivacyCompletionReader`.
+Call `completed_redaction(request, required_surfaces=...)` on the canonical
+storage owner. Supply the entire expected `PrivacyRequest` and the minimum
+surface set required by the host. A read-only SQLite snapshot compares the
+persisted request, immutable ledger coverage, terminal job state and every
+recorded revision target. It returns progress only for the exact completed
+redaction with zero remaining revisions. Missing work, partial erasure and
+insufficient coverage yield no completion. A reused identity with a different
+request raises `PrivacyConflict`.
+
+The readback does not enqueue a job or run a sink. The host must authenticate
+the storage owner and match the expected request before using this result to
+update its own durable delivery record. A progress payload supplied by a
+caller is not evidence from the storage owner.
+
 ## PostgreSQL ledger and canonical public-run publisher
 
 Start `PostgresRuntimeStore` and initialize
