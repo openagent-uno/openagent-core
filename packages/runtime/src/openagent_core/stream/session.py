@@ -634,7 +634,7 @@ class StreamSession:
     _JOURNALLED_TYPES = ("user/message", "assistant/message", "tool/status",
                          "turn/end", "error", "compaction")
 
-    async def _journal(self, event_type: str, data: dict) -> None:
+    async def _journal(self, event_type: str, data: dict) -> int | None:
         db = (
             getattr(self._agent, "memory_db", None)
             or getattr(self._agent, "db", None)
@@ -643,14 +643,14 @@ class StreamSession:
         if append is None:
             return
         try:
-            await append(self.session_id, event_type, data)
+            return await append(self.session_id, event_type, data)
         except Exception as e:  # noqa: BLE001
             from openagent_core.content_privacy import PrivacyFence, PrivacyConflict
             if isinstance(e, (PrivacyFence, PrivacyConflict)):
                 raise
             logger.debug("session journal append failed (%s): %s", event_type, e)
 
-    async def _maybe_review_turn(self, reason: str) -> None:
+    async def _maybe_review_turn(self, reason: str, end_seq: int | None) -> None:
         """Hand the turn that just ended to the review fork, if it is on.
 
         The transcript comes from the journal — the events written DURING the
@@ -668,14 +668,14 @@ class StreamSession:
             from openagent_core.core.skill_review import schedule_review, should_review
 
             settings = skills_settings(getattr(self._agent, "config", None) or {})
-            if not should_review(settings, reason=reason):
+            if not end_seq or not should_review(settings, reason=reason):
                 return
 
             db = (
                 getattr(self._agent, "memory_db", None)
                 or getattr(self._agent, "db", None)
             )
-            transcript = await self._turn_transcript(db)
+            transcript = await self._turn_transcript(db, end_seq)
             if not transcript.strip():
                 return
 
@@ -688,9 +688,9 @@ class StreamSession:
                 parent_model=getattr(self._agent, "current_model_id", None),
             )
         except Exception as e:  # noqa: BLE001
-            logger.debug("skill review scheduling failed: %s", e)
+            logger.debug("skill review scheduling failed: %s", type(e).__name__)
 
-    async def _turn_transcript(self, db) -> str:
+    async def _turn_transcript(self, db, end_seq: int) -> str:
         """The journal of the turn that just ended, rendered as plain text.
 
         Walks back to the previous ``turn/end`` and takes everything after it:
@@ -702,15 +702,23 @@ class StreamSession:
         listing = getattr(db, "list_session_events", None)
         if listing is None:
             return ""
-        events = await listing(self.session_id, limit=400)
-        if not events:
+        # Read through this exact end marker, even if another turn has begun.
+        # Allow one extra row for the previous boundary. Skip incomplete evidence.
+        after = max(0, end_seq - 401)
+        events = await listing(self.session_id, after_seq=after, limit=end_seq - after)
+        if (not events or events[-1].get("seq") != end_seq
+                or events[-1].get("type") != "turn/end"
+                or (events[-1].get("data") or {}).get("reason") != "completed"):
             return ""
-
         start = 0
         for i in range(len(events) - 2, -1, -1):
+            if events[i].get("seq") != end_seq - (len(events) - 1 - i):
+                return ""
             if events[i].get("type") == "turn/end":
                 start = i + 1
                 break
+        if not start and (len(events) != end_seq or end_seq > 400):
+            return ""
 
         parts: list[str] = []
         for e in events[start:]:
@@ -900,11 +908,11 @@ class StreamSession:
                 "final_answer": evt.final_answer,
             })
         elif isinstance(evt, TurnComplete):
-            await self._journal("turn/end", {
+            end_seq = await self._journal("turn/end", {
                 "reason": evt.reason,
                 "error": (evt.error or "")[:500],
             })
-            await self._maybe_review_turn(evt.reason)
+            await self._maybe_review_turn(evt.reason, end_seq)
         elif isinstance(evt, OutToolStatus):
             await self._journal("tool/status", {"text": (evt.text or "")[:4000]})
         elif isinstance(evt, OutError):

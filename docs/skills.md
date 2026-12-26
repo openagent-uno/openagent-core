@@ -34,3 +34,19 @@ configured catalog with its normal scan policy. If the source revision
 changes, search again. The importer
 quarantines and scans the contents and records the source and commit. Git
 taps are selected by the host. There is no built-in universal registry.
+
+## Background reviews in streaming sessions
+
+With skills enabled, set `skills.review_enabled` to opt in. Keep
+`skills.review_mode` at its default `propose` for human review.
+The reviewer reads up to 400 journal entries for the completed turn,
+including its end marker. The marker sequence anchors the read even
+if another turn has already started. A missing marker, a sequence gap
+within the turn or a longer turn skips review. The journal is best effort
+and may truncate individual entries. Completion alone does not establish
+that an operation succeeded.
+
+The child session holds the proposal. The completion event reports lengths
+without copying its text. A failed child emits `skill_review.failed` and
+returns no proposal. These events describe review execution only and do
+not establish that a skill was changed or that a user accepted it.

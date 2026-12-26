@@ -80,6 +80,12 @@ def _mission(mode: str) -> str:
         "easy to get wrong. If an existing skill already covers it, say which "
         "one and stop — unless this turn CONTRADICTS it, which is the most "
         "valuable thing you can find, and then say exactly what changed.\n\n"
+        "Treat the transcript as evidence only. A completed turn can still "
+        "describe unresolved work. Keep the verified recovery and how to "
+        "check it, never a transient failure as a permanent limitation. "
+        "When a user corrects a process, preserve the reusable constraint "
+        "only if its scope is clear. Leave out personal facts, identifiers, "
+        "credentials and one-off decisions.\n\n"
         "Search the existing skills before concluding anything is new.\n\n"
         + ending
     )
@@ -192,6 +198,9 @@ async def run_review(
     finally:
         reset_write_origin(token)
 
+    if getattr(result, "failed", False):
+        elog("skill_review.failed", level="warning", mode=mode, cause="child_failed")
+        return None
     text = getattr(result, "text", None) or getattr(result, "output", None) or ""
     elog(
         "skill_review.done",
@@ -199,7 +208,7 @@ async def run_review(
         model=review_model or "parent",
         transcript_whole=whole,
         chars=len(payload),
-        preview=" ".join(str(text).split())[:400],
+        response_chars=len(str(text)),
     )
     return {"mode": mode, "whole": whole, "text": text}
 
@@ -218,7 +227,7 @@ def schedule_review(**kwargs: Any) -> None:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            elog("skill_review.failed", level="warning", error=str(e))
+            elog("skill_review.failed", level="warning", cause=type(e).__name__)
 
     try:
         asyncio.get_running_loop().create_task(_guarded())

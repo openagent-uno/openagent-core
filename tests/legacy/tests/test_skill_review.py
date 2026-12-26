@@ -213,6 +213,8 @@ class _JournalDB:
 
 
 def _ev(seq, typ, text=""):
+    if typ == "turn/end":
+        return {"seq": seq, "ts_ms": seq, "type": typ, "data": {"reason": "completed"}}
     return {"seq": seq, "ts_ms": seq, "type": typ, "data": {"text": text}}
 
 
@@ -237,7 +239,7 @@ async def t_transcript_is_this_turn_only(ctx: TestContext) -> None:
         _ev(6, "assistant/message", "risolto, serviva --force"),
         _ev(7, "turn/end"),
     ])
-    text = await _session_with(object())._turn_transcript(db)
+    text = await _session_with(object())._turn_transcript(db, 7)
 
     # Il turno appena chiuso c'e' tutto...
     assert "il certificato non si rinnova" in text
@@ -260,24 +262,24 @@ async def t_gate_off_costs_nothing(ctx: TestContext) -> None:
 
     class _Agent:
         config = {"skills": {"enabled": True}}  # review_enabled assente = off
-        memory_db = _JournalDB([_ev(1, "user/message", "x")])
+        memory_db = _JournalDB([_ev(1, "user/message", "x"), _ev(2, "turn/end")])
 
     import openagent_core.core.skill_review as review_mod
     original = review_mod.schedule_review
     review_mod.schedule_review = lambda **kw: calls.append(kw)
     try:
-        await _session_with(_Agent())._maybe_review_turn("completed")
+        await _session_with(_Agent())._maybe_review_turn("completed", 2)
         assert calls == [], "ha lanciato la revisione col cancello chiuso"
 
         # E con il cancello aperto invece parte, con la trascrizione giusta.
         _Agent.config = {"skills": {"enabled": True, "review_enabled": True}}
-        await _session_with(_Agent())._maybe_review_turn("completed")
+        await _session_with(_Agent())._maybe_review_turn("completed", 2)
         assert len(calls) == 1, calls
         assert calls[0]["parent_session_id"] == "s-review"
         assert "x" in calls[0]["transcript"]
 
         # Un turno annullato non paga nemmeno col cancello aperto.
-        await _session_with(_Agent())._maybe_review_turn("cancelled")
+        await _session_with(_Agent())._maybe_review_turn("cancelled", 2)
         assert len(calls) == 1
     finally:
         review_mod.schedule_review = original
