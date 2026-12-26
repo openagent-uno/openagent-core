@@ -16,6 +16,7 @@ system prompt mid-session.
 """
 from __future__ import annotations
 
+from openagent_core.core import review_policy, review_run
 from openagent_core.configuration import runtime_environment
 import os
 import re
@@ -122,6 +123,7 @@ async def skill_view(name: str) -> dict:
             "available": available,
         }
     content = meta.path.read_text(errors="replace")
+    review_policy.mark_background_review_skill_read(meta.path)
     _fm, body = split_frontmatter(content)
     return {
         "ok": True,
@@ -267,6 +269,16 @@ async def skill_manage(
     drops it from the prompt index) WITHOUT deleting the file, so the change
     is reversible and auditable. Changes take effect in the system-prompt
     skills index on the next boot/reload, not mid-session."""
+    run = review_run.current.get()
+    if run and (run.closed or (action or "").strip().lower() not in ("update", "create")):
+        return {"ok": False, "error": "Review may only create or update skills."}
+    result = await _manage(action, name, body, description, category, human_authored=human_authored)
+    if run:
+        run.skill_result(result)
+    return result
+
+
+async def _manage(action, name, body, description, category, *, human_authored):
     action = (action or "").strip().lower()
     root = _skills_root().resolve()
     if not isinstance(name, str) or not name.strip() or len(name) > 200:
@@ -291,6 +303,9 @@ async def skill_manage(
     # customers with.
     if action in ("update", "archive", "restore", "remove"):
         if existing is not None:
+            guard = review_policy._background_review_read_before_write_guard(name, existing.path, action, "SKILL.md")
+            if guard:
+                return {"ok": False, **guard}
             refusal = mutation_refusal(
                 action, name,
                 created_by=existing.created_by,

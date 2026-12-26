@@ -1,3 +1,4 @@
+from openagent_core.core import review_run
 import asyncio
 import collections.abc
 import json
@@ -780,6 +781,7 @@ class Model(ABC):
             _compression_manager = compression_manager if _compress_tool_results else None
 
             while True:
+                review_run.before_request()
                 # Compress tool results if compression is enabled and threshold is met
                 if _compression_manager is not None and _compression_manager.should_compress(
                     messages, tools, model=self, response_format=response_format
@@ -803,6 +805,7 @@ class Model(ABC):
                     compress_tool_results=_compress_tool_results,
                 )
 
+                review_run.observe_response(model_response.response_usage)
                 # Accumulate metrics for non-stream responses
                 if run_response is not None and model_response.response_usage is not None:
                     from openagent_core.core.metrics import accumulate_model_metrics
@@ -1002,6 +1005,7 @@ class Model(ABC):
             function_call_count = 0
 
             while True:
+                review_run.before_request()
                 # Compress existing tool results BEFORE making API call to avoid context overflow
                 if _compression_manager is not None and await _compression_manager.ashould_compress(
                     messages, tools, model=self, response_format=response_format
@@ -1025,6 +1029,7 @@ class Model(ABC):
                     compress_tool_results=_compress_tool_results,
                 )
 
+                review_run.observe_response(model_response.response_usage)
                 # Accumulate metrics for non-stream responses
                 if run_response is not None and model_response.response_usage is not None:
                     from openagent_core.core.metrics import accumulate_model_metrics
@@ -1490,6 +1495,7 @@ class Model(ABC):
             previous_message_end = ""
 
             while True:
+                review_run.before_request()
                 # Compress existing tool results BEFORE invoke
                 if _compression_manager is not None and _compression_manager.should_compress(
                     messages, tools, model=self, response_format=response_format
@@ -1534,6 +1540,7 @@ class Model(ABC):
                             streaming_responses.append(response)
                         yield response
 
+                    review_run.observe_response(assistant_message.metrics)
                     # Accumulate metrics for this streamed iteration
                     if run_response is not None and assistant_message.metrics is not None:
                         from openagent_core.core.metrics import accumulate_model_metrics
@@ -1555,6 +1562,7 @@ class Model(ABC):
                         run_response=run_response,
                         compress_tool_results=_compress_tool_results,
                     )
+                    review_run.observe_response(model_response.response_usage)
                     # Accumulate metrics for non-streamed response within stream
                     if run_response is not None and model_response.response_usage is not None:
                         from openagent_core.core.metrics import accumulate_model_metrics
@@ -1773,6 +1781,7 @@ class Model(ABC):
             previous_message_end = ""
 
             while True:
+                review_run.before_request()
                 # Compress existing tool results BEFORE making API call to avoid context overflow
                 if _compression_manager is not None and await _compression_manager.ashould_compress(
                     messages, tools, model=self, response_format=response_format
@@ -1817,6 +1826,7 @@ class Model(ABC):
                             streaming_responses.append(model_response_delta)
                         yield model_response_delta
 
+                    review_run.observe_response(assistant_message.metrics)
                     # Accumulate metrics for this streamed iteration
                     if run_response is not None and assistant_message.metrics is not None:
                         from openagent_core.core.metrics import accumulate_model_metrics
@@ -1838,6 +1848,7 @@ class Model(ABC):
                         run_response=run_response,
                         compress_tool_results=_compress_tool_results,
                     )
+                    review_run.observe_response(model_response.response_usage)
                     # Accumulate metrics for non-streamed response within stream
                     if run_response is not None and model_response.response_usage is not None:
                         from openagent_core.core.metrics import accumulate_model_metrics
