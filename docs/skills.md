@@ -97,3 +97,43 @@ or failed event to an exact version. Duplicate identical events count once.
 Use `outcomes` for review. No feedback automatically changes policy. Grant
 the feedback actor read access too. The embedding host supplies the review UI,
 access decisions and evidence source. See tests/public/test_review_integration.py.
+
+### Host workflow
+
+In beta 20 a review needs one inbound message at the beginning of its
+journal slice. Ambiguous bursts and missing boundaries are skipped. A new
+inbound message invalidates scheduling even if the previous journal read is
+still outstanding. Pending lists exclude stale proposals, including older
+rows and drafts superseded by a restore. Their history remains available.
+
+Use `openagent_core.review_workflow.ReviewWorkflow(library, scope, actor)`
+inside a trusted host request. Recreate it for each principal. Bind
+`receiver(name=..., expected=..., sanitize=...)` to the proposal callback
+only for the intended review. The host chooses the name and base version.
+The sanitizer returns reusable text or None to discard. Store no personal
+facts in shared procedures. Use an opaque review session reference.
+
+1. For a reviewer, call `evaluate(key, checks)` for a preview. Each check
+   takes text and returns a boolean. Run on sanitized fixtures without
+   external actions. It runs once for each available version. A new
+   procedure starts from a failing baseline. Inspect cases, improved,
+   regressed and failed. On explicit human approval run the same suite
+   again with `approve=True`. A nonempty suite must pass every candidate
+   check, and the base version must still be current. Keep direct access to
+   the lower-level decide and restore operations inside trusted host code.
+2. Resolve a name with an explicit host-defined sequence, for example
+   `resolve(name, fallback=("department", "organization"))`. Only include
+   scopes authorized for the current request. A denied grant stops lookup.
+   The first match supplies the scope, version and text. Sharing requires
+   an explicit grant on the shared scope. There is no implicit promotion.
+3. On actual use in the returned scope, call `record_use(name, version, ref)`
+   with a unique opaque reference per operation and procedure. Grant use
+   and read for this step. Call `outcome(ref, event, result)` on trusted
+   evidence with feedback and read grants, in that same scope. The original
+   version receives the result even after rollback. Use a unique event per
+   procedure outcome. Repeating an identical event has no effect.
+4. Schedule `maintenance(unused_before=unix_timestamp)` in the host for
+   reviewers. It reports exact duplicates, unused or inactive procedures
+   older than the cutoff and adverse outcomes for current versions only.
+   This report never changes, shares or removes data. Hosts own retention,
+   scheduling, approval UI, test selection and all role mappings.

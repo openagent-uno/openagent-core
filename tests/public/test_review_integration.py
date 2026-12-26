@@ -146,3 +146,19 @@ def test_no_free_text_enters_the_approval_queue(text):
                                           settings=SimpleNamespace())
         agent.receive_skill_proposal.assert_not_awaited()
     asyncio.run(check())
+
+
+def test_pending_excludes_superseded_drafts_after_publish_and_restore():
+    db = sqlite3.connect(":memory:")
+    lib = ReviewLibrary(db, lambda *_: True)
+    def submit(name, source, version):
+        return lib.submit("team", "agent", name, "text", source, expected=version)
+    other = submit("unrelated", "other", 0)
+    drafts = [submit("steps", str(i), 0) for i in range(12)]
+    lib.decide("team", "lead", drafts[0], accept=True)
+    assert [r[0] for r in lib.pending("team", "lead")] == [other]
+    lib.decide("team", "lead", submit("steps", "new", 1), accept=True)
+    submit("steps", "newer", 2)
+    lib.restore("team", "lead", "steps", 1, expected=2)
+    assert [r[0] for r in lib.pending("team", "lead")] == [other]
+    db.close()

@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 20](releases/v1.2.0-beta.20.md) fixes review scheduling and adds scoped procedure replay.
+
 [Core 1.2.0 beta 19](releases/v1.2.0-beta.19.md) adds evidence-based skill review and approved procedure history.
 
 [Core 1.2.0 beta 8](releases/v1.2.0-beta.8.md) unifies scoped retrieval,

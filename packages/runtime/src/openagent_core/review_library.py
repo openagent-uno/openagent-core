@@ -27,9 +27,13 @@ class ReviewLibrary:
         CREATE TABLE IF NOT EXISTS review_versions(
           scope TEXT, name TEXT, version INTEGER, body TEXT, proposal TEXT,
           restored INTEGER, actor TEXT, created REAL, PRIMARY KEY(scope,name,version));
+        CREATE TABLE IF NOT EXISTS review_uses(
+          scope TEXT, ref TEXT, name TEXT, version INTEGER, actor TEXT, created REAL, PRIMARY KEY(scope,ref));
+        CREATE INDEX IF NOT EXISTS review_uses_version ON review_uses(scope,name,version,created);
         CREATE TABLE IF NOT EXISTS review_outcomes(
           scope TEXT, event TEXT, name TEXT, version INTEGER, outcome TEXT,
           actor TEXT, created REAL, PRIMARY KEY(scope,event));
+        CREATE INDEX IF NOT EXISTS review_outcomes_version ON review_outcomes(scope,name,version);
         """)
 
     def _check(self, scope, actor, action):
@@ -71,8 +75,10 @@ class ReviewLibrary:
 
     def pending(self, scope, actor):
         self._check(scope, actor, "review")
-        return self.db.execute("SELECT id,name,parent,body,source FROM review_drafts "
-                               "WHERE scope=? AND state='pending' ORDER BY created", (scope,)).fetchall()
+        return self.db.execute("SELECT id,name,parent,body,source FROM review_drafts AS d "
+                               "WHERE scope=? AND state='pending' "
+                               "AND parent=(SELECT coalesce(max(version),0) FROM review_versions AS v "
+                               "WHERE v.scope=d.scope AND v.name=d.name) ORDER BY created,id", (scope,)).fetchall()
 
     def decide(self, scope, actor, key, *, accept: bool):
         if type(accept) is not bool:
