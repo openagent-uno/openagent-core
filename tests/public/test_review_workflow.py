@@ -103,3 +103,55 @@ def test_competing_publish_during_replay_cannot_replace_winner(library):
     with pytest.raises(ValueError):
         lead.evaluate(key, [competing], approve=True)
     assert lead.resolve("check") == ("team", 1, "verify")
+
+
+def test_automatic_catalog_activation_feedback_and_isolation(library):
+    from openagent_core.review_workflow import AutomaticSkill
+    flow = ReviewWorkflow(library, "team", "lead")
+    skill = AutomaticSkill(flow, name="report", catalog={"a": "check dates", "b": "check dates and totals",
+                                                        "bad": "guess dates"},
+                           select=lambda text: text,
+                           checks=[lambda s: s.startswith("check")])
+    context = object()
+    provider = skill.prompt_provider(lambda ctx: ctx is context)
+
+    def send(fn, key, revision=""):
+        return asyncio.run(fn(parent_session_id="p", review_session_id="ref"+key+revision,
+                              proposal=key, usage={}))
+
+    assert not provider.prompt_blocks(context)
+    receive = skill.receiver()
+    assert send(receive, "free form") is None
+    assert send(receive, "bad") is None
+    assert send(receive, "bad") is None
+    assert not library.pending("team", "lead")
+    assert send(receive, "a") == 1
+    assert not provider.prompt_blocks(None)
+    assert not provider.prompt_blocks(object())
+    assert provider.prompt_blocks(context)[0].text == "check dates"
+    assert send(skill.receiver(), "b") is None  # no improvement
+    skill.checks = (*skill.checks, lambda s: "totals" in s)
+    assert send(skill.receiver(), "b", "next") == 2
+    assert provider.prompt_blocks(context)[0].text == "check dates and totals"
+    flow.record_use("report", 2, "job")
+    assert flow.outcome("job", "ticket", "reopened")
+    assert provider.prompt_blocks(context)[0].text == "check dates"
+    assert send(skill.receiver(), "b") is None
+    flow.record_use("report", 1, "other")
+    flow.outcome("other", "receipt", "failed")
+    assert not provider.prompt_blocks(context)
+
+
+def test_automatic_activation_rechecks_grant_and_version(library):
+    from openagent_core.review_workflow import AutomaticSkill
+    flow = ReviewWorkflow(library, "team", "lead")
+    skill = AutomaticSkill(flow, name="report", catalog={"a": "safe"}, select=str, checks=[bool])
+    receive = skill.receiver()
+    args = dict(parent_session_id="p", review_session_id="r", proposal="a", usage={})
+    publish(library, name="report", text="competing")
+    with pytest.raises(ValueError):
+        asyncio.run(receive(**args))
+    library.authorize = lambda scope, actor, action: action != "activate"
+    with pytest.raises(PermissionError):
+        asyncio.run(receive(**args))
+    assert not skill.current()
