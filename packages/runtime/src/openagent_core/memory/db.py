@@ -2704,9 +2704,13 @@ class MemoryDB:
         conn = self._conn
         if conn is None or not self._owns_connection:
             return
-        now = time.monotonic()
         try:
-            open_txn = bool(conn.in_transaction)
+            # sqlite3_get_autocommit can wait on the connection mutex. Calling
+            # it inline can stall all stream tasks while the worker is busy.
+            open_txn = await conn._execute(lambda: bool(conn.in_transaction))
+            if conn is not self._conn:
+                return
+            now = time.monotonic()
         except Exception:  # noqa: BLE001 - connection is closing
             return
         if not open_txn:
@@ -7268,18 +7272,29 @@ class MemoryDB:
                 payload = json.dumps(data, default=str)
             except (TypeError, ValueError):
                 payload = json.dumps({"unserializable": True})
-        for _attempt in range(3):
+        def append_and_commit():
+            # Keep the transaction boundary on the same worker as the INSERT.
+            # A busy INSERT may itself open an implicit transaction. Leaving
+            # that transaction open pins a stale snapshot on the next read.
+            raw = conn._conn
+            started_here = self._owns_connection and not raw.in_transaction
             try:
-                # Consume RETURNING inside one SQLite worker operation. Other
-                # users of this connection may commit between Python awaits.
-                rows = await conn.execute_fetchall(
+                rows = raw.execute(
                     "INSERT INTO session_events (session_id, seq, ts_ms, type, data) "
                     "VALUES (?, COALESCE((SELECT MAX(seq) FROM session_events "
                     "WHERE session_id = ?), 0) + 1, ?, ?, ?) RETURNING seq",
                     (session_id, session_id, int(time.time() * 1000), event_type, payload),
-                )
-                await conn.commit()
+                ).fetchall()
+                raw.commit()
                 return int(rows[0][0]) if rows else 0
+            except Exception:
+                if started_here and raw.in_transaction:
+                    raw.rollback()
+                raise
+
+        for _attempt in range(3):
+            try:
+                return await conn._execute(append_and_commit)
             except sqlite3.IntegrityError:
                 continue  # lost the seq race — take the next number
             except Exception as e:  # noqa: BLE001

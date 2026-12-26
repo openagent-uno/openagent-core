@@ -165,3 +165,7 @@ A corrected, reopened or failed outcome excludes that version on the next
 prompt. A healthy earlier version can resume. With no healthy version the
 block disappears. The lower-level library preserves full version history.
 Use the automatic provider for consumption, not the unfiltered library head.
+
+Stream delivery may read operational storage while background work is in
+progress. The shared transaction probe runs on the SQLite connection worker.
+It leaves borrowed host transactions untouched.
