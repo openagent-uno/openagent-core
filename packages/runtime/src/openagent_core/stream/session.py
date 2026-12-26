@@ -467,6 +467,7 @@ class StreamSession:
         # the trusted origin/ingress maps below keep routing and revocation
         # attached to the exact same event object.
         if isinstance(evt, TextFinal) and getattr(evt, "text", ""):
+            self._review_epoch = object()
             await self._journal("user/message", {
                 "text": evt.text[:4000],
                 "source": getattr(evt, "source", "") or "",
@@ -653,6 +654,7 @@ class StreamSession:
 
     async def _preempt_review(self):
         from openagent_core.core.review_run import preempt
+        self._review_epoch = object()
         task = getattr(self, "_review_task", None)
         self._review_task = None
         await preempt(task)
@@ -682,13 +684,20 @@ class StreamSession:
                 getattr(self._agent, "memory_db", None)
                 or getattr(self._agent, "db", None)
             )
+            epoch = getattr(self, "_review_epoch", None)
             messages = []
             transcript = await self._turn_transcript(db, end_seq, messages)
             if not transcript.strip():
                 return
 
-            await self._preempt_review()
-            if getattr(self, "_closed", False):
+            if epoch is not getattr(self, "_review_epoch", None):
+                return
+            # A newer request can also arrive while an older reviewer drains.
+            from openagent_core.core.review_run import preempt
+            previous = getattr(self, "_review_task", None)
+            self._review_task = None
+            await preempt(previous)
+            if getattr(self, "_closed", False) or epoch is not getattr(self, "_review_epoch", None):
                 return
             self._review_task = schedule_review(
                 messages=messages,
@@ -732,8 +741,14 @@ class StreamSession:
         if not start and (len(events) != end_seq or end_seq > 400):
             return ""
 
+        # A dropped append need not leave a sequence gap. Two inbound messages
+        # can be a burst or a lost end marker. Neither proves a single turn.
+        turn = events[start:]
+        if (turn[0].get("type") != "user/message"
+                or any(row.get("type") == "user/message" for row in turn[1:])):
+            return ""
         parts: list[str] = []
-        for e in events[start:]:
+        for e in turn:
             kind = e.get("type")
             data = e.get("data") or {}
             roles = {"user/message": "user", "assistant/message": "assistant", "tool/status": "tool", "error": "tool"}
@@ -923,11 +938,13 @@ class StreamSession:
                 "final_answer": evt.final_answer,
             })
         elif isinstance(evt, TurnComplete):
+            epoch = getattr(self, "_review_epoch", None)
             end_seq = await self._journal("turn/end", {
                 "reason": evt.reason,
                 "error": (evt.error or "")[:500],
             })
-            await self._maybe_review_turn(evt.reason, end_seq)
+            if epoch is getattr(self, "_review_epoch", None):
+                await self._maybe_review_turn(evt.reason, end_seq)
         elif isinstance(evt, OutToolStatus):
             await self._journal("tool/status", {"text": (evt.text or "")[:4000]})
         elif isinstance(evt, OutError):
