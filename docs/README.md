@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 22](releases/v1.2.0-beta.22.md) keeps the shared transaction probe off the event loop.
+
 [Core 1.2.0 beta 21](releases/v1.2.0-beta.21.md) adds automatic skill qualification and transactional history pages.
 
 [Core 1.2.0 beta 20](releases/v1.2.0-beta.20.md) fixes review scheduling and adds scoped procedure replay.

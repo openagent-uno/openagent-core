@@ -135,3 +135,29 @@ class SharedTransactionHealing(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NonBlockingTransactionProbe(unittest.IsolatedAsyncioTestCase):
+    async def test_probe_runs_on_connection_worker_not_stream_loop(self):
+        import threading
+        from openagent_core.memory.db import MemoryDB
+
+        with TemporaryDirectory() as folder:
+            db = MemoryDB(str(Path(folder) / "probe.db"))
+            await db.connect()
+            try:
+                conn = db._conn
+                worker = await conn._execute(threading.get_ident)
+                probes = []
+                original = type(conn).in_transaction
+
+                def observe(connection):
+                    probes.append(threading.get_ident())
+                    return original.__get__(connection)
+
+                with patch.object(type(conn), "in_transaction", property(observe)):
+                    await db._ensure_connected()
+                self.assertEqual(probes, [worker])
+                self.assertNotEqual(worker, threading.get_ident())
+            finally:
+                await db.close()
