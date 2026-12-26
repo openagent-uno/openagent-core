@@ -32,6 +32,7 @@ single turn has to be opted into deliberately.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from openagent_core.core.logging import elog
@@ -57,7 +58,7 @@ def _mission(mode: str) -> str:
         "refuse you. That is intended. Produce the proposal itself — the "
         "skill name, whether it is new or an edit, what is wrong with the "
         "current text if it exists, and the exact body you would write. A "
-        "person reads it and decides."
+        "person reads it and decides. Start an actual proposal with PROPOSE on its own line."
         if proposing else
         "You may write, but only skills the agent authored and only ones that "
         "are not pinned; the tools enforce this. Prefer updating an existing "
@@ -221,11 +222,12 @@ async def run_review(
         response_chars=len(str(text)),
     )
     verdict = {"mode": mode, "whole": whole, "text": text, **report}
-    if mode == MODE_PROPOSE and text.strip() and text.strip().lower().rstrip(".") != "nothing to save":
+    proposal = re.fullmatch(r"PROPOSE(?:[ \t]*[:\n])[ \t]*(.+)", text.strip(), re.IGNORECASE | re.DOTALL)
+    if mode == MODE_PROPOSE and proposal and proposal[1].strip():
         receiver = getattr(agent, "receive_skill_proposal", None)
         if callable(receiver):
             await receiver(parent_session_id=parent_session_id, review_session_id=result.session_id,
-                           proposal=text, usage=report)
+                           proposal=proposal[1].strip(), usage=report)
     return verdict
 
 

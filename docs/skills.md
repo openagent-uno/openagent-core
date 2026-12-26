@@ -68,7 +68,7 @@ unavailable during the review. Existing author and pin restrictions remain.
 The default proposal mode denies all skill mutations. An authenticated host
 can set an async `agent.receive_skill_proposal` callback with keyword arguments
 `parent_session_id`, `review_session_id`, `proposal` and `usage`. Its input
-is untrusted text. A failed child or an explicit “Nothing to save.” skips it.
+is untrusted text. Only a successful response with a leading `PROPOSE` line or prefix followed by a colon and a nonempty body reaches it.
 
 The provider loop checks the input budget before each new call. The default
 is 75 percent of the resolved context, capped at 600,000 input tokens, with

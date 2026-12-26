@@ -82,7 +82,7 @@ def test_approval_bridge_never_applies_a_proposal(tmp_path, monkeypatch):
     monkeypatch.setattr(handlers, "_skills_root", lambda: tmp_path)
     async def child(**kwargs):
         assert not (await handlers.skill_manage("create", "example", "do something"))["ok"]
-        return ChildSessionResult("child", "proposal")
+        return ChildSessionResult("child", "PROPOSE\nproposal")
     async def check():
         agent = SimpleNamespace(receive_skill_proposal=AsyncMock())
         with patch("openagent_core.core.child_session.run_child_session", child):
@@ -134,4 +134,15 @@ def test_actual_async_model_loop_stops_before_second_request():
                 await model.aresponse([])
             assert invoke.await_count == 1
         assert run.report()["input_tokens"] == 40
+    asyncio.run(check())
+
+@pytest.mark.parametrize("text", ["Nothing to save.", "Nothing to save. No new lesson.",
+                                  "SKIP. Nothing to save", "I propose a change", "PROPOSE:", ""])
+def test_no_free_text_enters_the_approval_queue(text):
+    async def check():
+        agent = SimpleNamespace(receive_skill_proposal=AsyncMock())
+        with patch("openagent_core.core.child_session.run_child_session", return_value=ChildSessionResult("c", text)):
+            await skill_review.run_review(agent=agent, db=None, parent_session_id="p", transcript="example",
+                                          settings=SimpleNamespace())
+        agent.receive_skill_proposal.assert_not_awaited()
     asyncio.run(check())
