@@ -413,6 +413,7 @@ class StreamSession:
         if self._closed:
             return
         self._closed = True
+        await self._preempt_review()
         # Drop the buffered burst — the WS is going away.
         self._cancel_burst_timer()
         for pending in self._pending_burst:
@@ -650,6 +651,12 @@ class StreamSession:
                 raise
             logger.debug("session journal append failed (%s): %s", event_type, e)
 
+    async def _preempt_review(self):
+        from openagent_core.core.review_run import preempt
+        task = getattr(self, "_review_task", None)
+        self._review_task = None
+        await preempt(task)
+
     async def _maybe_review_turn(self, reason: str, end_seq: int | None) -> None:
         """Hand the turn that just ended to the review fork, if it is on.
 
@@ -675,11 +682,16 @@ class StreamSession:
                 getattr(self._agent, "memory_db", None)
                 or getattr(self._agent, "db", None)
             )
-            transcript = await self._turn_transcript(db, end_seq)
+            messages = []
+            transcript = await self._turn_transcript(db, end_seq, messages)
             if not transcript.strip():
                 return
 
-            schedule_review(
+            await self._preempt_review()
+            if getattr(self, "_closed", False):
+                return
+            self._review_task = schedule_review(
+                messages=messages,
                 agent=self._agent,
                 db=db,
                 parent_session_id=self.session_id,
@@ -690,7 +702,7 @@ class StreamSession:
         except Exception as e:  # noqa: BLE001
             logger.debug("skill review scheduling failed: %s", type(e).__name__)
 
-    async def _turn_transcript(self, db, end_seq: int) -> str:
+    async def _turn_transcript(self, db, end_seq: int, messages=None) -> str:
         """The journal of the turn that just ended, rendered as plain text.
 
         Walks back to the previous ``turn/end`` and takes everything after it:
@@ -724,6 +736,9 @@ class StreamSession:
         for e in events[start:]:
             kind = e.get("type")
             data = e.get("data") or {}
+            roles = {"user/message": "user", "assistant/message": "assistant", "tool/status": "tool", "error": "tool"}
+            if messages is not None and kind in roles:
+                messages.append({"role": roles[kind], "content": str(data.get("text") or "")})
             if kind == "user/message":
                 parts.append("UTENTE: " + str(data.get("text") or ""))
             elif kind == "assistant/message":
@@ -1260,6 +1275,7 @@ class StreamSession:
         execution_origin: Any = None,
         ingress_identity: Any = None,
     ) -> None:
+        await self._preempt_review()
         # The dispatch lock serialises this with the burst-drain task —
         # see ``_dispatch_lock`` field comment.
         async with self._dispatch_lock:

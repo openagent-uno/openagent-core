@@ -1575,6 +1575,8 @@ class TeamRouterProvider(ProviderResources, BaseModel):
             runtime_id, input_tokens, output_tokens, cache_read_tokens,
         )
         try:
+            from openagent_core.core.review_run import observe_cost
+            observe_cost(cost)
             await self._budget.record(
                 model=runtime_id,
                 input_tokens=input_tokens,

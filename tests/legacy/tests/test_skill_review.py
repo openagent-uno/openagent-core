@@ -158,8 +158,8 @@ async def t_tool_whitelist_is_narrow(ctx: TestContext) -> None:
     # eseguire comandi o di scrivere a qualcuno, e la differenza fra un
     # revisore e un secondo agent libero nella stessa sessione e' esattamente
     # quanto e' stretta questa lista.
-    assert set(REVIEW_TOOL_FAMILIES) == {"skills", "vault"}
-    for forbidden in ("shell", "messaging", "web", "browser", "scheduler"):
+    assert set(REVIEW_TOOL_FAMILIES) == {"skills"}
+    for forbidden in ("vault", "shell", "messaging", "web", "browser", "scheduler"):
         assert forbidden not in REVIEW_TOOL_FAMILIES
 
 
@@ -170,7 +170,7 @@ async def t_mission_permits_the_empty_verdict(ctx: TestContext) -> None:
     proposing = _mission(MODE_PROPOSE)
     # Un revisore che sente di dover produrre qualcosa produce comunque
     # qualcosa: e' cosi' che una libreria si riempie di quasi-doppioni.
-    assert "Most turns do not" in proposing
+    assert "Nothing to save." in proposing
     assert "Do not manufacture a skill" in proposing
     # E deve cercare prima di dichiarare che una cosa e' nuova.
     assert "Search the existing skills" in proposing

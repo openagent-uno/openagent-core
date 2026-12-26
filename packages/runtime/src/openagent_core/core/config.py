@@ -191,6 +191,7 @@ class SkillsSettings:
     review_enabled: bool = False
     review_mode: str = "propose"
     review_model: str | None = None
+    review_max_input_tokens: int | None = None
 
 
 def skills_settings(config: dict) -> SkillsSettings:
@@ -225,6 +226,7 @@ def skills_settings(config: dict) -> SkillsSettings:
         # config must never be the thing that grants an autonomous writer.
         review_mode=("write" if str(raw.get("review_mode", "")).strip().lower()
                      == "write" else "propose"),
+        review_max_input_tokens=raw.get("review_max_input_tokens"),
         review_model=(str(review_model) if review_model else None),
     )
 
