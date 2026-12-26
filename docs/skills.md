@@ -137,3 +137,31 @@ facts in shared procedures. Use an opaque review session reference.
    older than the cutoff and adverse outcomes for current versions only.
    This report never changes, shares or removes data. Hosts own retention,
    scheduling, approval UI, test selection and all role mappings.
+
+### Automatic activation with an offline test gate
+
+For a single authorized purpose, bind an `AutomaticSkill` from
+`openagent_core.review_workflow` to a dedicated workflow scope and name.
+The host supplies a catalog mapping stable keys to trusted instructions,
+a selector mapping untrusted proposals to keys, and deterministic offline
+checks. Never use proposal text as the catalog. Keep external effects
+and sensitive decisions outside the catalog.
+
+With skills enabled and the reviewer in propose mode, bind
+`skill.receiver()` as the proposal receiver before starting each review
+on a dedicated agent. Do not change callbacks on a shared agent. The host
+principal needs activate, read, propose and review grants. The receiver
+pins the base version, refuses unknown or repeated bodies, and activates
+only a candidate passing all checks and improving at least one. Repeating
+a rejected proposal from the same review has no effect. No file is written.
+
+Bind `skill.prompt_provider(matches)` as the host prompt provider for an
+agent without another provider, or compose its blocks with existing ones.
+The predicate must identify the authorized execution context for this
+specific scope and purpose. Missing context and restricted tool scopes
+produce no block. On actual use record the returned version with
+`workflow.record_use` and deliver trusted feedback with `workflow.outcome`.
+A corrected, reopened or failed outcome excludes that version on the next
+prompt. A healthy earlier version can resume. With no healthy version the
+block disappears. The lower-level library preserves full version history.
+Use the automatic provider for consumption, not the unfiltered library head.

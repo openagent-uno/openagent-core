@@ -27,6 +27,26 @@ class OperationalMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.task = None
         self.addAsyncCleanup(self.stop_worker)
 
+    async def test_cancel_rolls_back_the_whole_private_page(self):
+        entered = asyncio.Event()
+
+        async def stalled(conn, *, limit):
+            self.assertEqual(limit, 100)
+            await conn.execute("SAVEPOINT one_row")
+            await conn.execute("CREATE TABLE partial_page(marker TEXT)")
+            await conn.execute("RELEASE one_row")
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(repository, "backfill_batch_async", stalled):
+            self.task = asyncio.create_task(maintenance.maintain_operational_storage(
+                self.db, self.updates.append, poll_interval=.005))
+            await asyncio.wait_for(entered.wait(), 5)
+            await self.stop_worker()
+        with sqlite3.connect(self.store.path) as reader:
+            self.assertIsNone(reader.execute(
+                "SELECT name FROM sqlite_master WHERE name='partial_page'").fetchone())
+
     async def stop_worker(self):
         if self.task is not None:
             self.task.cancel()

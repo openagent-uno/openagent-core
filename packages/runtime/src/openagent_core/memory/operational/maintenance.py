@@ -127,6 +127,11 @@ async def maintain_operational_storage(
                         raise RuntimeError('Session reconciliation made no progress')
                     await asyncio.sleep(0)
                 while True:
+                    # Without an outer transaction each RELEASE of a per-row
+                    # savepoint commits separately under synchronous=FULL.
+                    # Only group work on the private maintenance connection.
+                    if owns_connection:
+                        await conn.execute("BEGIN IMMEDIATE")
                     _, complete = await backfill_batch_async(conn, limit=100)
                     await conn.commit()
                     if complete:

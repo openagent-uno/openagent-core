@@ -117,3 +117,86 @@ class ReviewWorkflow:
         return [dict(name=name, version=version, last_used=used, adverse=bad, copies=copies)
                 for name, version, used, bad, copies, created in rows
                 if bad or copies > 1 or (used if used is not None else created) < unused_before]
+
+
+class AutomaticSkill:
+    """One host-owned skill slot. Activate only tested, host-defined instructions.
+
+    Bind a dedicated scope and name, never a shared agent's mutable identity.
+    The local selector returns a catalog key, never free-form model instructions.
+    """
+
+    def __init__(self, workflow, *, name, catalog, select, checks):
+        self.workflow = workflow
+        self.name = name
+        self.catalog = dict(catalog)
+        self.select = select
+        self.checks = tuple(checks)
+        if not self.checks or not self.catalog or not all(
+                isinstance(body, str) and body.strip() for body in self.catalog.values()):
+            raise ValueError("Provide trusted instructions and replay cases")
+
+    def current(self):
+        """Return the latest healthy version still allowed by this host."""
+        flow = self.workflow
+        lib = flow.library
+        lib._check(flow.scope, flow.actor, "read")
+        row = lib.db.execute("""
+            SELECT v.version, v.body FROM review_versions v
+            WHERE v.scope=? AND v.name=? AND NOT EXISTS (
+              SELECT 1 FROM review_outcomes o WHERE o.scope=v.scope AND o.name=v.name
+              AND o.version=v.version AND o.outcome IN ('corrected','reopened','failed'))
+            ORDER BY v.version DESC LIMIT 1
+        """, (flow.scope, self.name)).fetchone()
+
+        return row if row and row[1] in self.catalog.values() else None
+
+    def prompt_provider(self, matches):
+        """Return a host prompt provider. Match each authenticated request anew."""
+        from openagent_core.prompts import PromptBlock
+        from openagent_core.tool_scope import current_capability_sources
+
+        class Provider:
+            def prompt_blocks(_, context):
+                if context is None or current_capability_sources() is not None or matches(context) is not True:
+                    return ()
+                row = self.current()
+                if not row:
+                    return ()
+                return (PromptBlock("host.automatic_skill", str(row[0]), row[1], "host"),)
+        return Provider()
+
+    def instructions(self):
+        row = self.current()
+        if row and row[1] in self.catalog.values():
+            return row[1]
+        return ""
+
+    def receiver(self):
+        """Capture the base before starting the background model call."""
+        flow = self.workflow
+        lib = flow.library
+        scope, actor = flow.scope, flow.actor
+        lib._check(scope, actor, "activate")
+        head = lib.read(scope, actor, self.name)
+        expected = head[0] if head else 0
+
+        async def receive(*, parent_session_id, review_session_id, proposal, usage):
+            lib._check(scope, actor, "activate")
+            choice = self.select(proposal)
+            if choice not in self.catalog:
+                return None
+            body = self.catalog[choice]
+            if lib.db.execute("SELECT 1 FROM review_versions WHERE scope=? AND name=? AND body=?",
+                              (scope, self.name, body)).fetchone():
+                return None
+            key = lib.submit(scope, actor, self.name, body, review_session_id, expected=expected)
+            if not any(row[0] == key for row in lib.pending(scope, actor)):
+                return None
+            report = flow.evaluate(key, self.checks)
+            if report.failed or not report.improved:
+                lib.decide(scope, actor, key, accept=False)
+                return None
+            lib._check(scope, actor, "activate")
+            return lib.decide(scope, actor, key, accept=True)
+        return receive
