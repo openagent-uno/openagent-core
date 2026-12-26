@@ -82,6 +82,7 @@ with authenticated read-only discovery and unchanged original execution bounds.
 [Core 1.2.0 beta 12](releases/v1.2.0-beta.12.md) preserves optional logo references in verified result attributions.
 [Core 1.2.0 beta 16](releases/v1.2.0-beta.16.md) drains delegated tools before the next turn.
 [Core 1.2.0 beta 17](releases/v1.2.0-beta.17.md) adds transactional PostgreSQL provenance, public run content erasure and source-scoped inventory discovery.
+[Core 1.2.0 beta 18](releases/v1.2.0-beta.18.md) adds a canonical SQLite redaction completion reader for host reconciliation.
 
 [Core 1.2.0 beta 14](releases/v1.2.0-beta.14.md) keeps interrupted turns distinct and improves exact tool discovery.
 
