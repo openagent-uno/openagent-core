@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 24](releases/v1.2.0-beta.24.md) adds an optional severity-only mode for structured diagnostics.
+
 [Core 1.2.0 beta 23](releases/v1.2.0-beta.23.md) adds read-only confirmation
 of completed redactions on canonical SQLite and PostgreSQL ledgers.
 
