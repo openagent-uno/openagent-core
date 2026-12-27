@@ -4,6 +4,7 @@ import json
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 from openagent_core import ExecutionContext, PrincipalRef, RunRequest, Runtime, RuntimeServices, RuntimeSettings
@@ -60,7 +61,10 @@ class DiagnosticDetail(unittest.IsolatedAsyncioTestCase):
     async def test_no_payload_on_disk_parent_or_structured_handler(self):
         runtime = self.runtime("minimal", diagnostic_event_detail="severity")
         structured = self.capture(EVENT_LOGGER)
-        parent = self.capture("")
+        # Attach to the event logger's direct parent. A host may configure
+        # its own logging hierarchy without using the process root.
+        parent = self.capture("openagent")
+        self.assertIs(logging.getLogger(EVENT_LOGGER).parent, logging.getLogger("openagent"))
         with runtime_scope(runtime):
             try:
                 raise RuntimeError("private-trace")
@@ -98,6 +102,14 @@ class DiagnosticDetail(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["level"] for r in rows], ["info", "warning", "debug"])
         self.assertTrue(all(r["event"] == "example" and r["message_body"] == "original" for r in detailed))
         self.assertTrue(all(r["event"] == "diagnostic.redacted" and len(r) == 3 for r in reduced))
+
+    async def test_lightweight_context_preserves_existing_diagnostics(self):
+        records = self.capture(EVENT_LOGGER)
+        host = SimpleNamespace(settings=SimpleNamespace(workspace=self.root, environment=()))
+        with runtime_scope(host):
+            elog("host.detail", field="public")
+            close_runtime_logging()
+        self.assertEqual([(r.msg, r.event_data) for r in records], [("host.detail", {"field": "public"})])
 
     async def test_unbound_host_never_inherits_a_previous_runtime(self):
         limited = self.runtime("minimal", diagnostic_event_detail="severity")

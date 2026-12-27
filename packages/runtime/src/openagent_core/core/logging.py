@@ -56,7 +56,10 @@ def elog(event: str, level: str = "info", exc_info: bool = False, **data: Any) -
     from openagent_core.runtime import current_runtime
 
     runtime = current_runtime()
-    if runtime is not None and runtime.settings.diagnostic_event_detail == "severity":
+    # Lightweight host contexts predating this option provide only a subset
+    # of RuntimeSettings. Their existing diagnostic behavior remains intact.
+    settings = getattr(runtime, "settings", None)
+    if getattr(settings, "diagnostic_event_detail", "full") == "severity":
         # Event names can be dynamic. Never stringify fields or exceptions,
         # even transiently, or expose them to parent and host handlers.
         event, data, exc_info = "diagnostic.redacted", {}, False
