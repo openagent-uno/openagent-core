@@ -158,6 +158,21 @@ or permission to delete historical data. Actual writer/fence qualification is
 still necessary. A blocked baseline cannot silently become admitted by deleting
 its history.
 
+For a fresh PostgreSQL history, set `protected_history=True` on
+`PostgresRuntimeStore` and install the canonical tool result publisher with
+full required coverage before startup. Use a new, dedicated schema. The
+first start creates the schema and records its agent in the same transaction
+as the runtime tables. Existing unreserved schemas are rejected even when
+empty. A concurrent ordinary startup and a protected startup cannot both
+claim the namespace. Compatible workers can reopen it after restart.
+
+This policy applies to workers using the current storage implementation.
+Keep old binaries, direct writers and independent roles out of the schema.
+The reservation proves how the history started. It does not attest backups,
+model caches, other services or completion of any redaction. Include their
+coverage in the host policy and verify actual withdrawal separately. The
+default remains ordinary operation on unreserved schemas.
+
 Protected pre-DDL and migration snapshots are fenced before destination creation.
 Vault/Git/Node, attachment delivery, unmanaged files, shell/editor writes and
 external MCP/channel caches without exact lineage remain unsupported for
