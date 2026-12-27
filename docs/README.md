@@ -1,5 +1,8 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 26](releases/v1.2.0-beta.26.md) supports durable redaction
+confirmation, protected PostgreSQL history and severity-only diagnostics.
+
 [Core 1.2.0 beta 25](releases/v1.2.0-beta.25.md) advances missed slots before scheduling starts.
 
 [Core 1.2.0 beta 22](releases/v1.2.0-beta.22.md) keeps the shared transaction probe off the event loop.

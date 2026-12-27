@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 import asyncio
 import copy
 import inspect
@@ -148,10 +148,13 @@ class RuntimeSettings:
     max_active_runs: int = 256
     require_provider_admission: bool = False
     max_admission_writes: int = 2
+    diagnostic_event_detail: Literal["full", "severity"] = "full"
 
     def __post_init__(self) -> None:
         if not self.agent_id or (self.workspace is not None and not self.workspace.is_absolute()):
             raise ValueError('Runtime requires an agent ID and any local workspace must be absolute')
+        if type(self.diagnostic_event_detail) is not str or self.diagnostic_event_detail not in ("full", "severity"):
+            raise ValueError("Invalid diagnostic event detail")
         if type(self.max_active_runs) is not int or self.max_active_runs < 1:
             raise ValueError('A worker requires at least one execution slot')
         if type(self.max_admission_writes) is not int or self.max_admission_writes < 1:

@@ -192,6 +192,41 @@ class PostgresContentPrivacyStore:
         async with self.runtime_store._db() as db:
             return await self._progress(db, request_id)
 
+    async def completed_redaction(self, request: PrivacyRequest, *,
+                                  required_surfaces: frozenset[str]) -> PrivacyProgress | None:
+        """Check the durable scope, policy and targets in a single read-only snapshot."""
+        if not isinstance(request, PrivacyRequest) or request.operation != "redact":
+            raise ValueError("An exact redaction request is required")
+        if (not isinstance(required_surfaces, frozenset) or not required_surfaces
+                or not all(isinstance(surface, str) and surface for surface in required_surfaces)):
+            raise ValueError("Explicit immutable privacy coverage is required")
+        if not required_surfaces <= self.required_surfaces:
+            return None
+        async with self.runtime_store._db() as db:
+            await db.execute("SET TRANSACTION READ ONLY")
+            row = await (await db.execute("""
+                SELECT c.surfaces, r.id, r.tenant, r.request, r.status, r.reason, r.lease, r.lease_until,
+                       t.total, t.finished
+                FROM privacy_configuration c
+                LEFT JOIN privacy_requests r ON r.id=%s
+                LEFT JOIN LATERAL (
+                    SELECT count(*) AS total,
+                           count(*) FILTER (WHERE complete AND tenant=%s) AS finished
+                    FROM privacy_targets WHERE request_id=r.id
+                ) t ON true
+                WHERE c.id=1""", (request.request_id, request.tenant_id))).fetchone()
+        if row is None or row["surfaces"] != sorted(self.required_surfaces):
+            raise PrivacyConflict("Privacy coverage does not match the host ledger")
+        if row["id"] is None:
+            return None
+        if row["tenant"] != request.tenant_id or _json(row["request"]) != _json(asdict(request)):
+            raise PrivacyConflict("Request identity was reused for another scope")
+        if (row["status"] != "complete" or row["reason"] is not None
+                or row["lease"] is not None or row["lease_until"] is not None
+                or row["total"] != row["finished"]):
+            return None
+        return PrivacyProgress(request.request_id, "complete", row["finished"], 0)
+
     @staticmethod
     async def _progress(db, request_id):
         row = await (await db.execute("""

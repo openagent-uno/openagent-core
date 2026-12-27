@@ -69,6 +69,9 @@ class RuntimePrivacy(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(restored.close)
         self.assertIsNone((await restored.get('run')).output)
         self.assertNotIn('PRIVATE CUSTOMER DATA',str(await restored.events('run')))
+        surfaces = frozenset({'terminal-public-run'})
+        ledger = SqliteContentPrivacyStore(restored.path, required_surfaces=surfaces)
+        self.assertEqual(await ledger.completed_redaction(self.request, required_surfaces=surfaces), result)
 
     async def test_capture_requires_terminal_exact_run_and_provider_invocation(self):
         await self.store.accept(RunRequest('run','session','key','human'),self.context)
