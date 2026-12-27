@@ -18,6 +18,7 @@ import hashlib
 import asyncio
 import functools
 import base64
+from openagent_core.result_attribution import stored_final_answer
 from openagent_core.persistence import run_sync
 from openagent_core.content_privacy import PrivacyConflict,PrivacyFence
 from openagent_core.configuration import sqlite_busy_timeout_ms, sqlite_busy_timeout_s
@@ -557,12 +558,12 @@ class SqliteRuntimeStore:
         row = self.connection.execute("""SELECT CASE WHEN json_type(metadata_json,'$.final_answer')='object'
                 AND json_extract(metadata_json,'$.kind')='done'
                 AND coalesce(json_extract(metadata_json,'$.privacy_redacted'),0)=0
-                THEN json_extract(metadata_json,'$.final_answer') END
+                THEN metadata_json END
             FROM domain_events WHERE run_id=? AND event_type='run.stream'
             AND (json_extract(metadata_json,'$.kind')='done'
                  OR json_extract(metadata_json,'$.privacy_redacted')=1)
             ORDER BY sequence DESC LIMIT 1""", (run_id,)).fetchone()
-        return json.loads(row[0]) if row and row[0] is not None else None
+        return stored_final_answer(json.loads(row[0])) if row and row[0] is not None else None
 
     def _start_operation(self, run_id: str, payload: Mapping[str, Any]) -> RunEvent:
         from openagent_core.operations import STARTED

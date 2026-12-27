@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from .contracts import ResourceRef, require_authorized
 from .memory.operational.repository import answering_model
-from .result_attribution import RESULT_ATTRIBUTIONS_FIELD, stored_attribution_metadata
+from .result_attribution import RESULT_ATTRIBUTIONS_FIELD, validated_attribution_frame
 from .runtime import runtime_scope
 
 
@@ -194,6 +194,7 @@ class SessionInspection:
         response_policy = response_policy or ResponsePolicy.for_turn(context)
         if not isinstance(frame,dict) or frame.get("kind") != "done":
             return frame
+        frame = validated_attribution_frame(frame)
         from .stream.content_parts import parse_response_content
         parts = frame.get("parts")
         if not isinstance(parts,list):
@@ -246,9 +247,8 @@ class SessionInspection:
             for p in public if p["kind"] in ("text", "ui_block")).strip(),
             "parts":public,"attachments":[p["attachment"] for p in public if p["kind"]=="attachment"],
             "final_answer":final}
-        result.pop(RESULT_ATTRIBUTIONS_FIELD, None)
-        if not failed:
-            result.update(stored_attribution_metadata(frame))
+        if failed:
+            result.pop(RESULT_ATTRIBUTIONS_FIELD, None)
         return result
 
     async def live_runs(self,context,session_id,*,limit=8):

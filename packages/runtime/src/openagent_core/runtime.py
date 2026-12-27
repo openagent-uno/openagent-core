@@ -149,12 +149,15 @@ class RuntimeSettings:
     require_provider_admission: bool = False
     max_admission_writes: int = 2
     diagnostic_event_detail: Literal["full", "severity"] = "full"
+    structured_result_attributions: bool = False
 
     def __post_init__(self) -> None:
         if not self.agent_id or (self.workspace is not None and not self.workspace.is_absolute()):
             raise ValueError('Runtime requires an agent ID and any local workspace must be absolute')
         if type(self.diagnostic_event_detail) is not str or self.diagnostic_event_detail not in ("full", "severity"):
             raise ValueError("Invalid diagnostic event detail")
+        if type(self.structured_result_attributions) is not bool:
+            raise ValueError("Invalid structured result attribution setting")
         if type(self.max_active_runs) is not int or self.max_active_runs < 1:
             raise ValueError('A worker requires at least one execution slot')
         if type(self.max_admission_writes) is not int or self.max_admission_writes < 1:
@@ -1241,13 +1244,12 @@ class Runtime:
             if read:
                 answer = await read(run_id)
             else:
+                from .result_attribution import stored_final_answer
                 for event in reversed(await store.events(run_id)):
                     if event.kind != "run.stream":
                         continue
-                    if event.payload.get("privacy_redacted"):
-                        break
-                    if event.payload.get("kind") == "done":
-                        answer = event.payload.get("final_answer")
+                    if event.payload.get("privacy_redacted") or event.payload.get("kind") == "done":
+                        answer = stored_final_answer(event.payload)
                         break
             from .memory.artifact_document_history import replay_output
             answer = await replay_output(self, context, record, answer)

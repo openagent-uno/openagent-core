@@ -1,5 +1,8 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 27](releases/v1.2.0-beta.27.md) can publish
+structured credits alongside plain text and validate them during replay.
+
 [Core 1.2.0 beta 26](releases/v1.2.0-beta.26.md) supports durable redaction
 confirmation, protected PostgreSQL history and severity-only diagnostics.
 

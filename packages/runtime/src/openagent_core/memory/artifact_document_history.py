@@ -166,10 +166,13 @@ async def visible_ids(conn, tenant, artifacts, projection):
 async def replay_events(runtime, context, record, rows):
     """Keep replay cursors intact when a terminal attachment has been revoked."""
     from dataclasses import replace
+    from ..result_attribution import RESULT_ATTRIBUTION_EVENT, validated_attribution_frame
 
     result = []
     for event in rows:
-        if event.kind == "run.stream" and event.payload.get("kind") == "done":
+        if event.kind == RESULT_ATTRIBUTION_EVENT:
+            event = replace(event, payload=validated_attribution_frame(event.payload))
+        elif event.kind == "run.stream" and event.payload.get("kind") == "done":
             payload = await replay_output(runtime, context, record, event.payload)
             if payload is not event.payload:
                 event = replace(event, payload=payload)
@@ -186,10 +189,11 @@ async def replay_output(runtime, context, record, frame):
     from .artifacts import _connection
 
     from ..responses import ResponsePolicy, replay_for_reader
+    from ..result_attribution import validated_attribution_frame
 
     if not isinstance(frame, Mapping):
         return frame
-    frame = replay_for_reader(frame, ResponsePolicy.for_turn(context))
+    frame = replay_for_reader(validated_attribution_frame(frame), ResponsePolicy.for_turn(context))
     db = getattr(getattr(runtime.services.executor, "agent", None), "memory_db", None)
     path = getattr(runtime.services.store, "path", None)
     if not path or not getattr(db, "db_path", None) or Path(path).resolve() != Path(db.db_path).resolve():

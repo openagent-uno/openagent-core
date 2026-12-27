@@ -12,6 +12,7 @@ from psycopg import AsyncConnection, Error, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
+from openagent_core.result_attribution import stored_final_answer
 from openagent_core.contracts import (
     AcceptedRunRequest,
     IdempotencyConflict,
@@ -824,12 +825,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                     (self.agent_id, ident),
                 )
             ).fetchone()
-        if row:
-            payload = row["payload"]
-            answer = payload.get("final_answer")
-            if not payload.get("privacy_redacted") and isinstance(answer, dict):
-                return answer
-        return None
+        return stored_final_answer(row["payload"]) if row else None
 
     async def children(self, ident):
         async with self._db() as db:
