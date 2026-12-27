@@ -1,9 +1,11 @@
+import asyncio
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 
@@ -61,6 +63,69 @@ class ScheduledTaskRetryTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute("SELECT COUNT(*) FROM task_run_requests")
         ).fetchone()
         return int(row[0])
+
+    async def test_late_scheduler_enable_cannot_dispatch_a_missed_slot(self):
+        await self.db.update_task(self.task_id, next_run=time.time() - 600)
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def allow(_kind, _task):
+            if not entered.is_set():
+                entered.set()
+                await resume.wait()
+            return True
+
+        scheduler = self.scheduler
+        scheduler.execution_service = SimpleNamespace(definition_authorized=allow)
+        await scheduler.set_enabled_domains({"events"})
+        # The events worker already has a live loop. Drive a single tick
+        # while startup is suspended in the first definition check.
+        scheduler._task = asyncio.current_task()
+        spawned = []
+        def capture(coro):
+            spawned.append(True)
+            coro.close()
+        scheduler._spawn_workflow = capture
+        enable = asyncio.create_task(scheduler.set_enabled_domains({"events", "scheduler"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await scheduler._dispatch_due()
+            self.assertFalse(spawned)
+            self.assertFalse(scheduler.domain_enabled("scheduler"))
+        finally:
+            resume.set()
+            await enable
+            scheduler._task = None
+        self.assertTrue(scheduler.domain_enabled("scheduler"))
+        self.assertGreater((await self.db.get_task(self.task_id))["next_run"], time.time())
+        await scheduler._dispatch_due()
+        self.assertFalse(spawned)
+        await self.db.update_task(self.task_id, next_run=time.time() - 1)
+        await scheduler._dispatch_due()
+        self.assertEqual(spawned, [True])
+
+    async def test_failed_activation_keeps_new_domain_closed(self):
+        scheduler = self.scheduler
+        scheduler.execution_service = SimpleNamespace(
+            definition_authorized=AsyncMock(return_value=True),
+        )
+        await scheduler.set_enabled_domains({"events"})
+        scheduler._task = asyncio.current_task()
+        try:
+            with patch.object(self.db, "update_task", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    await scheduler.set_enabled_domains({"scheduler", "events"})
+            self.assertEqual(scheduler.enabled_domains, {"events"})
+            await scheduler.set_enabled_domains({"scheduler", "events"})
+            due = time.time() - 3
+            await self.db.update_task(self.task_id, next_run=due)
+            with patch.object(self.db, "list_schedules", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    await scheduler.set_enabled_domains({"scheduler", "workflows"})
+            self.assertEqual(scheduler.enabled_domains, {"scheduler", "events"})
+            await scheduler.set_enabled_domains({"scheduler", "workflows"})
+            self.assertEqual((await self.db.get_task(self.task_id))["next_run"], due)
+        finally:
+            scheduler._task = None
 
     async def test_startup_recalculates_schedule_with_an_older_read_snapshot(self):
         async def allow_task(_kind, _task):

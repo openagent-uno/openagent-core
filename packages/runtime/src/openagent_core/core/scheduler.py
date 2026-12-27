@@ -368,13 +368,15 @@ class Scheduler:
         if unknown:
             raise ValueError("Unknown automation domains: " + ", ".join(sorted(unknown)))
         had_workflows = "workflows" in self.enabled_domains
+        # A different domain may already be ticking. Do not expose a new
+        # schedule to it while authorization and cursor updates await I/O.
+        if self._task is not None and not self._task.done():
+            await self._recalculate_next_runs(activating=selected)
         self.enabled_domains = selected
         pool = getattr(self.agent, "_mcp", None)
         bind = getattr(pool, "bind_interactive_workflow_runner", None)
         if callable(bind) and had_workflows != ("workflows" in selected):
             bind(self.run_interactive_workflow if "workflows" in selected else None)
-        if self._task is not None and not self._task.done():
-            await self._recalculate_next_runs()
 
     def _next_run(
         self,
@@ -448,10 +450,13 @@ class Scheduler:
         if not task.cancelled() and (error := task.exception()) is not None:
             elog("scheduler.dispatch_failed", level="error", error=str(error) or type(error).__name__)
 
-    async def _recalculate_next_runs(self) -> None:
-        """On startup, recalculate next_run for all enabled tasks AND
-        every workflow with a cron schedule."""
-        tasks = await self.db.get_tasks(enabled_only=True) if self.domain_enabled("scheduler") else []
+    async def _recalculate_next_runs(self, *, activating: set[str] | None = None) -> None:
+        """Advance recurring cursors before their first dispatch opportunity."""
+        previous = set() if activating is None else self.enabled_domains
+        selected = self.enabled_domains if activating is None else activating
+        tasks = []
+        if "scheduler" in selected - previous:
+            tasks = await self.db.get_tasks(enabled_only=True)
         now = time.time()
         for task in tasks:
             if self.execution_service is None or not await self.execution_service.definition_authorized('task',task):
@@ -484,17 +489,12 @@ class Scheduler:
             except ValueError as e:
                 elog("scheduler.invalid_cron", level="error", task=task["name"], error=str(e))
 
-        # Per-block schedules in ``workflow_schedules``. Each row is a
-        # trigger-schedule block; recalculate its next_run on boot so
-        # schedules that elapsed while we were down fire once on next
-        # tick rather than stampede once each missed window.
-        try:
-            if not (self.domain_enabled("scheduler") and self.domain_enabled("workflows")):
-                return
-            schedules = await self.db.list_schedules(enabled_only=True)
-        except Exception as e:  # noqa: BLE001
-            elog("scheduler.schedules_recalc_skipped", level="warning", error=str(e))
-            schedules = []
+        # Workflow timers need both domains. A failed read must leave the
+        # new domain closed until its missed slots can be advanced.
+        required = {"scheduler", "workflows"}
+        if not required <= selected or required <= previous:
+            return
+        schedules = await self.db.list_schedules(enabled_only=True)
         for sched in schedules:
             workflow = await self.db.get_workflow(sched['workflow_id'])
             if workflow is None or self.execution_service is None:
