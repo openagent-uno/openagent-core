@@ -49,8 +49,17 @@ def elog(event: str, level: str = "info", exc_info: bool = False, **data: Any) -
     *level* controls stdout severity (``info``/``warning``/``error``); at
     default verbosity only ``warning``+ shows on the console.  Pass
     ``exc_info=True`` inside an ``except`` block to also capture a traceback
-    (into events.jsonl, and on stdout).
+    (into events.jsonl, and on stdout). When the active runtime selects
+    severity-only diagnostics, keep the level and replace the entire payload
+    before constructing a record for any logging handler.
     """
+    from openagent_core.runtime import current_runtime
+
+    runtime = current_runtime()
+    if runtime is not None and runtime.settings.diagnostic_event_detail == "severity":
+        # Event names can be dynamic. Never stringify fields or exceptions,
+        # even transiently, or expose them to parent and host handlers.
+        event, data, exc_info = "diagnostic.redacted", {}, False
     if not _configured:
         setup_logging()
     logging.getLogger(EVENT_LOGGER).log(
