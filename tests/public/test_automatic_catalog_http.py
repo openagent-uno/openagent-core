@@ -6,11 +6,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from openagent_core.engine import MemoryDB, ModelDispatcher
-from openagent_core.models.providers.fallback import reset_breaker
+from openagent_core.models.providers.fallback import FallbackConfig, reset_breaker
 
 
 @pytest.mark.asyncio
-async def test_automatic_text_recovers_with_actual_account_label_and_usage(tmp_path):
+@pytest.mark.parametrize("disabled_backup", [False, True])
+async def test_automatic_text_recovers_with_actual_account_label_and_usage(tmp_path, monkeypatch, disabled_backup):
     seen=[]
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
@@ -35,12 +36,28 @@ async def test_automatic_text_recovers_with_actual_account_label_and_usage(tmp_p
             pid=await db.upsert_provider(name=name,framework='api-based',api_key=key,
                 base_url=f'http://127.0.0.1:{server.server_port}/v1')
             await db.upsert_model(provider_id=pid,model='fixture-text',is_classifier=index==0)
-        dispatcher=ModelDispatcher(providers_config=await db.materialise_providers_config())
+        if disabled_backup:
+            pid = await db.upsert_provider(name="openai", framework="api-based", api_key="disabled",
+                                           base_url=f"http://127.0.0.1:{server.server_port}/v1")
+            await db.upsert_model(provider_id=pid, model="fixture-text", enabled=False)
+            # Keep even a regression hermetic. A built-in fallback must never
+            # attempt to create a fresh connection from process credentials.
+            monkeypatch.setattr("openagent_core.models.providers.utils._get_model_class",
+                                lambda *_: pytest.fail("disabled backup reached the standalone factory"))
+        dispatcher=ModelDispatcher(providers_config=await db.materialise_providers_config(enabled_only=True))
         dispatcher.set_db(db)
+        if disabled_backup:
+            attempts = []
+            dispatcher.set_fallback_config(FallbackConfig(
+                on_rate_limit=["openai:fixture-text"],
+                callback=lambda primary, backup, err: attempts.append((primary, backup)),
+            ))
         result=await dispatcher.generate([{'role':'user','content':'237 × 19'}],session_id='fixture-auto')
         assert '4503' in result.content
         assert result.model=='backup:fixture-text'
         assert seen[:2]==['Bearer limited','Bearer healthy']
+        if disabled_backup:
+            assert attempts == [("primary:fixture-text", "backup:fixture-text")]
         # The optional history-summary manager is a separate exact-model call.
         assert all(key=='Bearer limited' for key in seen[2:])
         assert len(seen)<=5

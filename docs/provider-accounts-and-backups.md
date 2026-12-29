@@ -68,6 +68,20 @@ catalog rebuild; with no configured refs and no catalog backups there is no
 explicit fallback chain. Automatic selection has the additional catalog
 recovery policy described below.
 
+Use a fully qualified `provider:model` for every named backup, including
+context overflow and local standby. Once the dispatcher loads a catalog,
+only enabled language models on enabled providers can resolve. A missing,
+disabled or non-language row stays out of the chain even when the catalog
+is empty or process credentials are present. The original settings remain
+intact, so re-enabling a row restores its place on the next catalog reload.
+The dispatcher does not guess a connection from a bare model name.
+
+Two providers can offer the same model. Their backup priority and cooldown
+remain independent. The fallback callback receives both full runtime IDs
+for catalog routes. A host can supply a driver directly without a catalog
+identity, in which case the callback uses its driver ID. Standalone use of
+`FallbackConfig.resolve_models()` outside the dispatcher keeps its own policy.
+
 The account pool is tried first; the backup models only when every account of
 the failing provider is cooling down or retired.
 

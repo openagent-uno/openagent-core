@@ -33,6 +33,23 @@ class RefreshedFallbackStream(unittest.IsolatedAsyncioTestCase):
         reset_breaker()
         self.addCleanup(reset_breaker)
 
+    async def test_same_id_on_another_provider_does_not_activate_local_only(self):
+        from openagent_core.models.local_fallback import LocalFallbackPolicy
+
+        policy = LocalFallbackPolicy({"models": ["local:shared"], "on_error": True})
+        backup = ScriptedModel(id="shared")
+        backup._openagent_runtime_id = "other:shared"
+        config = policy.augment_fallback_config(
+            FallbackConfig(on_error=[backup]),
+            providers_config=[{"name": "local", "base_url": "http://127.0.0.1:8080/v1",
+                               "models": [{"model": "shared"}]}],
+        )
+        failure = ModelProviderError(message="fixture unavailable", status_code=503)
+        events = [event async for event in acall_model_stream_with_fallback(
+            ScriptedModel(failure=failure), config)]
+        self.assertEqual([event.content for event in events if event.content], ["recovered"])
+        self.assertFalse(policy.local_only_active())
+
     async def test_silent_provider_round_times_out_without_replaying_output(self):
         model = OpenAIChat(id="fixture-idle", retries=2)
         calls = 0

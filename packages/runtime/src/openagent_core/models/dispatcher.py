@@ -1973,12 +1973,6 @@ class RoutingDecision:
 _CATALOG_FALLBACK_ATTRS = ("on_rate_limit", "on_error")
 
 
-def _merge_refs(configured: list[Any], catalog: list[str]) -> list[Any]:
-    """Configured refs first, then catalog refs not already listed."""
-    seen = {value for value in configured if isinstance(value, str)}
-    return list(configured) + [value for value in catalog if value not in seen]
-
-
 class ModelDispatcher(BaseModel):
     """Single dispatcher routing every turn through a TeamRouterProvider.
 
@@ -2022,6 +2016,7 @@ class ModelDispatcher(BaseModel):
         # that still seed with a dict keep working.
         if providers_config is None:
             providers_config = []
+        self._catalog_loaded = bool(providers_config)
         self._providers_config = providers_config
         self._video_frame_extractor = video_frame_extractor
 
@@ -2041,9 +2036,6 @@ class ModelDispatcher(BaseModel):
         # rebuild must recreate fallbacks from the fresh provider rows rather
         # than retaining a model object with stale secrets.
         self._configured_fallback_refs: dict[str, list[Any]] | None = None
-        # True while ``_fallback_config`` exists only because catalog models
-        # declare ``metadata.fallback_priority`` (no configured chain).
-        self._catalog_fallback_owned = False
         self._automatic_fallback_config: Any = None
         self._local_fallback = LocalFallbackPolicy()
 
@@ -2070,17 +2062,8 @@ class ModelDispatcher(BaseModel):
         """
         if providers_config is not None:
             self._providers_config = providers_config
-            # Ora che i provider sono noti, la corsia di ripiego si costruisce
-            # DAVVERO. Al boot `_build_agent` innesta la corsia quando questo
-            # dispatcher ha ancora `providers_config=[]`: senza base_url nessuna
-            # riga si costruisce, ogni pedana viene saltata e la catena resta
-            # VUOTA. Cosi' un rate limit uccide il run invece di scendere di
-            # pedana — misurato il 4-set-2026 su example-product-b ed example-product-a, con otto
-            # `router.local_fallback_model_error` (una per pedana, haiku
-            # compreso) e zero ripieghi in un giorno intero di quota ChatGPT
-            # esaurita. L'ultimo ripiego riuscito risaliva al 28-ago.
-            # Qui i provider ci sono: si ri-innesta, ed e' idempotente
-            # (`_prioritize_unique` deduplica per id).
+            # An empty refresh is authoritative, unlike the pre-hydration boot state.
+            self._catalog_loaded = True
             self._refresh_fallback_config()
         # Keep the guard's providers view current so the C2 $0-priced-scope
         # warning tracks a hot-reloaded catalog.
@@ -2158,88 +2141,48 @@ class ModelDispatcher(BaseModel):
             wire_model_runtime(provider, fallback_config=self._fallback_for_provider(provider))
 
     def _refresh_fallback_config(self) -> None:
-        """Resolve catalog fallback refs through the normal provider runtime.
+        """Rebind configured refs on each catalog refresh, retaining the original order."""
+        from .automatic_fallback import backup_catalog, resolve_backups
 
-        ``FallbackConfig.resolve_models`` only knows a small built-in vendor
-        map and therefore discarded valid catalog entries such as Moonshot,
-        ZAI, OpenRouter, and operator-hosted OpenAI-compatible providers. The
-        dispatcher owns the complete catalog (including DB credentials, base
-        URLs, and per-model sampling), so it is the only correct resolver.
-        Non-catalog refs are retained for the generic built-in resolver.
-        """
         self._automatic_fallback_config = None
-        catalog_refs = self._catalog_fallback_refs()
+        if not self._catalog_loaded:
+            # Before hydration the host still owns its declarative policy.
+            return
+        catalog = backup_catalog(self._providers_config)
+        catalog_refs = self._catalog_fallback_refs(catalog.values())
         sources = self._configured_fallback_refs
         if sources is None:
             # No configured chain. Catalog models may still declare one; it is
             # rebuilt on every catalog change, so it follows the live models.
             if not catalog_refs:
-                if self._catalog_fallback_owned:
-                    self._fallback_config = None
-                    self._catalog_fallback_owned = False
+                self._fallback_config = None
                 return
             from openagent_core.models.providers.fallback import FallbackConfig
             config, sources = FallbackConfig(), {}
-            self._catalog_fallback_owned = True
         else:
             config = self._fallback_config
             if config is None:
                 return
-        sources = {
-            attr: _merge_refs(sources.get(attr) or [], catalog_refs if attr in _CATALOG_FALLBACK_ATTRS else [])
-            for attr in ("on_error", "on_rate_limit", "on_context_overflow")
-        }
         # Already initialized runners retain this object while provider IO is
         # suspended. Rebuilding its lists in place can replace their resolved
         # Models with raw refs immediately before a fallback is selected.
         from copy import copy
         config = copy(config)
-        if not self._providers_config:
-            # Boot sequence: provider rows arrive during Agent.initialize().
-            for attr, values in sources.items():
-                setattr(config, attr, list(values))
-            self._fallback_config = config
-            return
-
-        known = {
-            entry.runtime_id
-            for entry in iter_configured_models(self._providers_config)
-        }
-        from openagent_core.core.metrics import ModelType
-        from openagent_core.models.native_provider import NativeProvider
-
         db_path = _runtime_db_path(self._db)
-        for attr, values in sources.items():
-            resolved: list[Any] = []
-            for value in values:
-                if not isinstance(value, str) or value not in known:
-                    # Preserve direct Model objects and legacy built-in refs;
-                    # the runtime's ordinary resolver still owns those.
-                    resolved.append(value)
-                    continue
-                try:
-                    model = NativeProvider(
-                        model=value,
-                        providers_config=self._providers_config,
-                        db_path=db_path,
-                        budget_guard=self._budget_guard,
-                    ).build_runtime_model()
-                    model.model_type = ModelType.MODEL
-                    resolved.append(model)
-                except Exception as exc:  # noqa: BLE001 — one bad rung is skipped
-                    elog(
-                        "router.catalog_fallback_model_error",
-                        level="warning",
-                        model=value,
-                        error=str(exc) or type(exc).__name__,
-                    )
-            setattr(config, attr, resolved)
-
+        for attr in (*_CATALOG_FALLBACK_ATTRS, "on_context_overflow"):
+            values = list(sources.get(attr) or [])
+            if attr in _CATALOG_FALLBACK_ATTRS:
+                values.extend(catalog_refs)
+            setattr(config, attr, resolve_backups(
+                values, self._providers_config, catalog, db_path=db_path, guard=self._budget_guard,
+            ))
         self._fallback_config = self._local_fallback.augment_fallback_config(
-            config, providers_config=self._providers_config,
+            config, providers_config=self._providers_config, catalog=catalog,
+            db_path=db_path, guard=self._budget_guard,
         )
 
-    def _catalog_fallback_refs(self) -> list[str]:
+    @staticmethod
+    def _catalog_fallback_refs(entries) -> list[str]:
         """Runtime ids of catalog models that declare ``fallback_priority``.
 
         Public catalog contract: an enabled language model of an enabled
@@ -2250,12 +2193,10 @@ class ModelDispatcher(BaseModel):
         restart. Configured refs keep precedence and run first.
         """
         ranked: list[tuple[int, str]] = []
-        for entry in iter_configured_models(self._providers_config or []):
+        for entry in entries:
             metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
             priority = metadata.get("fallback_priority")
             if isinstance(priority, bool) or not isinstance(priority, int) or priority < 0:
-                continue
-            if entry.disabled or (metadata.get("kind") or "llm") != "llm":
                 continue
             ranked.append((priority, entry.runtime_id))
         return [runtime_id for _, runtime_id in sorted(ranked)]

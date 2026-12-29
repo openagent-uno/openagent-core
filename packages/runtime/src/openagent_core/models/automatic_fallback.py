@@ -1,11 +1,60 @@
-"""Automatic request recovery from the enabled catalog, without changing pins."""
+"""Resolve backup models against the enabled catalog without changing pins."""
 from __future__ import annotations
 
 from copy import copy
 
-from .catalog import iter_configured_models, _iter_provider_entries
+from .catalog import iter_configured_models
 from .media_capabilities import input_modalities_for, native_modalities_for_payload
 from .providers.fallback import FallbackConfig
+
+
+def backup_catalog(providers):
+    """Only these runtime IDs may be used for a catalog-backed fallback."""
+    return {
+        entry.runtime_id: entry for entry in iter_configured_models(providers)
+        if ((entry.metadata or {}).get("kind") or "llm") == "llm"
+    }
+
+
+def resolve_backups(values, providers, catalog, *, db_path=None, guard=None):
+    """Keep host models and bind named backups to this catalog snapshot.
+
+    An enabled-only database read omits disabled rows. Passing a missing ID
+    on to the standalone string factory could build it with ambient credentials.
+    """
+    from openagent_core.core.logging import elog
+    from openagent_core.core.metrics import ModelType
+    from .native_provider import NativeProvider
+
+    resolved = []
+    seen = set()
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str):
+            # A bare name can exist on several independent connections.
+            runtime_id = value.strip()
+        else:
+            runtime_id = getattr(value, "_openagent_runtime_id", None)
+            if not runtime_id:
+                # Direct host-supplied drivers have no catalog identity.
+                resolved.append(value)
+                continue
+        if runtime_id not in catalog or runtime_id in seen:
+            continue
+        if isinstance(value, str):
+            try:
+                value = NativeProvider(
+                    runtime_id, providers_config=providers, db_path=db_path, budget_guard=guard,
+                ).build_runtime_model()
+                value.model_type = ModelType.MODEL
+            except Exception as exc:
+                elog("router.catalog_fallback_model_error", level="warning",
+                     model=runtime_id, error=type(exc).__name__)
+                continue
+        seen.add(runtime_id)
+        resolved.append(value)
+    return resolved
 
 
 def unavailable_model_error(error) -> bool:
@@ -26,13 +75,8 @@ def unavailable_model_error(error) -> bool:
 
 def automatic_fallback_config(providers, configured, *, db_path=None, guard=None):
     """Use enabled language models; explicit backup order retains precedence."""
-    from .native_provider import NativeProvider
-
-    catalog = {entry.runtime_id: entry for entry in iter_configured_models(providers, include_disabled=True)}
-    disabled_providers = {row['name'] for row in _iter_provider_entries(providers)
-                          if row.get('enabled') is False and row.get('name')}
-    entries = [entry for entry in catalog.values()
-               if not entry.disabled and (entry.metadata or {}).get("kind", "llm") == "llm"]
+    catalog = backup_catalog(providers)
+    entries = list(catalog.values())
     config = copy(configured) if configured is not None else FallbackConfig()
     config.recover_unavailable = True
     config.first_output_timeout = 60.0
@@ -40,34 +84,23 @@ def automatic_fallback_config(providers, configured, *, db_path=None, guard=None
         if guard is not None:
             await guard.ensure_fresh()
     config.prepare = prepare
-    by_runtime = {entry.runtime_id: entry for entry in entries}
-    models = []
-    for entry in entries:
-        if (entry.metadata or {}).get('auto_fallback', True) is False:
-            continue
-        try:
-            model = NativeProvider(entry.runtime_id, providers_config=providers,
-                                   db_path=db_path, budget_guard=guard).build_runtime_model()
-        except (ValueError, ImportError, LookupError):
-            continue
+    automatic_ids = [entry.runtime_id for entry in entries
+                     if (entry.metadata or {}).get("auto_fallback", True) is not False]
+    models = resolve_backups(automatic_ids, providers, catalog, db_path=db_path, guard=guard)
+    for model in models:
         model._openagent_automatic_backup = True
-        models.append(model)
 
-    for field in ("on_error", "on_rate_limit"):
-        previous = list(getattr(config, field) or [])
-        existing = {getattr(model, "_openagent_runtime_id", None) for model in previous}
-        setattr(config, field, previous + [model for model in models
-            if getattr(model, "_openagent_runtime_id", None) not in existing])
+    for field in ("on_error", "on_rate_limit", "on_context_overflow"):
+        candidates = list(getattr(config, field) or [])
+        if field != "on_context_overflow":
+            candidates.extend(models)
+        setattr(config, field, resolve_backups(candidates, providers, catalog, db_path=db_path, guard=guard))
 
     def eligible(model, kwargs):
         runtime_id = getattr(model, "_openagent_runtime_id", None)
-        if runtime_id and runtime_id.split(':', 1)[0] in disabled_providers:
-            return False
-        entry = by_runtime.get(runtime_id)
+        entry = catalog.get(runtime_id)
         if entry is None:
-            if runtime_id in catalog:
-                return False
-            return True  # Explicit non-catalog backups keep their host policy.
+            return not runtime_id  # Host-supplied models without a catalog identity.
         if guard is not None and runtime_id in guard.blocked_runtime_ids(entries):
             return False
         # Catalog capabilities describe advertised features and may be

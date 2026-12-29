@@ -16,7 +16,7 @@ from __future__ import annotations
 from openagent_core.configuration import runtime_environment
 import os
 import time
-from typing import Any, Iterable
+from typing import Any
 
 from openagent_core.core.logging import elog
 
@@ -42,7 +42,7 @@ def _bounded_seconds(value: Any, default: float = 900.0) -> float:
 def _model_ref(value: Any) -> str:
     if isinstance(value, str):
         return value.strip()
-    return str(getattr(value, "id", None) or "").strip()
+    return str(getattr(value, "_openagent_runtime_id", None) or getattr(value, "id", None) or "").strip()
 
 
 class LocalFallbackPolicy:
@@ -89,10 +89,9 @@ class LocalFallbackPolicy:
             return False
         if value in self.local_models:
             return True
-        # Runtime fallback objects usually expose the bare model id. Accept it
-        # only when it maps unambiguously to one of the explicitly named rows.
+        # Older host drivers can expose only a bare model id.
         bare_matches = [item.split(":", 1)[-1] for item in self.local_models]
-        return value in bare_matches
+        return bare_matches.count(value) == 1
 
     def local_only_active(self, *, now: float | None = None) -> bool:
         if _truthy(runtime_environment().get(_FORCE_LOCAL_ENV)):
@@ -165,74 +164,15 @@ class LocalFallbackPolicy:
             return cloud
         return entries
 
-    def _append_unique(self, target: list, refs: Iterable[Any]) -> None:
-        existing = {_model_ref(item) for item in target}
-        existing_bare = {item.split(":", 1)[-1] for item in existing}
-        for item in refs:
-            ref = _model_ref(item)
-            if not ref:
-                continue
-            bare = ref.split(":", 1)[-1]
-            if ref in existing or bare in existing_bare:
-                continue
-            target.append(item)
-            existing.add(ref)
-            existing_bare.add(bare)
-
-    def _prioritize_unique(self, target: list, refs: Iterable[Any]) -> None:
-        """Put runtime local objects first, replacing equivalent string refs."""
-        ordered = list(refs)
-        for item in reversed(ordered):
-            ref = _model_ref(item)
-            if not ref:
-                continue
-            bare = ref.split(":", 1)[-1]
-            target[:] = [
-                current for current in target
-                if _model_ref(current) not in {ref, bare}
-                and _model_ref(current).split(":", 1)[-1] != bare
-            ]
-            target.insert(0, item)
-
-    def _runtime_fallback_models(self, providers_config: Any) -> list[Any]:
-        """Build custom OpenAI-compatible rows through NativeProvider.
-
-        The runtime's generic ``get_model('provider:id')`` factory knows only
-        built-in vendors. OpenAgent's normal path also supports arbitrary
-        operator providers with a base_url; fallback must use that same path or
-        a valid ``windows-local`` row fails before inference starts.
-        """
-        # MAI restituire le stringhe cosi' come sono. `FallbackConfig.resolve_models()`
-        # le risolve con `get_model()`, che conosce SOLO i vendor nativi
-        # (anthropic|openai|google|gemini|deepseek|groq): su "local:", "codex:" e
-        # "windows-local:" SOLLEVA `ValueError: Model provider 'codex' is not
-        # supported`, e il run muore invece di ripiegare. Il 4-set-2026 e' costato
-        # tre task uccisi (escalation-audit, alert-triage, morning-briefing) per
-        # giunta registrati come `success`, con il ValueError al posto del
-        # risultato. Si passa sempre dal ramo NativeProvider: una riga che non si
-        # costruisce viene SALTATA e loggata, non trasformata in una mina.
-        built: list[Any] = []
-        for runtime_id in self.local_models:
-            try:
-                from openagent_core.core.execution_profile import lean_local_event_scope
-                from openagent_core.models.native_provider import NativeProvider
-
-                with lean_local_event_scope(True):
-                    built.append(NativeProvider(
-                        model=runtime_id,
-                        providers_config=providers_config,
-                    ).build_runtime_model())
-            except Exception as exc:  # noqa: BLE001 - one bad row is skipped
-                elog(
-                    "router.local_fallback_model_error",
-                    level="warning",
-                    model=runtime_id,
-                    error=str(exc),
-                )
-        return built
+    @staticmethod
+    def _merge(first: list, second: list) -> list:
+        """Both inputs are resolved. Only identical connections overlap."""
+        preferred = {_model_ref(item) for item in first}
+        return first + [item for item in second if _model_ref(item) not in preferred]
 
     def augment_fallback_config(
         self, fallback_config: Any, *, providers_config: Any = None,
+        catalog=None, db_path=None, guard=None,
     ) -> Any:
         """Append explicit local rows and install the cooldown callback, then
         keep only the models the locality policy allows."""
@@ -240,15 +180,23 @@ class LocalFallbackPolicy:
             return fallback_config
         if not self.configured:
             return self.apply_locality(fallback_config, providers_config)
-        local_refs = self._runtime_fallback_models(providers_config)
+        from openagent_core.core.execution_profile import lean_local_event_scope
+        from .automatic_fallback import backup_catalog, resolve_backups
+
+        if catalog is None:
+            catalog = backup_catalog(providers_config)
+        with lean_local_event_scope(True):
+            local_refs = resolve_backups(
+                self.local_models, providers_config, catalog, db_path=db_path, guard=guard,
+            )
         if self.on_rate_limit:
             # Quota exhaustion is the primary reason for this lane: try local
             # first, then preserve any operator-configured secondary clouds.
             # A successful local fallback opens the cooldown circuit so later
             # turns no longer retry the exhausted cloud.
-            self._prioritize_unique(fallback_config.on_rate_limit, local_refs)
+            fallback_config.on_rate_limit = self._merge(local_refs, fallback_config.on_rate_limit)
         if self.on_error:
-            self._append_unique(fallback_config.on_error, local_refs)
+            fallback_config.on_error = self._merge(fallback_config.on_error, local_refs)
 
         previous = getattr(fallback_config, "callback", None)
         if previous != self._fallback_callback:

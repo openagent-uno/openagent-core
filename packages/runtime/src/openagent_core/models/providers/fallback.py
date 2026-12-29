@@ -1017,7 +1017,7 @@ def _try_fallback_models(
             log_warning(f"Trying fallback model {i + 1}/{len(candidates)}: {fallback.id}")
             result = getattr(fallback, method_name)(**kwargs)
             _breaker_record_success(_health_id(fallback))
-            _notify_fallback(fallback_config, primary_model_id, fallback.id, primary_error)
+            _notify_fallback(fallback_config, primary_model_id, _route_id(fallback), primary_error)
             return result
         except ModelProviderError as e:
             if _committed_tools(kwargs, initial_messages):
@@ -1048,7 +1048,7 @@ async def _atry_fallback_models(
             # _initial_response already captured this model's reported usage.
             record_model_result(primary_model_id, fallback, ModelResponse())
             _breaker_record_success(_health_id(fallback))
-            _notify_fallback(fallback_config, primary_model_id, fallback.id, primary_error)
+            _notify_fallback(fallback_config, primary_model_id, _route_id(fallback), primary_error)
             return result
         except ModelProviderError as e:
             if _committed_tools(kwargs, initial_messages):
@@ -1077,7 +1077,7 @@ def _try_fallback_models_stream(
                 emitted = emitted or not _is_local_marker(event)
                 yield event
             _breaker_record_success(_health_id(fallback))
-            _notify_fallback(fallback_config, primary_model_id, fallback.id, primary_error)
+            _notify_fallback(fallback_config, primary_model_id, _route_id(fallback), primary_error)
             return
         except ModelProviderError as e:
             if emitted or _committed_tools(kwargs, initial_messages):
@@ -1173,7 +1173,7 @@ async def _atry_fallback_models_stream(
                                             streaming=not (fallback_config is not None and fallback_config.recover_unavailable))
                     yield event
             _breaker_record_success(_health_id(fallback))
-            _notify_fallback(fallback_config, primary_model_id, fallback.id, primary_error)
+            _notify_fallback(fallback_config, primary_model_id, _route_id(fallback), primary_error)
             return
         except ModelProviderError as e:
             if emitted or _committed_tools(kwargs, initial_messages):
