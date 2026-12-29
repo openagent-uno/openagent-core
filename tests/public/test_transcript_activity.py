@@ -69,6 +69,26 @@ class Activity(unittest.IsolatedAsyncioTestCase):
         self.db.execute("UPDATE sessions_v2 SET visibility='quarantined'")
         self.assertEqual(await self.read(), [])
 
+    async def test_partial_text_stays_on_its_side_of_each_call(self):
+        async def say(text):
+            await self.store.append_event("r", "run.stream", {"kind": "delta", "text": text})
+        await say("Before")
+        await say(" discovery.")
+        await self.status("tool_search_list_tools", "list")
+        await self.status("tool_search_list_tools", "list", result="hidden")
+        await say("Before execution.")
+        await self.store.begin_tool("r", "physical", {"source_id": "src", "name": "read"}, {})
+        await self.store.finish_tool("r", "physical", result="ok")
+        await say("After execution.")
+        await self.status("tool_search_list_tools", "another")
+        await self.store.transition("r", "cancelled")
+        left, right = await self.read([0]), await self.read([1])
+        self.assertEqual(await self.read(), left + right)
+        self.assertEqual([r["text"] for r in left], ["Before discovery.", "", "Before execution."])
+        self.assertEqual([r["text"] for r in right], ["After execution.", "", ""])
+        self.assertEqual([r["status"] for r in right], ["complete", "complete", "cancelled"])
+        self.assertEqual(right[0]["completeness"], "partial")
+
     async def test_missing_prose_has_terminal_state_without_diagnostics(self):
         await self.store.transition("r", "failed", output={"diagnostics": "hidden"})
         only, = await self.read()

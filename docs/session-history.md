@@ -352,6 +352,8 @@ Append them immediately after that message. Keep the parent ID and ordinal
 for pagination, and use each supplemental ID for display identity only.
 These rows describe discovery, delegation and unfinished replies. They
 are never model input, executable tool requests or editable messages.
+On a stopped turn, earlier fragments keep their place between calls and
+carry `completeness: partial`. Only the last row marks the terminal outcome.
 A terminal turn without a saved answer can show its interrupted state even
 when no public prose survived. The reader omits private or ambiguous evidence,
 and checks a child session independently before exposing a link. If the

@@ -99,7 +99,7 @@ async def _append_turn(conn, access, session_id, page, run, result):
     events = []
     calls = set(physical)
     links = {}
-    chunks = []
+    deltas = []
     size = 0
     # Extract only safe fields in SQLite, especially for large saved results.
     # Skip token events altogether on completed turns.
@@ -135,7 +135,7 @@ async def _append_turn(conn, access, session_id, page, run, result):
                 size += len(chunk.encode())
                 if size > _MAX_TEXT:
                     return
-                chunks.append(chunk)
+                deltas.append((count, anchor, event["event_id"], event["occurred_at_ms"], chunk))
             elif kind == "tool.invoking":
                 if event["intent"] not in physical:
                     return
@@ -156,19 +156,20 @@ async def _append_turn(conn, access, session_id, page, run, result):
                     continue
                 outcome = ("error" if info.get("tool_call_error") else
                            "success" if info.get("result") is not None else None)
-                events.append((anchor, event["event_id"], event["occurred_at_ms"], call, name, outcome))
+                events.append((count, anchor, event["event_id"], event["occurred_at_ms"], call, name, outcome))
                 if len(events) > _LIMIT * 2:
                     return
 
     cards = {}
-    for key, event_id, ts, call, name, status in events:
+    for position, key, event_id, ts, call, name, status in events:
         if call in calls:
             continue
         if call not in cards:
-            cards[call] = (key, {"event_id": event_id, "occurred_at_ms": ts}, name, status)
+            cards[call] = (position, key, {"event_id": event_id, "occurred_at_ms": ts}, name, status)
         elif status:
-            cards[call] = (*cards[call][:3], status)
-    for call, (key, event, name, status) in cards.items():
+            cards[call] = (*cards[call][:4], status)
+    ordered = []
+    for call, (position, key, event, name, status) in cards.items():
         if key not in page:
             continue
         row = _row(page[key], event, "tool", "complete")
@@ -180,13 +181,34 @@ async def _append_turn(conn, access, session_id, page, run, result):
                 summary.update(child_run_id=child["id"], child_session_id=child["session_id"],
                                status=child["status"])
         row["tool_summary"] = summary
-        result[key].append(row)
+        ordered.append((position, key, row))
 
-    if stopped and anchor in page and not any(r["role"] == "assistant" for r in rows):
-        # Expose only ordinary public prose already streamed to this session.
-        # Never reconstruct attachments, inline actions or error payloads.
-        text = "".join(chunks).strip()
+    if stopped and not any(r["role"] == "assistant" for r in rows):
+        # Validate the entire stream before splitting at visible call boundaries.
+        # A marker may span tokens or even straddle a discovery event.
+        text = "".join(d[-1] for d in deltas).strip()
         if parse_response_content(text, allow_inline_ui=True).text != text:
-            text = ""
-        event = {"event_id": "stop:" + run_id, "occurred_at_ms": run["finished_at_ms"]}
-        result[anchor].append(_row(page[anchor], event, "assistant", stopped, text))
+            deltas = []
+        # Group once per logical card, even for calls with many status updates.
+        boundaries = iter(card[0] for card in cards.values())
+        boundary = next(boundaries, None)
+        groups = []
+        for position, key, event_id, ts, chunk in deltas:
+            while boundary is not None and boundary < position:
+                boundary = next(boundaries, None)
+            if not groups or groups[-1][1:3] != (key, boundary):
+                groups.append((position, key, boundary, {"event_id": event_id, "occurred_at_ms": ts}, []))
+            groups[-1][-1].append(chunk)
+        final_text = ""
+        for position, key, boundary, event, parts in groups:
+            fragment = "".join(parts).strip()
+            if key == anchor and boundary is None:
+                final_text = fragment
+            elif fragment and key in page:
+                ordered.append((position, key, _row(page[key], event, "assistant", "complete", fragment)))
+        if anchor in page:
+            event = {"event_id": "stop:" + run_id, "occurred_at_ms": run["finished_at_ms"]}
+            ordered.append((count + 1, anchor, _row(page[anchor], event, "assistant", stopped, final_text)))
+
+    for _, key, row in sorted(ordered):
+        result[key].append(row)
