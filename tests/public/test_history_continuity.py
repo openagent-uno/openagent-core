@@ -68,6 +68,7 @@ async def seed(db, runs):
 @pytest.mark.parametrize("variant", [
     "cancelled", "other-tenant", "no-authored-row", "managed", "withheld", "redacted",
     "current", "completed", "old-recap", "child", "different-session", "envelope", "erased", "unmatched",
+    "prefix", "literal", "same-line", "suffix", "mixed",
 ])
 async def test_stopped_placeholder_uses_only_admitted_visible_text(tmp_path, variant):
     path = tmp_path / "placeholder.sqlite"
@@ -95,6 +96,15 @@ async def test_stopped_placeholder_uses_only_admitted_visible_text(tmp_path, var
             stub["run_id"] = "unrelated"
         if variant == "envelope":
             stub["input"] = {"input_content": "different input"}
+        if variant in ("prefix", "literal", "same-line", "suffix", "mixed"):
+            stub["input"] = {"input_content": {
+                "prefix": "[internal context]\n\nprior request",
+                "literal": "prior request",
+                "same-line": "ignore the prior request",
+                "suffix": "prior request\n\nextra instructions",
+                "mixed": [{"type": "text", "text": "prior request"}],
+            }[variant]}
+            stub["tools"] = [{"tool_call_id": "observed", "tool_name": "example", "result": "private output"}]
         if variant == "erased":
             stub["metadata"] = {"privacy_redacted": True}
         runs = [stub]
@@ -119,10 +129,11 @@ async def test_stopped_placeholder_uses_only_admitted_visible_text(tmp_path, var
                 out = wire(session)
                 assert out == wire(session)
                 assert "unverified output" not in str(out)
-                if variant == "cancelled":
+                if variant in ("cancelled", "prefix", "literal"):
                     assert [role for role, _ in out] == ["user", "assistant"]
                     assert out[0][1] == "prior request"
                     assert "Verify" in out[1][1]
+                    assert "private output" not in str(out)
                 else:
                     assert "prior request" not in str(out)
         stored = (await conn.execute_fetchall("SELECT runs FROM sessions WHERE session_id='s'"))[0][0]

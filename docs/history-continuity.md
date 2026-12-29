@@ -63,8 +63,10 @@ helper still stops before an incomplete group. Run
 ## Cancellation checkpoint
 
 Some older sessions contain an empty provider record still marked `RUNNING`
-after a confirmed stop. The model reader may show the original plain user
-message and a warning that tool effects need verification. This requires a
+after a confirmed stop. Some retain a request envelope but no messages.
+The model reader may show the original plain user message and a warning
+that tool effects need verification. If a text envelope remains, the whole
+message must match it or its final paragraph exactly. This requires a
 visible, non-inferred request with the same run, session and authority and
 a terminal cancellation, interruption or timeout. A retained recap, managed
 history, redaction or missing provider record prevents reconstruction. The

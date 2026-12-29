@@ -9,11 +9,24 @@ from openagent_core.memory.history_view import Admission, conversation_view, tex
 from openagent_core.models.providers.message import Message
 
 
-def _empty_checkpoint(run: Any, session_id: str) -> bool:
+def _stalled_checkpoint(run: Any, session_id: str) -> bool:
     meta = run.metadata or {}
     return (run.status == RunStatus.running and run.session_id == session_id
-            and not run.parent_run_id and not run.messages and run.input is None
+            and not run.parent_run_id and not run.messages
             and not any(meta.get(k) for k in ("privacy_redacted", "continuity_recovery", "compaction")))
+
+
+def _matches_input(run: Any, text: str) -> bool:
+    if not text.strip():
+        return False
+    if run.input is None:
+        return True
+    # A provider may have saved the enriched request but no messages. Read
+    # only the exact admitted text, never an unrelated input or media block.
+    if any(getattr(run.input, name, None) for name in ("images", "audios", "videos", "files")):
+        return False
+    saved = run.input.input_content
+    return isinstance(saved, str) and (saved == text or saved.endswith("\n\n" + text))
 
 
 def admitted_turns(conn: Any, context: Any, *, runs=None) -> dict[str, Admission]:
@@ -29,7 +42,7 @@ def admitted_turns(conn: Any, context: Any, *, runs=None) -> dict[str, Admission
     for run in reversed(runs or ()):
         if (run.metadata or {}).get("compaction"):
             break
-        if _empty_checkpoint(run, context.session_id):
+        if _stalled_checkpoint(run, context.session_id):
             placeholders.add(run.run_id)
     if placeholders:
         from ..operational.privacy_snapshots import managed_history
@@ -67,14 +80,16 @@ def _row(run: Any, admission: Admission | None) -> dict:
     # Shallow references, not recursive serialization of the complete tool
     # transcript (which can include media, traces and nested member runs).
     messages = run.messages or ()
-    if (admission and admission.stopped_session_id and admission.text.strip()
-            and _empty_checkpoint(run, admission.stopped_session_id)):
+    recovering = bool(admission and admission.stopped_session_id
+                      and _stalled_checkpoint(run, admission.stopped_session_id)
+                      and _matches_input(run, admission.text))
+    if recovering and admission is not None:
         from .interrupted import LOST_CHECKPOINT_NOTE
         messages = [Message(role="user", content=admission.text),
                     Message(role="assistant", content=LOST_CHECKPOINT_NOTE)]
     return {
-        "_run": run, "run_id": run.run_id, "metadata": run.metadata,
-        "created_at": run.created_at, "content": run.content,
+        "_run": run, "_recovered_stop": recovering, "run_id": run.run_id, "metadata": run.metadata,
+        "created_at": run.created_at, "content": None if recovering else run.content,
         "input": {"input_content": getattr(run.input, "input_content", None)},
         "messages": [
             {"_source": m, "role": m.role, "content": m.content,
@@ -161,7 +176,7 @@ def model_runs(runs, admissions: dict[str, Admission] | None = None):
                     run.messages.append(Message(role="assistant", content=(
                         "[This reply was interrupted. Verify existing effects before continuing.]"
                     )))
-        if interrupted and run.tools:
+        if interrupted and run.tools and not row.get("_recovered_stop"):
             known = {m.tool_call_id for m in run.messages if m.role == "tool"}
             missing = sum(1 for tool in run.tools if not tool.tool_call_id or tool.tool_call_id not in known)
             if missing and any(m.role == "user" for m in run.messages):
