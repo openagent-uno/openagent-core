@@ -20,6 +20,11 @@ INTERRUPTED_NOTE = (
     "The tool calls and results above did happen; do not assume they were undone.]"
 )
 
+PARTIAL_TOOL_NOTE = (
+    "[Interrupted tool group. Only matched results are shown. "
+    "Other effects are unknown. Verify them before repeating any action.]"
+)
+
 
 def _call_id(call) -> str:
     value = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
@@ -52,10 +57,7 @@ def _prefix(messages: Sequence[Message], *, keep_paired: bool) -> List[Message]:
                     calls = [call for call in message.tool_calls if _call_id(call) in paired]
                     kept.append(message.model_copy(update={"tool_calls": calls}))
                     kept.extend(m for m in results if m.tool_call_id and str(m.tool_call_id) in paired)
-                    kept.append(Message(role="assistant", content=(
-                        "[Interrupted tool group. Only matched results are shown. "
-                        "Other effects are unknown. Verify them before repeating any action.]"
-                    )))
+                    kept.append(Message(role="assistant", content=PARTIAL_TOOL_NOTE))
                 break
             kept.extend(messages[index:cursor])
             index = cursor

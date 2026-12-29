@@ -58,6 +58,9 @@ def _model_message(item: dict) -> Message:
 
 
 def _fill_missing(run: Any, messages: list[Message]) -> None:
+    # A recap is not a conversation turn. Never infer either side from it.
+    if (run.metadata or {}).get("compaction"):
+        return
     direct = [m for m in messages if not m.from_history and not m.temporary]
     if not any(m.role == "user" for m in direct):
         if direct:
@@ -68,18 +71,32 @@ def _fill_missing(run: Any, messages: list[Message]) -> None:
         messages.append(Message(role="user", content=text))
     if run.status != RunStatus.completed or (run.metadata or {}).get("interrupted"):
         return
-    # An assistant tool request is not a final answer. Preserve a final
-    # answer stored only in content, but never echo earlier narration.
     if direct and direct[-1].role == "assistant" and not direct[-1].tool_calls:
         return
+    # Some completed envelopes end at a tool result. Only trust that
+    # boundary when every tool group is complete and unambiguous.
+    if any(m.role == "tool" or m.tool_calls for m in direct):
+        from .interrupted import PARTIAL_TOOL_NOTE, consistent_prefix, recover_interrupted_messages
+
+        if len(consistent_prefix(direct)) != len(direct):
+            messages[:] = recover_interrupted_messages(m for m in messages if not m.temporary)
+            if not messages or messages[-1].role != "assistant" or messages[-1].content != PARTIAL_TOOL_NOTE:
+                messages.append(Message(role="assistant", content=(
+                    "[Incomplete tool history. Verify effects before repeating any action.]"
+                )))
+            return
     if not isinstance(run.content, str) or not run.content.strip():
         return
-    tail = run.content.strip()
-    if tail in {"Operation cancelled by user", f"Run {run.run_id} was cancelled"}:
+    if run.content.strip() in {"Operation cancelled by user", f"Run {run.run_id} was cancelled"}:
         return
+    # Keep the exact stored reply, including indentation and final newlines.
+    # Only remove a prefix already present as assistant narration.
+    tail = run.content
     for m in direct:
-        if m.role == "assistant" and isinstance(m.content, str) and tail.startswith(m.content.strip()):
-            tail = tail[len(m.content.strip()):].lstrip()
+        if m.role == "assistant" and isinstance(m.content, str):
+            prefix = m.content.strip()
+            if prefix and tail.lstrip().startswith(prefix):
+                tail = tail.lstrip()[len(prefix):].lstrip()
     if tail:
         messages.append(Message(role="assistant", content=tail))
 
@@ -96,12 +113,12 @@ def model_runs(runs, admissions: dict[str, Admission] | None = None):
             _fill_missing(run, run.messages)
         interrupted = run.status in (RunStatus.error, RunStatus.cancelled) or (run.metadata or {}).get("interrupted")
         if interrupted:
-            from .interrupted import INTERRUPTED_NOTE, interrupted_history
+            from .interrupted import INTERRUPTED_NOTE, PARTIAL_TOOL_NOTE, interrupted_history
 
             run.messages = interrupted_history(run.messages)
             if run.messages and isinstance(run.messages[-1].content, str):
                 last = run.messages[-1].content
-                if last != INTERRUPTED_NOTE and not last.startswith("[Interrupted tool group."):
+                if last not in (INTERRUPTED_NOTE, PARTIAL_TOOL_NOTE):
                     run.messages.append(Message(role="assistant", content=(
                         "[This reply was interrupted. Verify existing effects before continuing.]"
                     )))

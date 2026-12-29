@@ -18,9 +18,12 @@ Only known reminder and continuation framing is removed, with an exact check
 against the authored text when an admission is available. The read does not
 rewrite the source session, execute a tool or change an outcome.
 
-A stored final text can fill a missing answer after a tool result. It cannot
-turn an error into a successful answer. A stopped turn with recorded calls
-but no corresponding results carries an explicit warning to verify effects.
+The model view can fill a missing reply from completed user-only envelopes
+or after fully paired tool groups. It preserves the stored text, including
+indentation, omitting only narration already present. Compaction recaps never
+supply missing turns. If the last tool group is incomplete, the model sees
+matched results and a warning to verify effects before repeating an action.
+Reading history neither attests completion nor changes the stored turn.
 The compactor uses the reconciled text while retaining the original source
 IDs and digest for its write guard. Transcript and fork operate on visible
 messages and preserve the selected message ID. A hidden or unresolved
