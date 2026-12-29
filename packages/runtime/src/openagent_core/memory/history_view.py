@@ -9,7 +9,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
-from openagent_core.steering import authored_candidate
+from openagent_core.steering import authored_candidate, replay_input
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ def original_user(run: dict) -> str:
     return text_part(data.get("input_content")) if isinstance(data, dict) else ""
 
 
-def _ordered(runs: list[dict], admissions: dict[str, Admission]) -> list[dict]:
+def _ordered(runs: list[dict], admissions: dict[str, Admission], witnesses: dict[int, str]) -> list[dict]:
     """Move only pre-fix recovery blocks. Never reorder unanchored real turns."""
     real = [r for r in runs if not legacy_recovery(r)]
     old = [r for r in runs if legacy_recovery(r)]
@@ -98,6 +98,9 @@ def _ordered(runs: list[dict], admissions: dict[str, Admission]) -> list[dict]:
                                  and admissions[r["run_id"]].ordinal > anchor.ordinal), len(real))
             elif first.get("role") == "user" and copies.get(text):
                 index = copies[text].popleft()
+                # Bind this witness to one occurrence only. Do not authorize
+                # rewriting another turn with the same apparent suffix.
+                witnesses[id(real[index])] = text
                 position = index + 1
                 recorded = {text_part(m.get("content"))[:8000] for m in direct_messages(real[index])
                             if m.get("role") == "assistant"}
@@ -132,11 +135,32 @@ def _turns(recovery: dict):
         yield group
 
 
+def _replay_content(value, admitted: Admission | None, original, witness: str | None):
+    """Only the first text part can carry the runtime prefix."""
+    if isinstance(value, list):
+        for i, part in enumerate(value):
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and part.get("type") in ("text", "input_text"):
+                text = _replay_content(part["text"], admitted, original, witness)
+                if text != part["text"]:
+                    return [*value[:i], {**part, "text": text}, *value[i + 1:]]
+                break
+        return value
+    if not isinstance(value, str):
+        return value
+    if admitted:
+        return replay_input(value, admitted.text)
+    if isinstance(original, str) and original != value:
+        return replay_input(value, original)
+    return replay_input(value, witness) if witness else value
+
+
 def conversation_view(runs: list[dict], admissions: dict[str, Admission] | None = None) -> list[dict]:
     """Return conversation turns, keeping original message ordinal and metadata."""
     admissions = admissions or {}
+    witnesses: dict[int, str] = {}
     result = []
-    for run in _ordered(runs, admissions):
+    for run in _ordered(runs, admissions, witnesses):
+        witness = witnesses.get(id(run))
         admitted = admissions.get(run.get("run_id"))
         metadata = run.get("metadata") or {}
         if admitted and admitted.status in {"interrupted", "cancelled", "timed_out", "failed"}:
@@ -144,19 +168,23 @@ def conversation_view(runs: list[dict], admissions: dict[str, Admission] | None 
         if not metadata.get("continuity_recovery") and not metadata.get("compaction"):
             # Only replace the provider's text when it contains the exact
             # admitted input. Preserve media parts and attachment metadata.
+            data = run.get("input")
+            original = data.get("input_content") if isinstance(data, dict) else None
+            if original is not None:
+                revised_input = _replay_content(original, admitted, original, witness)
+                if revised_input is not original:
+                    run = {**run, "input": {**data, "input_content": revised_input}}
             messages = run.get("messages") or ()
             for index, m in enumerate(messages):
                 if not isinstance(m, dict) or m.get("from_history") or m.get("role") != "user":
                     continue
                 value = m.get("content")
-                if isinstance(value, str) and not m.get("canonical_input"):
-                    candidate = authored_candidate(value)
-                    if candidate != value.strip() and (not admitted or candidate == admitted.text.strip()):
+                if not m.get("canonical_input"):
+                    candidate = _replay_content(value, admitted, original, witness)
+                    if candidate is not value:
                         revised = list(messages)
                         revised[index] = {**m, "content": candidate}
                         run = {**run, "messages": revised}
-                        if isinstance(run.get("input"), dict) and run["input"].get("input_content") == value:
-                            run["input"] = {**run["input"], "input_content": candidate}
                 break
         result.append(run)
     return result

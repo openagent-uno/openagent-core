@@ -74,3 +74,19 @@ the cancellation.
 switches models after a normal result, a provider exception, a cooperative
 stop or task cancellation, and checks the next provider payload after
 reopening SQLite. Both the individual and team runners use this test.
+
+## Generated context and attached documents
+
+A provider may receive several prefixes before the user input. Background
+task updates and memory recall can precede a periodic vault checkpoint and a
+continuation. Replay recognizes the complete checkpoint template using the
+same source as its producer. It removes framing only up to the exact admitted
+text. An independent input field or a matched journal occurrence can supply
+that evidence for older turns. A matching occurrence cannot be spent twice.
+Unverified reminder-looking text remains intact.
+
+Text framing is separate from document handling. Inline attachment references,
+extracted previews and other media parts remain in the provider request.
+Removing a prefix does not grant access to an attachment. The session copy
+stored on disk stays unchanged. `tests/public/test_history_reminders.py`
+covers stacked prefixes, literal user text, media and reopened sessions.

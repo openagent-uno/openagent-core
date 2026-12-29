@@ -232,7 +232,8 @@ async def test_compactor_uses_real_turns_and_never_promotes_a_retained_echo(monk
     from openagent_core.core import compaction
 
     raw = [recovered(2, {"role": "user", "content": "later"}),
-           turn("1", REMINDER + "first", "answer"), turn("2", REMINDER + "later", "response")]
+           turn("1", REMINDER + "first", "answer", input={"input_content": "first"}),
+           turn("2", REMINDER + "later", "response")]
     original = json.dumps(raw)
     seen = []
 

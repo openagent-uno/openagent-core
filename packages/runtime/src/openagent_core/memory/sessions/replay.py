@@ -65,8 +65,9 @@ def _fill_missing(run: Any, messages: list[Message]) -> None:
     if not any(m.role == "user" for m in direct):
         if direct:
             return
-        text = text_part(getattr(run.input, "input_content", None))
-        if not text:
+        content = getattr(run.input, "input_content", None)
+        text = content if isinstance(content, str) else text_part(content)
+        if not text.strip():
             return
         messages.append(Message(role="user", content=text))
     if run.status != RunStatus.completed or (run.metadata or {}).get("interrupted"):
@@ -107,6 +108,9 @@ def model_runs(runs, admissions: dict[str, Admission] | None = None):
     for row in conversation_view([_row(r) for r in runs], admissions):
         run = copy(row["_run"])
         run.content = row["content"]
+        if run.input is not None and row["input"]["input_content"] is not getattr(run.input, "input_content", None):
+            run.input = copy(run.input)
+            run.input.input_content = row["input"]["input_content"]
         run.metadata = row.get("metadata")
         run.messages = [_model_message(m) for m in row["messages"]]
         if run.status in (RunStatus.completed, RunStatus.error, RunStatus.cancelled):
