@@ -59,8 +59,10 @@ def resolve_backups(values, providers, catalog, *, db_path=None, guard=None):
 
 def unavailable_model_error(error) -> bool:
     """Connection/model failures, never a content refusal or malformed request."""
+    from ..subscriptions.errors import MODEL_UNAVAILABLE
+
     status = getattr(error, "status_code", None)
-    if status == 401:
+    if status == 401 or getattr(error, "code", None) == MODEL_UNAVAILABLE:
         return True
     message = str(getattr(error, "message", error)).lower()
     if status in {400, 403, 404}:
@@ -68,7 +70,7 @@ def unavailable_model_error(error) -> bool:
             "model_not_found", "unknown model", "model not found",
             "invalid_api_key", "refresh_token_invalidated", "token expired",
             "model is not supported", "model' is not supported",
-            "model does not exist", "not supported when using codex",
+            "model does not exist",
         ))
     return False
 

@@ -139,6 +139,12 @@ the assembled reply before using it, especially after an interrupted stream.
 See [the subscription contract tests](../tests/public/test_subscription_response_format.py)
 for a typed summary through both account transports.
 
+If an account rejects the selected Codex model, the local adapter reports
+`subscription_model_unavailable` for both HTTP and streaming failures. Auto
+may select an eligible backup before any output or tool effects. A rejected
+parameter does not identify a missing model. Manual model selection preserves
+the refusal. See the [account routing tests](../tests/public/test_subscription_auto_recovery.py).
+
 ## Shared stores and migration
 
 `subscription_for(provider_row, absolute_database_path)` resolves a private
