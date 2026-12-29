@@ -13,6 +13,9 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ._ephemeral_collaboration import (
+    TOOL_NAME as _COLLABORATE, CollaborationPeer, CollaborationTurn as _CollaborationTurn, EphemeralCollaboration,
+)
 from .capabilities import ToolDefinition
 from .contracts import PrincipalRef, canonical_json
 from .inference import InferenceRequest
@@ -149,6 +152,7 @@ class EphemeralTurnResult:
     total_tokens: int | None = None
     confidence: float | None = None
     assessment: ResponseAssessment | None = None
+    handoff_target: str | None = field(default=None, repr=False)
 
     @property
     def usage(self) -> dict[str, int]:
@@ -358,12 +362,18 @@ def _prepare_calls(calls: list, definitions: dict[str, ToolDefinition], used_ids
 class EphemeralToolTurn:
     """One bounded turn. No Runtime, database, journal, vault, provider session or automatic replay."""
 
-    def __init__(self, provider: EphemeralTurnProvider, tools: EphemeralToolPort):
+    def __init__(self, provider: EphemeralTurnProvider, tools: EphemeralToolPort, *,
+                 collaboration: EphemeralCollaboration | None = None):
+        if collaboration is not None and not isinstance(collaboration, EphemeralCollaboration):
+            raise ValueError("An explicit collaboration grant is required")
+        self.collaboration = collaboration
         self.provider, self.tools = provider, tools
 
     async def run(self, request: EphemeralTurnRequest, context: EphemeralTurnContext) -> EphemeralTurnResult:
         if not isinstance(context, EphemeralTurnContext) or not isinstance(request, EphemeralTurnRequest):
             raise ValueError("An ephemeral request and verified operation context are required")
+        if self.collaboration is not None and _CollaborationTurn.nested():
+            raise EphemeralTurnError("nested_collaboration")
         outstanding = []
         _arm_private_transport_logs()
         privacy = _private_io.set(True)
@@ -371,7 +381,7 @@ class EphemeralToolTurn:
             messages = []
             async with asyncio.timeout(request.timeout_seconds):
                 result = await self._run(request, context, outstanding, messages)
-            if request.assess_response:
+            if request.assess_response and result.handoff_target is None:
                 return await self._assess(context, messages, result, request.instructions, min(30, request.timeout_seconds))
             return result
         except TimeoutError:
@@ -421,12 +431,24 @@ class EphemeralToolTurn:
                     definitions[item.name] = item
             if set(request.allowed_tools) != set(definitions):
                 raise EphemeralTurnError("tool_unavailable")
+        collaboration = None
+        if self.collaboration is not None and request.max_tool_calls:
+            if _COLLABORATE in definitions:
+                raise EphemeralTurnError("ambiguous_tool")
+            collaboration = _CollaborationTurn(self.collaboration)
         catalog = tuple(definitions.values())
         _encode(_wire_tools(catalog))
         used_ids = set()
         consumed = 0
         totals: dict[str, int] | None = None
         while True:
+            if collaboration is not None:
+                definitions.pop(_COLLABORATE, None)
+                offered = collaboration.definition()
+                if offered is not None:
+                    definitions[_COLLABORATE] = offered
+                catalog = tuple(definitions.values())
+                _encode(_wire_tools(catalog))
             step = await self.provider.reply(context, messages, catalog if consumed < request.max_tool_calls else ())
             # Totals are authoritative only for counters supplied by every model request.
             if not isinstance(step, Mapping):
@@ -447,6 +469,8 @@ class EphemeralToolTurn:
             if len(calls) > request.max_tool_calls - consumed:
                 raise EphemeralTurnError("tool_budget_exhausted")
             pending = _prepare_calls(calls, definitions, used_ids)
+            if collaboration is not None and not collaboration.allows_batch(pending):
+                raise EphemeralTurnError("invalid_collaboration_batch")
             messages.append({"role": "assistant", "content": content, "tool_calls": [
                 {"id": ident, "type": "function", "function": {"name": name, "arguments": original}}
                 for ident, name, _, original in pending
@@ -456,8 +480,15 @@ class EphemeralToolTurn:
                 key = context.call_key(consumed)
                 outstanding.append(key)
                 try:
-                    result = await self.tools.invoke(context, name, arguments, key)
-                    encoded = _encode(result)
+                    if collaboration is not None and name == _COLLABORATE:
+                        result, target = await collaboration.invoke(context, arguments, key)
+                        if target is not None:
+                            outstanding.clear()
+                            return EphemeralTurnResult("", consumed, handoff_target=target, **totals)
+                        encoded = _encode(result, limit=32 * 1024)
+                    else:
+                        result = await self.tools.invoke(context, name, arguments, key)
+                        encoded = _encode(result)
                 except asyncio.CancelledError:
                     raise
                 except Exception:

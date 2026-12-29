@@ -1,5 +1,6 @@
 # OpenAgent core documentation
 
+[Ephemeral turns](ephemeral-tool-turns.md) support host-authorized consultations and transfers without sessions.
 [Core 1.2.0 beta 8](releases/v1.2.0-beta.8.md) unifies scoped retrieval,
 revocable tool catalogs, authorized response delivery and logical instances.
 

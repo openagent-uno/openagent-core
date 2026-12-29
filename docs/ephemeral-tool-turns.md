@@ -71,3 +71,59 @@ explicit `allow_anonymous` and still go through the same grant resolver.
 `response_limit_bytes` bounds each streamed MCP response. The host remains
 responsible for deciding which services and tools each principal may use and
 for retaining any operation receipts.
+
+## Consult a peer or transfer responsibility
+
+A host can supply a per-operation peer catalog through `openagent_core.ephemeral`.
+Opting in registers a single `collaborate` function. Leave that name out of
+`allowed_tools` and the ordinary tool port. Without this option a turn behaves
+as before.
+
+```python
+from openagent_core.ephemeral import CollaborationPeer, EphemeralCollaboration, EphemeralToolTurn
+
+peers = (
+    CollaborationPeer("analyst", "Analyst", "Checks measurements"),
+    CollaborationPeer("planner", "Planner", "Plans timelines", can_handoff=True),
+)
+collaboration = EphemeralCollaboration(
+    peers=peers, consult=ask_peer, handoff=transfer, max_consults=2,
+)
+result = await EphemeralToolTurn(provider, tools, collaboration=collaboration).run(request, context)
+if result.handoff_target is not None:
+    return  # The host has already committed the change of owner.
+```
+
+The host resolves up to 32 distinct peers for this authenticated operation.
+Only advertise names and descriptions the current model may see. The model
+supplies only an action, a listed target id and a reason of 1–1200 characters.
+Core validates permitted pairs and the complete tool batch before dispatch.
+Both async receivers take `(context, target, reason, call_key)`. Recheck the
+principal, target, operation and current grant inside the receiver. Bind the
+key to the action and payload to reconcile interruptions safely.
+
+* `consult` returns a JSON dictionary. Provide concise, authorized evidence
+  only. The wrapper with `peer` and `internal_evidence` must fit in 32 KiB.
+  The original model and its optional reviewer see this evidence. Treat it
+  as untrusted and exclude secrets and information outside their grants.
+  A host may run a separate read-only ephemeral turn with fresh scoped tools,
+  its own operation id and no collaboration grant. No transcript is implicitly
+  copied. Recheck permissions before returning evidence.
+* `handoff` must be the sole call in its batch. Return exactly `True` after
+  atomically changing ownership and revoking the old execution grant. Core
+  then discards assistant text, skips assessment and returns an empty answer,
+  the committed target and the original provider's usage. Return `False`
+  only for a known refusal. The model may continue the original task but
+  cannot retry the transfer. Reconcile uncertain outcomes on the host.
+
+Both actions consume normal tool slots and share the outer turn timeout.
+Budget time for the child provider and account for its usage separately.
+Consultations are limited to two by default and eight at most. A callback
+cannot start another collaboration-enabled turn in its async context.
+For transfers across workers the host must persist a request-wide hop limit
+and exclude previous owners on subsequent turns. Core stores no sessions,
+ownership state or receipts.
+
+The public tests in `tests/public/test_ephemeral_collaboration.py` cover
+private evidence, token counters, concurrent grants, refusals, cancellation,
+timeout, malformed batches, reentry, and terminal handoff.
