@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.3](releases/v1.2.3.md) restores authorized requests left in incomplete cancellation checkpoints.
+
 [Core 1.2.2](releases/v1.2.2.md) carries structured reply formats through subscription requests.
 
 [Core 1.2.1](releases/v1.2.1.md) keeps disabled models out of backup routes.
