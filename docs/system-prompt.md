@@ -19,11 +19,18 @@ The prompt has two halves, split by `<openagent-turn-context>`
      package defines itself (for example `module.sessions.history`);
    - the **host** blocks: product defaults, the agent's own persona
      (`host.system`) and the calendar date (`host.calendar`).
-2. **Dynamic tail**, never cached as prefix: the turn context JSON (session and
-   run ids, execution context, skills index, host context), then the
+2. **Dynamic tail**, never cached as prefix: the turn context JSON (session id,
+   execution context without the ids of the single run, skills index, host
+   context), then the
    `<capabilities>` map rendered by `capability_map.render_for_turn` from the
    turn's authorized catalog, then the `<session-goal>` block when a goal is
    active.
+
+The tail comes before the conversation, so it must stay the same from one turn to
+the next unless something the model needs has changed: providers read a stored
+transcript from their cache only when everything before it is identical. Do not
+add run ids, times or counters. Put what belongs to one message in that message.
+Model runtimes are still built for each run and never shared between runs.
 
 The current user directs the turn within its authorized scope. A request to
 stop or answer without tools takes precedence over continuing earlier work.

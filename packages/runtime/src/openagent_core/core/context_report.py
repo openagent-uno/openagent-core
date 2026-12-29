@@ -14,8 +14,8 @@ Everything here is *reused*, not reinvented:
   (``count_text_tokens`` / ``count_tool_tokens``), the same tokenizer the
   providers use internally;
 * conversation-history measurement → :mod:`openagent_core.core.compaction`'s
-  ``_load_runs`` / ``_extract_run_text`` — literally the loop
-  ``should_compact`` already runs, so the "Messages" section agrees with
+  ``_load_runs`` / ``replayed_tokens`` — literally the measure
+  ``should_compact`` already takes, so the "Messages" section agrees with
   the compaction trigger;
 * the system-prompt string → :meth:`Agent._combined_system_prompt`, the
   exact two-layer framework+persona prompt (vision §15);
@@ -50,11 +50,10 @@ from openagent_core.core.logging import elog
 # "Messages" section and the compaction trigger measure the conversation
 # the same way, and the DB path resolution matches the runtime's.
 from openagent_core.core.compaction import (
-    _estimate_text_tokens,
-    _extract_run_text,
     _load_runs,
     _resolve_db_path,
     _resolve_model_id,
+    replayed_tokens,
 )
 
 __all__ = ["build_context_report", "build_context_report_async", "format_context_report_text"]
@@ -198,12 +197,14 @@ def build_context_report(agent: Any, session_id: str | None) -> dict[str, Any] |
              session_id=session_id, error=str(exc))
 
     # Messages = the whole stored transcript (what the next call replays).
-    messages_tokens = 0
-    for run in runs:
-        messages_tokens += _estimate_text_tokens(_extract_run_text(run), tokenizer_id)
+    messages_tokens = replayed_tokens(runs, tokenizer_id)
 
-    # Session summary = the rolling recap injected alongside history.
-    summary_tokens = count_text_tokens(summary_text, tokenizer_id) if summary_text else 0
+    # Session summary = the rolling recap injected alongside history. A model
+    # that replays the whole transcript does not receive a stored one.
+    from openagent_core.models.catalog import FULL_SESSION_HISTORY_RUNS, rolling_summary_needed
+    replayed = getattr(getattr(agent, "model", None), "_history_runs", FULL_SESSION_HISTORY_RUNS)
+    summary_tokens = (count_text_tokens(summary_text, tokenizer_id)
+                      if summary_text and rolling_summary_needed(replayed) else 0)
 
     used = system_tokens + tools_tokens + messages_tokens + summary_tokens
     free = max(0, window - used)

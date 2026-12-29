@@ -79,6 +79,27 @@ class PromptContractTests(unittest.TestCase):
         self.assertNotIn("device-one", split_prompt(second)[1])
         self.assertIn("device-two", split_prompt(second)[1])
 
+    def test_two_turns_of_one_conversation_send_the_same_system_prompt(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from openagent_core import ExecutionContext, PrincipalRef
+        from openagent_core.engine import Agent
+        from openagent_core.runtime import execution_scope
+        user = PrincipalRef("issuer", "tenant", "person")
+        context = ExecutionContext(user, user, user, "chat", "agent", (user,), ingress_id="first-run")
+        agent = Agent()
+        runtime = SimpleNamespace(prompt_blocks=(), enabled_module_ids=frozenset(),
+                                  settings=SimpleNamespace(environment={}))
+        def prompt(context, run_id):
+            with execution_scope(runtime, context, run_id):
+                return agent._combined_system_prompt("chat")
+        first = prompt(context, "first-run")
+        self.assertEqual(first, prompt(replace(context, ingress_id="second-run"), "second-run"))
+        self.assertNotIn("first-run", first)
+        self.assertIn('"execution_context"', first)
+        other = PrincipalRef("issuer", "tenant", "someone-else")
+        self.assertNotEqual(first, prompt(replace(context, author=other, initiator=other), "third-run"))
+
     def test_dream_instructions_preserved(self):
         from openagent_core.memory.vault.prompts import DREAM_MODE_PROMPT
         baseline = (ROOT / "tests/fixtures/prompts/dream-v0.21.8.txt").read_text()

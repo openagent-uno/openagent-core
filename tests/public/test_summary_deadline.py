@@ -78,3 +78,12 @@ async def test_provider_timeout_is_not_misreported_as_maintenance_deadline():
 def test_deadline_configuration_rejects_unbounded_or_invalid_numbers(value):
     with pytest.raises(ValueError):
         SessionSummaryManager(async_timeout_seconds=value)
+
+
+@pytest.mark.parametrize('options, kept', [({}, False), ({'history_runs': 20}, True)])
+def test_only_a_bounded_replay_keeps_a_rolling_summary(tmp_path, monkeypatch, options, kept):
+    from openagent_core.models.native_provider import NativeProvider
+    monkeypatch.setenv('OPENAI_API_KEY', 'placeholder')
+    provider = NativeProvider(model='openai:fixture', providers_config=[], db_path=str(tmp_path / 'runtime.db'), **options)
+    agent = provider._ensure_agent('system')
+    assert (agent.enable_session_summaries, agent.add_session_summary_to_context) == (kept, kept)

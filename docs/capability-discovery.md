@@ -17,6 +17,27 @@ Descriptions come from the host's `DiscoveryPresentation.source_summaries`,
 then the framework defaults in `capability_map.SOURCE_SUMMARIES`, then the
 built-in MCP spec description.
 
+## One source cannot hide the others
+
+`CapabilityCatalog.discover(context)` asks the authorized sources at the same
+time, at most eight together, and gives each one 15 seconds. A source that
+fails, is too slow or returns two tools with the same name is left out. The
+other tools stay available and the operator event `capability.discovery_failed`
+records its source ID and the error type, never the error text. The returned
+tuple names the missing sources in `failed_sources`: their absence is not
+evidence that their tools do not exist, so a caller that draws a conclusion from
+the complete inventory must check it. An error of the host's authorizer is not
+isolated and still fails the discovery.
+
+`discover(context, source_id=...)` visits one source and raises that source's own
+error. Listing a source, describing or calling a tool, resolving a reference and
+running a workflow node use it, so work on one source does not contact the
+others. `discover_reference(tool_ref, context)` returns the current descriptor of
+one reference, or `None` when it is unknown or no longer permitted.
+
+If the section above cannot be built, the turn continues without it and the
+operator event `capability.map_unavailable` records the error type.
+
 ## Forgiving search
 
 - `SOURCE_ALIASES` maps older or common names (`scheduler`, `workflow-manager`,

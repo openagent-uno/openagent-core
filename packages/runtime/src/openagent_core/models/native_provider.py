@@ -53,6 +53,7 @@ from openagent_core.models.catalog import (
     DEFAULT_ZAI_BASE_URL,
     FRAMEWORK_API_BASED,
     FULL_SESSION_HISTORY_RUNS,
+    rolling_summary_needed,
     RUNTIME_SESSION_USER_ID,
     _iter_provider_entries,
     compute_cost,
@@ -1714,7 +1715,7 @@ class NativeProvider(ProviderResources, BaseModel):
             )
         agent_tools: list[Any] = [] if stateless else list(compatible_toolkits)
         from openagent_core.core.execution_profile import lean_local_event_active
-        summaries_enabled = not lean_local_event_active()
+        summaries_enabled = rolling_summary_needed(self._history_runs) and not lean_local_event_active()
         from openagent_core.core.execution_profile import strict_local_only_active
 
         agent = RuntimeAgent(
@@ -1739,8 +1740,8 @@ class NativeProvider(ProviderResources, BaseModel):
             # (src/core/compaction.py, vision §2) is what bounds the actual
             # token footprint when the context limit nears.
             num_history_runs=self._history_runs,
-            # The runtime also maintains a rolling summary of older turns in
-            # the same SqliteDb and injects it into context on each call.
+            # A host that replays only the last turns also gets a rolling
+            # summary of the older ones, kept in the same SqliteDb.
             enable_session_summaries=summaries_enabled and local_history,
             add_session_summary_to_context=summaries_enabled and local_history,
             # Agentic memory is disabled — OpenAgent uses the vault for
@@ -1875,8 +1876,8 @@ class NativeProvider(ProviderResources, BaseModel):
                 add_member_tools_to_context=True,
                 add_history_to_context=local_history,
                 num_history_runs=self._history_runs,
-                enable_session_summaries=local_history,
-                add_session_summary_to_context=local_history,
+                enable_session_summaries=local_history and rolling_summary_needed(self._history_runs),
+                add_session_summary_to_context=local_history and rolling_summary_needed(self._history_runs),
                 enable_agentic_memory=False,
                 tool_call_limit=_max_tool_calls_per_run(),
                 markdown=False,

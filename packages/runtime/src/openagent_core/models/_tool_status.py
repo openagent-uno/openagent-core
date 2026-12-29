@@ -79,6 +79,17 @@ def tool_exec_to_wire_json(
     return _json.dumps(payload)
 
 
+def is_tool_status(status: str) -> bool:
+    """Whether a live status is a tool frame rather than a line of prose."""
+    if not status.startswith("{"):
+        return False
+    try:
+        frame = _json.loads(status)
+    except ValueError:
+        return False
+    return isinstance(frame, dict) and bool(frame.get("tool_name"))
+
+
 def stored_tool_to_wire(stored: dict[str, Any]) -> dict[str, Any] | None:
     """Rehydration-path encoder: stored ``ToolExecution`` dict → wire dict.
 
@@ -136,4 +147,4 @@ def _default_execution_host(args: Any) -> dict[str, Any]:
     return {"kind": "unknown", "device_label": "Unspecified destination"}
 
 
-__all__ = ["emit_tool_status", "tool_exec_to_wire_json", "stored_tool_to_wire"]
+__all__ = ["emit_tool_status", "is_tool_status", "tool_exec_to_wire_json", "stored_tool_to_wire"]

@@ -102,7 +102,8 @@ The model broker's source listing and tool searches for that exact source
 then report `status: "temporarily_unavailable"` and zero tools. The model's
 capability map shows the same state. `CapabilityCatalog.discover()` returns
 only tool descriptors, so a pending source has no entry in inventories built
-from it. The pending registration issues no callable reference or schema. To a
+from it. A source that fails during that call is named in
+[`failed_sources`](capability-discovery.md#one-source-cannot-hide-the-others). The pending registration issues no callable reference or schema. To a
 caller without status visibility, exact discovery has the same result as an
 unknown source. Missing executables, TLS failures and authorization errors
 retain their operator diagnostics. An established session whose reconnect fails

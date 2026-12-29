@@ -30,8 +30,8 @@ additional `host.system` block. Registrations and authorization remain code
 boundaries: prompt text cannot grant a capability or elevate an MCP description.
 
 The provider cache contract separates a stable framework/module/host prefix from
-the current identity, audience, run, session, effective catalog and injected
-capability instructions. `split_prompt` is the common provider boundary. Runner
+the current identity, audience, session, effective catalog and injected
+capability instructions. The ids of the single run are not in the prompt. `split_prompt` is the common provider boundary. Runner
 caches must retain the effective execution context; a stable prefix checksum
 alone is not a runner key. Receipts contain IDs, revisions, provenance and hashes,
 never prompt text or credentials, and are exposed by `Agent.prompt_receipt` for

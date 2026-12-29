@@ -598,8 +598,10 @@ async def _list_scoped_tools_impl(
 
     from .ranking import rank_tools, rank_sources
     from openagent_core.capability_map import canonical_source
-    discovered = await catalog.discover(context)
+    discovered = await catalog.discover(context, source_id=source_ref)
     resolved_from = None
+    if source_ref is not None and not discovered:
+        discovered = await catalog.discover(context)
     if source_ref is not None and not any(tool.source_id == source_ref for tool in discovered):
         canonical = canonical_source(source_ref)
         if canonical != source_ref and any(tool.source_id == canonical for tool in discovered):
@@ -655,13 +657,13 @@ async def _list_scoped_tools_impl(
 
 async def _describe_scoped_tool_impl(pool: Any, tool_ref: str) -> dict[str, Any]:
     catalog, context = _authorized_catalog(pool)
-    tools = [tool for tool in await catalog.discover(context) if tool.tool_ref == tool_ref]
-    if len(tools) != 1:
+    tool = await catalog.discover_reference(tool_ref, context)
+    if tool is None:
         error = await catalog.reference_failure(tool_ref, context)
         if getattr(error, "status", None):
             return {"status": error.status}
         raise error
-    return _descriptor_wire(tools[0])
+    return _descriptor_wire(tool)
 
 
 def _list_tools_impl(pool: Any, server: str) -> list[dict[str, Any]]:
@@ -1262,9 +1264,15 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
                 and (source_ref, tool_name) not in presentation.named_tools):
             raise PermissionError("Named calls are not enabled for this destination")
         _require_server_allowed(source_ref)
-        discovered = await catalog.discover(context)
-        matches = [tool for tool in discovered
-                   if tool.source_id == source_ref and tool.name == tool_name]
+        def named(tools):
+            return [tool for tool in tools if tool.source_id == source_ref and tool.name == tool_name]
+
+        discovered = await catalog.discover(context, source_id=source_ref)
+        matches = named(discovered)
+        if not matches:
+            # A host may present its sources under another name.
+            discovered = await catalog.discover(context)
+            matches = named(discovered)
         if target_label is not None:
             matches = [tool for tool in matches if tool.target_label == target_label]
         if not matches:
@@ -1293,7 +1301,9 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
             runtime = current_runtime()
             wanted = set(pool.discovery_presentation.hot_tools)
             available = []
-            for descriptor in await catalog.discover(context):
+            sources = dict.fromkeys(source_id for source_id, _ in pool.discovery_presentation.hot_tools)
+            descriptors = await catalog.discover(context, source_id=next(iter(sources)) if len(sources) == 1 else None)
+            for descriptor in descriptors:
                 if (descriptor.source_id, descriptor.name) not in wanted:
                     continue
                 try:

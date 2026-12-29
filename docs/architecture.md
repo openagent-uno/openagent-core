@@ -157,6 +157,11 @@ caller, but its `text` is never persisted as a successful assistant reply.
 Hosts should use this public adapter for ordinary engine execution rather than
 copying its stream loop into product code.
 
+A child run that fails or is cancelled is never returned as an answer.
+`delegate_task` reports `status: "error"` with the public reason of the child, its
+partial text if any and its session. A Team leader, a workflow AI node and a
+scheduled task receive the same reason and record their own failure.
+
 ## Prompts and memory
 
 Every agent execution composes the mandatory framework, applicable module rules,

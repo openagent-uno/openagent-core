@@ -1226,7 +1226,8 @@ JSON request per line: `catalog`, `call` (with `principal`, and the optional
 providers keep running) and `cancel` with the `target` request ID. Each answer carries `ok` and either
 `result` or the host's `error` with its `code`. Requests run concurrently,
 and closing the input cancels all of them. The controller's guest channel
-sends `cancel` when a caller stops waiting, for example after revocation,
+sends `cancel` when a caller stops waiting, for example after revocation, and
+when no answer arrives within 120 seconds,
 and raises `GuestRejected` with the guest's error code. A Lima base can use
 the same server as its `oa-computer-stdio` launcher. A launcher that ignores
 `cancel` keeps running the request, as before.

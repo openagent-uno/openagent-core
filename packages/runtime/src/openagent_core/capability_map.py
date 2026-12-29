@@ -250,7 +250,9 @@ async def render_for_turn(runtime: Any, context: Any, *, overrides: Optional[Map
         return ""
     try:
         tools = await catalog.discover(context)
-    except Exception:  # noqa: BLE001 - the map is advisory; discovery stays authoritative
+    except Exception as error:  # noqa: BLE001 - the map is advisory; discovery stays authoritative
+        from .core.logging import elog
+        elog("capability.map_unavailable", level="warning", error_type=type(error).__name__)
         return ""
     wanted = list(hot_tools)
     ready = [tool for pair in wanted for tool in tools

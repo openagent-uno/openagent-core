@@ -1610,7 +1610,7 @@ async def t_summary_transcript_clamped_to_summariser_window(ctx: TestContext) ->
     finally:
         compaction._pick_summary_model = orig_pick
 
-    assert out == "Recap.", out
+    assert out.startswith("Recap.") and "from the middle of this conversation" in out, out
     assert len(summariser.generate_calls) == 1, "summariser called once"
     sent = summariser.generate_calls[0]["messages"][0]["content"]
     budget = int(1000 * compaction._summary_input_fraction())
@@ -1619,9 +1619,40 @@ async def t_summary_transcript_clamped_to_summariser_window(ctx: TestContext) ->
     # whole 40-turn transcript going out at ~4000 tokens against a 1000 window.
     assert sent_tokens < 1000, f"prompt still overflows the window: {sent_tokens}"
     assert sent_tokens <= budget * 2, f"prompt far past budget {budget}: {sent_tokens}"
-    # Oldest dropped, newest kept: the recap must describe where we ARE.
+    # The recap must describe where we ARE, and what was asked for at the start.
     assert "turn 39" in sent, "most recent turn must survive the clamp"
-    assert "turn 0" not in sent, "oldest turn should have been dropped"
+    assert "turn 0 " in sent, "the turn that opened the conversation must survive"
+    assert "turn 1 " not in sent, "the turns in between should have been dropped"
+
+
+@test("compaction", "a fold keeps the earlier recap, the only record of what came before")
+async def t_fold_keeps_the_previous_recap(ctx: TestContext) -> None:
+    from openagent_core.core import compaction
+
+    recap = {"content": "GOAL: migrate the archive. DECISION: keep the ids. " + "detail " * 200,
+             "metadata": {"compaction": True}}
+    runs = [recap] + [
+        {"content": "", "messages": [{"role": "user", "content": f"turn {i} " + ("lorem ipsum " * 60)}]}
+        for i in range(40)
+    ]
+    primary = _FakeModel(model="big/primary", max_context=1_000_000)
+    for ceiling, whole in ((4000, True), (700, False)):
+        summariser = _FakeModel(model="small/summariser", max_context=200_000, summary="Recap.")
+        agent = _FakeAgent(str(ctx.test_dir / "recap.db"), primary)
+        orig_pick = compaction._pick_summary_model
+        compaction._pick_summary_model = lambda a, *, fallback: summariser
+        os.environ[compaction._SUMMARY_MAX_INPUT_TOKENS_ENV] = str(ceiling)
+        try:
+            out = await compaction._summarize_runs(runs, primary, agent)
+        finally:
+            compaction._pick_summary_model = orig_pick
+            os.environ.pop(compaction._SUMMARY_MAX_INPUT_TOKENS_ENV, None)
+        sent = summariser.generate_calls[0]["messages"][0]["content"]
+        assert "GOAL: migrate the archive. DECISION: keep the ids." in sent, sent[:400]
+        assert (recap["content"].strip() in sent) is whole
+        assert "turn 39" in sent and "turn 0 " not in sent
+        assert compaction._estimate_text_tokens(sent, "small/summariser") < ceiling + 300
+        assert "were too long to be summarised here" in out, out
 
 
 @test("compaction", "no clamp when the transcript already fits the summariser")
@@ -1679,14 +1710,14 @@ async def t_summary_transcript_absolute_ceiling(ctx: TestContext) -> None:
         compaction._pick_summary_model = orig_pick
         os.environ.pop(compaction._SUMMARY_MAX_INPUT_TOKENS_ENV, None)
 
-    assert out == "Recap."
+    assert out.startswith("Recap.")
     sent = summariser.generate_calls[0]["messages"][0]["content"]
     sent_tokens = compaction._estimate_text_tokens(
         sent, "local:claude-sonnet-4-6")
     # Wrapper prose adds a small amount beyond the transcript ceiling.
     assert sent_tokens < 2300, sent_tokens
     assert "[Turn 8]" in sent, "the newest run marker must survive"
-    assert "turn 0" not in sent, "oldest runs must yield first"
+    assert "turn 1 " not in sent, "older runs must yield first"
     assert "Earlier content from this turn" in sent, (
         "a single oversized newest run must be suffix-trimmed, not sent whole"
     )
@@ -1869,7 +1900,7 @@ async def t_summary_refits_after_too_long(ctx: TestContext) -> None:
         compaction._MEASURED_DENSITY.clear()
         compaction._MEASURED_DENSITY.update(orig_density)
 
-    assert out == "Recap.", f"the retry should have produced a recap, got {out!r}"
+    assert out.startswith("Recap."), f"the retry should have produced a recap, got {out!r}"
     assert len(summariser.generate_calls) == 2, (
         "expected exactly one re-cut retry, got "
         f"{len(summariser.generate_calls)} calls")

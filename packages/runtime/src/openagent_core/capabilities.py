@@ -135,6 +135,22 @@ class ToolInventoryEntry:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
+class DiscoveredTools(tuple):
+    """The tools of one discovery.
+
+    ``failed_sources`` names authorized sources that did not answer. Their tools
+    are missing from the listing; that is not evidence that they do not exist.
+    """
+
+    failed_sources: tuple[str, ...] = ()
+
+
+# One slow source must not hold up a turn. Work addressed to a single source
+# keeps that source's own limit.
+_SOURCE_DISCOVERY_SECONDS = 15.0
+_CONCURRENT_DISCOVERIES = 8
+
+
 class CapabilitySource(Protocol):
     async def discover(self, context: ExecutionContext) -> tuple[ToolDefinition, ...]: ...
 
@@ -472,29 +488,58 @@ class CapabilityCatalog:
         return reference
 
     async def discover(self, context: ExecutionContext, *, source_id: str | None = None) -> tuple[ToolDescriptor, ...]:
-        """Discover current tools, optionally limiting discovery to one host-selected source."""
+        """Discover current tools, optionally limiting discovery to one host-selected source.
+
+        A discovery across all sources returns what the others offer when one of
+        them fails or is too slow, and names it in ``failed_sources``. A
+        discovery of one source raises that source's own error.
+        """
         result: list[ToolDescriptor] = []
+        failed: list[str] = []
         from .responses import ResponsePolicy
         policy = ResponsePolicy.for_turn(context)
         context_fingerprint = None
+        authorized = []
         for registration in self._registrations_for_context(context):
             if source_id is not None and registration.source_id != source_id:
                 continue
             resource = ResourceRef("capability", context.tenant_id, registration.source_id)
-            if not await self.authorizer.authorize(context, "tool.discover", resource, audience=context.audience):
-                continue
+            if await self.authorizer.authorize(context, "tool.discover", resource, audience=context.audience):
+                authorized.append(registration)
+
+        async def visible(registration):
             definitions = tuple(await registration.source.discover(context))
+            shown = [definition for definition in definitions if tool_visible(definition.metadata, "model")
+                     and policy.permits_tool(definition.name, definition.metadata)]
+            if len({definition.name for definition in shown}) != len(shown):
+                raise ValueError("A source returned ambiguous duplicate tool names")
+            return definitions, shown
+
+        if source_id is not None:
+            inventories = [await visible(registration) for registration in authorized]
+        else:
+            limit = asyncio.Semaphore(_CONCURRENT_DISCOVERIES)
+
+            async def isolated(registration):
+                try:
+                    async with limit, asyncio.timeout(_SOURCE_DISCOVERY_SECONDS):
+                        return await visible(registration)
+                except Exception as error:  # noqa: BLE001 - one source cannot hide the others
+                    from .core.logging import elog
+                    elog("capability.discovery_failed", level="warning", source_id=registration.source_id,
+                         error_type=type(error).__name__)
+                    return None
+
+            inventories = await asyncio.gather(*(isolated(registration) for registration in authorized))
+        for registration, inventory in zip(authorized, inventories):
             if not self._available(registration, context):
                 continue
-            seen: set[str] = set()
-            for definition in definitions:
-                if (not tool_visible(definition.metadata, "model")
-                        or not policy.permits_tool(definition.name, definition.metadata)):
-                    continue
+            if inventory is None:
+                failed.append(registration.source_id)
+                continue
+            definitions, shown = inventory
+            for definition in shown:
                 definition = replace(definition, effects=definition.effects & (registration.trusted_effects.get(definition.name, frozenset()) if isinstance(registration.trusted_effects, Mapping) else registration.trusted_effects))
-                if definition.name in seen:
-                    raise ValueError("A source returned ambiguous duplicate tool names")
-                seen.add(definition.name)
                 reference = self._reference(registration, definition.name, definition, batch_size=len(definitions))
                 if isinstance(context, ExecutionContext):
                     if context_fingerprint is None:
@@ -508,7 +553,24 @@ class CapabilityCatalog:
                     if len(self._discovery_receipts) > 4096:
                         self._discovery_receipts.popitem(last=False)
                 result.append(self._descriptor(reference, registration, definition))
-        return tuple(result)
+        tools = DiscoveredTools(result)
+        tools.failed_sources = tuple(dict.fromkeys(failed))
+        return tools
+
+    def reference_source(self, tool_ref: str) -> str | None:
+        """The source a reference was issued for. It proves no current access."""
+        binding = self._refs.get(tool_ref) if isinstance(tool_ref, str) else None
+        return binding[0].source_id if binding is not None else None
+
+    async def discover_reference(self, tool_ref: str, context: ExecutionContext) -> ToolDescriptor | None:
+        """The current descriptor of one reference, asking only its own source."""
+        source_id = self.reference_source(tool_ref)
+        if source_id is None:
+            return None
+        for tool in await self.discover(context, source_id=source_id):
+            if tool.tool_ref == tool_ref:
+                return tool
+        return None
 
     @staticmethod
     def _descriptor(reference: str, registration: _Registration, definition: ToolDefinition) -> ToolDescriptor:
@@ -587,7 +649,7 @@ class CapabilityCatalog:
     async def resolve_tool_ref(self, source_id: str, name: str, context: ExecutionContext) -> str:
         """Resolve an exact logical pair against the current authorized catalog."""
         matches = [
-            tool.tool_ref for tool in await self.discover(context)
+            tool.tool_ref for tool in await self.discover(context, source_id=source_id)
             if tool.source_id == source_id and tool.name == name
         ]
         if len(matches) != 1:

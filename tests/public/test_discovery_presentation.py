@@ -311,9 +311,9 @@ class DiscoveryPresentationContract(unittest.IsolatedAsyncioTestCase):
 
         class OneSourceOnTwoTargets(CapabilityCatalog):
             # A host may present one logical source on several devices.
-            async def discover(self, context):
+            async def discover(self, context, *, source_id=None):
                 return tuple(replace(tool, source_id="screens") if tool.source_id.startswith("screens-")
-                             else tool for tool in await super().discover(context))
+                             else tool for tool in await super().discover(context, source_id=source_id))
 
         self.catalog = OneSourceOnTwoTargets(self.policy)
         self.runtime = RecordingRuntime(self.catalog)

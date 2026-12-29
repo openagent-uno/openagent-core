@@ -305,10 +305,9 @@ def _make_dispatch(*, pool, token, dry_run, allowed_tools, max_tool_calls, state
             if not isinstance(reference, str) or not reference:
                 raise ValueError("PTC requires the exact opaque tool_ref returned by discovery")
             with execution_scope(runtime, context, run_id), execution_origin_scope(origin), ingress_identity_scope(ingress), dry_run_scope(dry_run):
-                descriptors = [tool for tool in await runtime.capabilities.discover(context) if tool.tool_ref == reference]
-                if len(descriptors) != 1:
+                descriptor = await runtime.capabilities.discover_reference(reference, context)
+                if descriptor is None:
                     raise LookupError("Unknown or revoked tool reference")
-                descriptor = descriptors[0]
                 if allowed is not None and not ({reference, descriptor.name, descriptor.source_id + "/" + descriptor.name} & allowed):
                     raise PermissionError("Tool is outside ptc.allowed_tools")
                 result = await _call_scoped_tool_impl(pool, reference, _decode_tool_args(req.get("args")))

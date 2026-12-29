@@ -52,6 +52,14 @@ class AsyncContextReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fresh["turns"], 51)
         self.assertGreater(fresh["used_tokens"], result["used_tokens"])
 
+    async def test_a_stored_summary_counts_only_when_the_model_receives_it(self):
+        def keys():
+            report = context_report.build_context_report(self.agent, "session")
+            return [section["key"] for section in report["sections"]]
+        self.assertNotIn("summary", keys())
+        self.agent.model = SimpleNamespace(_history_runs=20)
+        self.assertIn("summary", keys())
+
     async def test_runtime_execution_context_reaches_the_worker(self):
         seen = []
         host_thread = threading.get_ident()

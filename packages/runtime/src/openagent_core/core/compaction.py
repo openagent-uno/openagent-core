@@ -295,8 +295,10 @@ def _keep_runs() -> int:
 # turns at 0.9–1.2M input tokens. Eliding stale tool output from history bounds
 # that footprint WITHOUT touching the turn that fetched it (it already reasoned
 # over the full result) and WITHOUT touching the most recent run (its tool
-# output is still live context). 0 (default) = OFF, byte-identical to before.
+# output is still live context). 0 = OFF, byte-identical to before. Unset, it
+# applies only to a history that is over budget (see ``_history_ceiling``).
 _DEFAULT_HISTORY_TOOL_RESULT_CHARS = 0
+_OVER_BUDGET_TOOL_RESULT_CHARS = 4000
 
 
 def _history_tool_result_chars() -> int:
@@ -497,6 +499,63 @@ def _extract_run_text(run: dict[str, Any]) -> str:
     return "\n".join(chunks)
 
 
+# What a model is charged for one screenshot, whatever its vendor's formula.
+_IMAGE_TOKENS = 1500
+
+
+def replayed_tokens(runs: list[dict[str, Any]], model_id: str | None) -> int:
+    """Estimate what the next call re-sends for *runs*.
+
+    ``_extract_run_text`` is what the summariser reads: it shortens tool results
+    and leaves out tool arguments and images. The model gets all of them.
+    """
+    from openagent_core.models.providers.tool_previews import MOST_PREVIEWS, is_tool_preview
+
+    total = images = 0
+    previews: list[int] = []
+    for run in runs:
+        parts: list[str] = []
+        for message in run.get("messages") or []:
+            if (not isinstance(message, dict) or message.get("from_history") is True
+                    or str(message.get("role") or "").lower() == "system"):
+                continue
+            content = message.get("content")
+            if isinstance(content, list):
+                images += sum(isinstance(part, dict) and "image" in str(part.get("type")) for part in content)
+                content = "\n".join(str(part.get("text") or "") if isinstance(part, dict) else str(part)
+                                    for part in content)
+            if content:
+                parts.append(str(content))
+            if message.get("tool_calls"):
+                parts.append(json.dumps(message["tool_calls"], ensure_ascii=False, default=str))
+            attached = len(message.get("images") or ())
+            if is_tool_preview(message.get("role"), message.get("content")):
+                previews.append(attached)
+            else:
+                images += attached
+        total += _estimate_text_tokens("\n".join(parts) or _extract_run_text(run), model_id)
+    return total + _IMAGE_TOKENS * (images + sum(previews[-MOST_PREVIEWS:]))
+
+
+def _history_budget(model: Any) -> int:
+    """Compact on whichever bites first: the model's context window (so we never
+    overflow) or the cost ceiling (so a 1M-window model can't quietly carry
+    786k tokens of history into every step of every turn)."""
+    return min(int(_resolve_max_context(model) * _threshold()), _cost_ceiling())
+
+
+def _history_ceiling(runs: list[dict[str, Any]], model: Any) -> int:
+    """The tool-result ceiling for *runs*: the operator's, else one only when needed.
+
+    Folding never touches the latest runs. When those alone are over budget,
+    every following turn would fold again and still not fit.
+    """
+    if runtime_environment().get("OPENAGENT_COMPACTION_HISTORY_TOOL_RESULT_CHARS", "").strip():
+        return _history_tool_result_chars()
+    over = replayed_tokens(runs, _resolve_model_id(model)) > _history_budget(model)
+    return _OVER_BUDGET_TOOL_RESULT_CHARS if over else 0
+
+
 # ── Skills that the summariser is about to make invisible ────────────────────
 #
 # A ``skill_view`` result is instructions: while it sits verbatim in history the
@@ -592,17 +651,18 @@ def _elide_tool_content(content: Any, tool_name: Any, cap: int) -> tuple[Any, in
 
 
 def _trim_kept_tool_results(
-    kept: list[dict[str, Any]],
+    kept: list[dict[str, Any]], cap: int | None = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Elide oversized tool-result messages from the KEPT runs — every one the
     compaction preserves verbatim EXCEPT the most recent (whose tool output is
     still live context). Returns ``(new_kept, results_elided, chars_elided)``.
-    No-op (returns the input) when the knob is 0 or there is ≤1 kept run.
+    *cap* defaults to the operator's knob.
+    No-op (returns the input) when it is 0 or there is ≤1 kept run.
 
     Data-safety: the turn that produced each result already reasoned over it in
     full; only the copy retained for FUTURE turns is shrunk, and to a pointer
     that says how to re-fetch — never a silent tail-drop."""
-    cap = _history_tool_result_chars()
+    cap = _history_tool_result_chars() if cap is None else cap
     if cap <= 0 or len(kept) <= 1:
         return kept, 0, 0
     out: list[dict[str, Any]] = []
@@ -840,6 +900,29 @@ def _save_runs(db_path: str, session_id: str, runs: list[dict[str, Any]], *,
         conn.close()
 
 
+def _runs_digest(runs: list[dict[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps(runs, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+async def _save_drained(db_path: str, session_id: str, runs: list[dict[str, Any]], **privacy: Any) -> bool:
+    cancelled = threading.Event()
+    save = asyncio.create_task(asyncio.to_thread(
+        _save_runs, db_path, session_id, runs, cancelled=cancelled, **privacy))
+    try:
+        return await asyncio.shield(save)
+    except asyncio.CancelledError:
+        # Drain the SQLite writer before releasing the session lock to the next
+        # interactive turn. A pending BEGIN can observe cancellation between polls.
+        cancelled.set()
+        while not save.done():
+            try:
+                await asyncio.shield(save)
+            except asyncio.CancelledError:
+                continue
+        save.result()
+        raise
+
+
 # ── Public surface ────────────────────────────────────────────────────
 
 
@@ -854,8 +937,7 @@ def should_compact(session_id: str | None, model: Any, *, agent: Any) -> bool:
     Behaviour:
 
     * Returns ``False`` when the feature flag is off, no session id is
-      set, no DB is configured, or the row has fewer runs than the
-      keep-window (nothing to fold).
+      set, no DB is configured, or there is nothing to fold or shorten.
     * Returns ``True`` when ``cumulative_input_tokens / max_context >
       threshold``. ``cumulative_input_tokens`` is the sum of estimated
       tokens across every stored run, which is what the runtime will replay
@@ -877,20 +959,16 @@ def should_compact(session_id: str | None, model: Any, *, agent: Any) -> bool:
         return False
     keep = _keep_runs()
     runs = _load_runs(db_path, session_id)
-    if len(runs) <= keep:
+    if len(runs) < 2:
+        return False
+    if len(runs) <= keep and not _trim_kept_tool_results(runs, _history_ceiling(runs, model))[1]:
         return False
 
     model_id = _resolve_model_id(model)
-    cumulative = 0
-    for run in runs:
-        cumulative += _estimate_text_tokens(_extract_run_text(run), model_id)
-
-    # Compact on whichever bites first: the model's context window (so we never
-    # overflow) or the cost ceiling (so a 1M-window model can't quietly carry
-    # 786k tokens of history into every step of every turn).
+    cumulative = replayed_tokens(runs, model_id)
     max_context = _resolve_max_context(model)
     threshold = _threshold()
-    budget = min(int(max_context * threshold), _cost_ceiling())
+    budget = _history_budget(model)
     breached = cumulative > budget
     if breached:
         elog(
@@ -1030,6 +1108,49 @@ def _fit_transcript(
     return list(reversed(kept)), used, len(parts) - len(kept), trimmed_chars
 
 
+def _head_within_budget(part: str, model_id: str | None, budget: int) -> tuple[str, int, int]:
+    """Return the beginning of *part* that fits *budget*, as ``_tail_within_budget`` does for the end."""
+    cost = _estimate_text_tokens(part, model_id)
+    kept = len(part)
+    while kept > 0 and cost > budget:
+        kept = min(kept - 1, int(kept * budget / cost * 0.98)) if budget > 0 else 0
+        cost = _estimate_text_tokens(part[:kept], model_id)
+    return part[:kept], cost if kept else 0, len(part) - kept
+
+
+def _fit_fold(
+    parts: list[str], recap: bool, model_id: str | None, budget: int,
+) -> tuple[list[str], int, int, int]:
+    """Fit the span being folded, keeping how it began.
+
+    The first part is either the previous recap, which is all that is left of
+    everything before it, or the turn in which the user said what they wanted.
+    Neither can be recovered from the newer turns, so it takes its share of the
+    budget first: up to half for a recap, up to an eighth for a first turn. The
+    newest turns fill the rest. Returns what ``_fit_transcript`` returns.
+    """
+    kept, used, dropped, trimmed = _fit_transcript(parts, model_id, budget)
+    if not (dropped or trimmed) or len(parts) < 2:
+        return kept, used, dropped, trimmed
+    first, first_cost, first_trimmed = _head_within_budget(parts[0], model_id, budget // (2 if recap else 8))
+    if not first:
+        return kept, used, dropped, trimmed
+    kept, used, dropped, trimmed = _fit_transcript(parts[1:], model_id, budget - first_cost)
+    return [first, *kept], used + first_cost, dropped, trimmed + first_trimmed
+
+
+def _with_omission_notice(summary: str, omitted: int) -> str:
+    """Tell the future assistant that the recap does not cover everything."""
+    if not summary or not omitted:
+        return summary
+    return summary.rstrip() + (
+        f"\n\n[{omitted} turns from the middle of this conversation were too long to be "
+        "summarised here. If the user refers to something that this recap does not "
+        "mention, look it up in the stored conversation or ask, instead of assuming "
+        "that it did not happen.]"
+    )
+
+
 async def _generate_summary(
     summariser: Any,
     messages: list[dict[str, str]],
@@ -1100,15 +1221,21 @@ async def _summarize_runs(
     The transcript is bounded by the SUMMARISER's own context window, not the
     primary's: see ``_DEFAULT_SUMMARY_INPUT_FRACTION`` for why those are not
     the same number and what breaks when you assume they are. When the fold
-    doesn't fit we drop the OLDEST turns — the recent ones carry the state a
-    future assistant actually has to continue from — and say so in the log
-    rather than silently losing them.
+    doesn't fit we keep how it began (see ``_fit_fold``) and the newest turns,
+    which carry the state a future assistant has to continue from. What lies
+    between them is left out, in the log and in the recap itself.
     """
     transcript_parts: list[str] = []
+    starts_with_recap = False
     for idx, run in enumerate(runs, start=1):
         block = _extract_run_text(run).strip()
         if not block:
             continue
+        if not transcript_parts:
+            starts_with_recap = isinstance(run, dict) and bool((run.get("metadata") or {}).get("compaction"))
+            if starts_with_recap:
+                transcript_parts.append(f"[Recap of everything before these turns]\n{block}")
+                continue
         transcript_parts.append(f"[Turn {idx}]\n{block}")
     if not transcript_parts:
         # NON e' un riassuntore che fallisce: nei run da ripiegare non c'e'
@@ -1153,8 +1280,8 @@ async def _summarize_runs(
         int(summary_window * _summary_input_fraction()),
         _summary_max_input_tokens(),
     )
-    kept_parts, used, dropped, trimmed_chars = _fit_transcript(
-        transcript_parts, summary_model_id, input_budget)
+    kept_parts, used, dropped, trimmed_chars = _fit_fold(
+        transcript_parts, starts_with_recap, summary_model_id, input_budget)
     if dropped or trimmed_chars:
         # Not silent: a fold that lost its oldest turns is a real (if
         # acceptable) loss of context, and the operator should see it before
@@ -1179,7 +1306,9 @@ async def _summarize_runs(
         "rationale; files, paths, identifiers, and commands mentioned; what "
         "was done and its outcome; the current state; and any open or "
         "pending tasks. Be thorough but compact — drop tool-call mechanics "
-        "and verbatim rephrasing, keep the substance."
+        "and verbatim rephrasing, keep the substance. If the conversation "
+        "opens with an earlier recap, carry over everything in it that still "
+        "holds: nothing else records it."
     )
     def _wrap(body: str) -> str:
         return (
@@ -1215,8 +1344,8 @@ async def _summarize_runs(
                 int(window * _summary_input_fraction()),
                 _summary_max_input_tokens(),
             )
-            retry_parts, retry_used, retry_dropped, retry_trimmed_chars = _fit_transcript(
-                transcript_parts, summary_model_id, retry_budget)
+            retry_parts, retry_used, retry_dropped, retry_trimmed_chars = _fit_fold(
+                transcript_parts, starts_with_recap, summary_model_id, retry_budget)
             elog(
                 "runtime.compaction.transcript_refit",
                 level="warning",
@@ -1239,9 +1368,8 @@ async def _summarize_runs(
                           "content": _wrap("\n\n".join(retry_parts))}],
                         system_prompt=system_prompt,
                     )
-                    summary = (
-                        getattr(response, "content", "") or "").strip()
-                    return summary
+                    return _with_omission_notice(
+                        (getattr(response, "content", "") or "").strip(), retry_dropped)
                 except Exception as exc_refit:  # noqa: BLE001
                     exc = exc_refit
         # The primary summariser failed. Skipping compaction here is what lets
@@ -1297,7 +1425,7 @@ async def _summarize_runs(
             summary_model=summary_model_id,
             runs=len(runs),
         )
-    return summary
+    return _with_omission_notice(summary, dropped)
 
 
 def _is_router(model: Any) -> bool:
@@ -1806,6 +1934,13 @@ async def compact(
         if not (isinstance(r, dict) and (r.get("metadata") or {}).get("compaction"))
     ]
     if not real_old:
+        # Nothing to summarise, but the runs kept verbatim may not fit.
+        cap = _history_ceiling(runs, model)
+        trimmed, results_elided, chars_elided = _trim_kept_tool_results(runs, cap)
+        if results_elided and await _save_drained(
+                db_path, session_id, trimmed, privacy_source_digest=_runs_digest(runs)):
+            elog("runtime.compaction.history_tool_results_elided", session_id=session_id,
+                 results_elided=results_elided, chars_elided=chars_elided, cap=cap)
         elog(
             "runtime.compaction.skipped",
             session_id=session_id,
@@ -1825,9 +1960,7 @@ async def compact(
     # the fold frees (``tokens_before − tokens_after``). Same estimation
     # path ``should_compact`` used to decide we were over the threshold.
     model_id = _resolve_model_id(model)
-    tokens_before = sum(
-        _estimate_text_tokens(_extract_run_text(r), model_id) for r in old_runs
-    )
+    tokens_before = replayed_tokens(old_runs, model_id)
 
     # Announce the fold BEFORE the summariser round-trip. That call is a
     # full model generate() (a couple of seconds), so this ``running``
@@ -1847,7 +1980,7 @@ async def compact(
     runtime = current_runtime()
     privacy_writer = runtime.service(EngineContentPrivacyWriter) if runtime is not None else None
     folded_ids = tuple(str(run.get('run_id') or run.get('id')) for run in old_runs if isinstance(run,dict) and (run.get('run_id') or run.get('id')))
-    source_digest = hashlib.sha256(json.dumps(runs, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    source_digest = _runs_digest(runs)
     if privacy_writer is not None:
         await asyncio.to_thread(privacy_writer.validate_compaction, session_id, folded_ids)
     skills_folded = _skills_loaded_in(old_runs)
@@ -1894,30 +2027,16 @@ async def compact(
         },
         "created_at": int(time.time()),
     }
-    # Second-stage bound (opt-in): elide oversized tool results from the KEPT
-    # runs (all but the most recent) so a long tool-loop's accumulated output
-    # stops being re-sent on every following turn. No-op unless the operator
-    # sets OPENAGENT_COMPACTION_HISTORY_TOOL_RESULT_CHARS.
-    kept, results_elided, chars_elided = _trim_kept_tool_results(kept)
+    # Second-stage bound: elide oversized tool results from the KEPT runs (all
+    # but the most recent) so a long tool-loop's accumulated output stops being
+    # re-sent on every following turn.
+    cap = _history_ceiling([recap_run, *kept], model)
+    kept, results_elided, chars_elided = _trim_kept_tool_results(kept, cap)
     new_runs = [recap_run, *kept]
-    cancelled = threading.Event()
-    save = asyncio.create_task(asyncio.to_thread(
-        _save_runs, db_path, session_id, new_runs, privacy_folded_ids=folded_ids,
-        privacy_recap_id=recap_run["run_id"], privacy_source_digest=source_digest, cancelled=cancelled,
-    ))
-    try:
-        saved = await asyncio.shield(save)
-    except asyncio.CancelledError:
-        # Drain the SQLite writer before releasing the session lock to the next
-        # interactive turn. A pending BEGIN can observe cancellation between polls.
-        cancelled.set()
-        while not save.done():
-            try:
-                await asyncio.shield(save)
-            except asyncio.CancelledError:
-                continue
-        save.result()
-        raise
+    saved = await _save_drained(
+        db_path, session_id, new_runs, privacy_folded_ids=folded_ids,
+        privacy_recap_id=recap_run["run_id"], privacy_source_digest=source_digest,
+    )
     if not saved:
         elog(
             "runtime.compaction.skipped",
@@ -1954,7 +2073,7 @@ async def compact(
             session_id=session_id,
             results_elided=results_elided,
             chars_elided=chars_elided,
-            cap=_history_tool_result_chars(),
+            cap=cap,
         )
 
     elog(
