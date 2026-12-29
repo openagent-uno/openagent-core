@@ -66,7 +66,7 @@ def _fill_missing(run: Any, messages: list[Message]) -> None:
         if not text:
             return
         messages.append(Message(role="user", content=text))
-    if run.status != RunStatus.completed:
+    if run.status != RunStatus.completed or (run.metadata or {}).get("interrupted"):
         return
     # An assistant tool request is not a final answer. Preserve a final
     # answer stored only in content, but never echo earlier narration.
@@ -96,9 +96,15 @@ def model_runs(runs, admissions: dict[str, Admission] | None = None):
             _fill_missing(run, run.messages)
         interrupted = run.status in (RunStatus.error, RunStatus.cancelled) or (run.metadata or {}).get("interrupted")
         if interrupted:
-            from .interrupted import interrupted_history
+            from .interrupted import INTERRUPTED_NOTE, interrupted_history
 
             run.messages = interrupted_history(run.messages)
+            if run.messages and isinstance(run.messages[-1].content, str):
+                last = run.messages[-1].content
+                if last != INTERRUPTED_NOTE and not last.startswith("[Interrupted tool group."):
+                    run.messages.append(Message(role="assistant", content=(
+                        "[This reply was interrupted. Verify existing effects before continuing.]"
+                    )))
         if interrupted and run.tools:
             known = {m.tool_call_id for m in run.messages if m.role == "tool"}
             missing = sum(1 for tool in run.tools if not tool.tool_call_id or tool.tool_call_id not in known)

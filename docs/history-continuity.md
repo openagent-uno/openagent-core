@@ -56,3 +56,18 @@ can itself describe an error, and an absent result is never synthesized.
 The original requests and tool records remain unchanged. The strict prefix
 helper still stops before an incomplete group. Run
 `tests/public/test_partial_tool_history.py` for the provider-format cases.
+
+## Cancellation checkpoint
+
+The runner captures matched results and any streamed answer before assigning
+a cancellation diagnostic. It marks an interrupted turn separately from the
+legacy provider storage status. The next request receives a warning if an
+answer stopped midstream. Cooperative cancellation saves before yielding the
+terminal event, so a reader can stop at that event. A cancelled task drains the
+normal session writer, including its storage and media policy, and propagates
+the cancellation.
+
+`tests/public/test_provider_switch_after_stop.py` executes a local tool,
+switches models after a normal result, a provider exception, a cooperative
+stop or task cancellation, and checks the next provider payload after
+reopening SQLite. Both the individual and team runners use this test.
