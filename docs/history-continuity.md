@@ -1,0 +1,48 @@
+# Conversation order after a provider change
+
+A provider session is a mirror of the turn history. The SQLite runtime also
+records accepted requests separately. When opening a provider session in the
+active execution scope, the reader uses visible human inputs from that same
+tenant, authority, agent and session. The last 2,000 finished admissions can
+anchor request order and identify stopped turns. The reader excludes the
+current request and pre-accept cancellations. The index lives on the open
+session only and is never serialized into the provider envelope.
+
+Older recovery runs sometimes put copies of enriched requests ahead of the
+conversation. The reader matches these witnesses one occurrence at a time,
+before applying the requested history window. Only a marked recovery can be
+suppressed. Repeated direct turns remain distinct. An otherwise missing
+question in a mixed recovery can take its original admission position.
+Without that anchor the reader uses the recovery order and available times.
+Only known reminder and continuation framing is removed, with an exact check
+against the authored text when an admission is available. The read does not
+rewrite the source session, execute a tool or change an outcome.
+
+A stored final text can fill a missing answer after a tool result. It cannot
+turn an error into a successful answer. A stopped turn with recorded calls
+but no corresponding results carries an explicit warning to verify effects.
+The compactor uses the reconciled text while retaining the original source
+IDs and digest for its write guard. Transcript and fork operate on visible
+messages and preserve the selected message ID. A hidden or unresolved
+boundary fails closed.
+
+## Legacy event journal
+
+An inbound transport event is a witness of receipt, before authorization and
+dispatch. New witnesses carry that distinction. They do not prove admission.
+Canonical sessions never rebuild provider runs from transport text.
+
+Older sessions without an admission ledger may repair paired conversational
+gaps at a safe turn boundary. The reader respects the last verified recap,
+reserves matching question and answer pairs before matching by question,
+and places complete gaps between their neighbors. It may fill the missing
+answer of a completed turn with a matching question. Unpaired responses,
+new ingress witnesses and tool chatter cannot establish a turn. A bounded
+character budget and a compare-and-swap protect concurrent work. The
+original event sequence numbers remain attached to inserted groups.
+
+## Local checks
+
+Run `python -m pytest -q tests/public/test_history_continuity.py` from the
+repository root. These tests use disposable SQLite databases and inspect
+the provider request format without contacting a remote model.

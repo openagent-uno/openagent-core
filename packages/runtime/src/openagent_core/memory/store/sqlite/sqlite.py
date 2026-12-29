@@ -893,6 +893,15 @@ class SqliteDb(BaseDb):
         if row is not None:
             serialized['user_id'] = row[0]
 
+    def _read_session(self, driver, session_type, session_raw):
+        session = deserialize_session(session_type, session_raw)
+        if session is not None and self._runtime_session(session.session_id):
+            from openagent_core.memory.sessions.replay import admitted_turns
+            from openagent_core.runtime import current_execution_context
+
+            session._history_admissions = admitted_turns(driver, current_execution_context())
+        return session
+
     def get_session(
         self,
         session_id: str,
@@ -946,7 +955,7 @@ class SqliteDb(BaseDb):
                             session_raw = deserialize_session_json_fields(v2_raw)
                             if not deserialize:
                                 return session_raw
-                            return deserialize_session(session_type, session_raw)
+                            return self._read_session(driver, session_type, session_raw)
 
                 stmt = select(table).where(table.c.session_id == session_id)
 
@@ -979,7 +988,7 @@ class SqliteDb(BaseDb):
                 if not session_raw or not deserialize:
                     return session_raw
 
-            return deserialize_session(session_type, session_raw)
+                return self._read_session(driver, session_type, session_raw)
 
         except Exception as e:
             log_debug(f"Exception reading from sessions table: {e}")

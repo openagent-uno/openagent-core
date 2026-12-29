@@ -176,7 +176,7 @@ class TeamSession:
             return []
 
         if skip_statuses is None:
-            skip_statuses = [RunStatus.paused, RunStatus.cancelled, RunStatus.error]
+            skip_statuses = [RunStatus.paused]
 
         session_runs = self.runs
 
@@ -210,6 +210,10 @@ class TeamSession:
 
         # Filter by status
         session_runs = [run for run in session_runs if hasattr(run, "status") and run.status not in skip_statuses]  # type: ignore
+
+        from openagent_core.memory.sessions.replay import model_runs
+
+        session_runs = model_runs(session_runs, getattr(self, "_history_admissions", None))
 
         # Filter by last_n_runs before applying message limit
         if last_n_runs is not None:

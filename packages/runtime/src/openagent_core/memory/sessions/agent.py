@@ -211,6 +211,10 @@ class AgentSession:
         # Filter by status
         runs = [run for run in runs if hasattr(run, "status") and run.status not in skip_statuses]  # type: ignore
 
+        from openagent_core.memory.sessions.replay import model_runs
+
+        runs = model_runs(runs, getattr(self, "_history_admissions", None))
+
         # Filter by last_n_runs before applying message limit
         if last_n_runs is not None:
             if last_n_runs <= 0:

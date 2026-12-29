@@ -1851,7 +1851,13 @@ async def compact(
     if privacy_writer is not None:
         await asyncio.to_thread(privacy_writer.validate_compaction, session_id, folded_ids)
     skills_folded = _skills_loaded_in(old_runs)
-    summary = await _summarize_runs(old_runs, model, agent)
+    # Do not let prepended journal echoes become new facts in the recap.
+    # Preserve the physical source IDs and digest for the write/privacy guard.
+    from openagent_core.memory.history_view import conversation_view
+
+    tagged = [{**run, "_fold": i < len(old_runs)} for i, run in enumerate(runs)]
+    summary_source = [run for run in conversation_view(tagged) if run["_fold"]]
+    summary = await _summarize_runs(summary_source, model, agent)
     if summary:
         summary = _reinject_skill_notice(summary, skills_folded)
     if not summary:

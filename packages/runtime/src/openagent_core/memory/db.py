@@ -7439,6 +7439,7 @@ class MemoryDB:
                 status = str(run.get("status") or "").upper().rsplit(".", 1)[-1]
                 if status != "RUNNING":
                     continue
+                run["metadata"] = {**(run.get("metadata") or {}), "interrupted": True}
                 messages = run.get("messages")
                 if isinstance(messages, list) and messages:
                     run["status"] = "COMPLETED"
@@ -7529,20 +7530,10 @@ class MemoryDB:
         current_text: str | None = None,
         max_chars: int = 32_000,
     ) -> int:
-        """Restore conversational facts that vanished from ``sessions.runs``.
+        """Reconcile complete legacy journal turns at a safe turn boundary.
 
-        ``session_events`` is an append-only witness written before/during a
-        turn. If a broken compaction recap is later skipped as RUNNING, or a
-        stale runtime object overwrites the recap, completed user/assistant
-        facts can remain in the journal while disappearing from model history.
-        At a safe start-of-turn boundary, prepend one synthetic COMPLETED run
-        containing the missing conversational events. Tool chatter is omitted;
-        newest events are retained under a strict character budget.
-
-        Recovery markers carry ``journal_through_seq`` so the operation is
-        idempotent. A valid compaction marker uses its matching journal event as
-        the baseline: facts already represented by that recap are never
-        expanded back into verbatim history.
+        Canonical sessions use their admitted turns at read time. Legacy
+        ingress, error and tool events do not attest completed answers.
         """
         if not session_id:
             return 0
@@ -7550,6 +7541,15 @@ class MemoryDB:
         conn.row_factory = aiosqlite.Row
         try:
             await conn.execute(f"PRAGMA busy_timeout = {sqlite_busy_timeout_ms()}")
+            # Canonical sessions already have an authoritative ledger.
+            # Do not rewrite their provider mirror with unverified text.
+            if await conn.execute_fetchall(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_runs'"
+            ) and await conn.execute_fetchall(
+                "SELECT 1 FROM session_runs WHERE session_id=? "
+                "AND json_extract(metadata_json,'$.runtime_contract')=1 LIMIT 1", (session_id,)
+            ):
+                return 0
             row = await (
                 await conn.execute(
                     "SELECT runs FROM sessions WHERE session_id = ?",
@@ -7600,14 +7600,7 @@ class MemoryDB:
                 metadata = run.get("metadata")
                 if not isinstance(metadata, dict):
                     continue
-                if metadata.get("continuity_recovery"):
-                    try:
-                        baseline_seq = max(
-                            baseline_seq, int(metadata.get("journal_through_seq") or 0),
-                        )
-                    except (TypeError, ValueError):
-                        pass
-                if metadata.get("compaction") and run.get("run_id"):
+                if metadata.get("compaction") and run.get("run_id") and run.get("messages"):
                     compaction_run_ids.add(str(run["run_id"]))
             if compaction_run_ids:
                 matched_compaction = False
@@ -7668,121 +7661,12 @@ class MemoryDB:
             if unknown is not None:
                 return 0
 
-            represented_texts: set[str] = set()
-            for run in runs:
-                if not isinstance(run, dict):
-                    continue
-                has_user = False
-                has_assistant = False
-                for message in run.get("messages") or []:
-                    if not isinstance(message, dict):
-                        continue
-                    role = str(message.get("role") or "").lower()
-                    if role not in {"user", "assistant"}:
-                        continue
-                    if message.get("from_history") is True:
-                        continue
-                    text = self._stale_run_text(message.get("content"))
-                    if not text:
-                        continue
-                    represented_texts.add(text)
-                    has_user = has_user or role == "user"
-                    has_assistant = has_assistant or role == "assistant"
-                input_data = run.get("input")
-                if not has_user and isinstance(input_data, dict):
-                    text = self._stale_run_text(input_data.get("input_content"))
-                    if text:
-                        represented_texts.add(text)
-                if not has_assistant:
-                    text = self._stale_run_text(run.get("content"))
-                    if text:
-                        represented_texts.add(text)
-
-            current = (current_text or "").strip()
-            current_witness = current[:4000]
-            current_event_seq: int | None = None
-            if current_witness and events and events[-1]["type"] == "user/message":
-                latest_user_text = self._stale_run_text(
-                    events[-1]["data"].get("text"),
-                )
-                if latest_user_text and (
-                    latest_user_text == current_witness
-                    or current.endswith("\n" + latest_user_text)
-                    or (
-                        len(latest_user_text) == 4000
-                        and current.startswith(latest_user_text)
-                    )
-                ):
-                    current_event_seq = events[-1]["seq"]
-            missing: list[dict[str, Any]] = []
-            for event in events:
-                if event["seq"] <= baseline_seq:
-                    continue
-                event_type = event["type"]
-                if event_type not in {"user/message", "assistant/message"}:
-                    continue
-                text = self._stale_run_text(event["data"].get("text"))
-                if not text:
-                    continue
-                # The current user event is journalled before the model run and
-                # is expected not to exist in persisted history yet. Skip only
-                # the newest exact witness; a short current message such as
-                # "ok" must not suppress an older, longer fact containing it.
-                if event["seq"] == current_event_seq:
-                    continue
-                if text in represented_texts:
-                    continue
-                missing.append({**event, "text": text})
-
-            if not any(event["type"] == "user/message" for event in missing):
-                return 0
-
-            budget = max(1000, min(int(max_chars), 128_000))
-            selected_rev: list[dict[str, Any]] = []
-            used = 0
-            for event in reversed(missing):
-                size = len(event["text"])
-                if selected_rev and used + size > budget:
-                    break
-                selected_rev.append(event)
-                used += size
-            selected = list(reversed(selected_rev))
-            while selected and selected[0]["type"] != "user/message":
-                selected.pop(0)
-            if not selected or not any(
-                event["type"] == "user/message" for event in selected
-            ):
-                return 0
-
-            messages = [
-                {
-                    "role": "user" if event["type"] == "user/message" else "assistant",
-                    "content": event["text"],
-                }
-                for event in selected
-            ]
-            last_assistant = next(
-                (
-                    event["text"] for event in reversed(selected)
-                    if event["type"] == "assistant/message"
-                ),
-                None,
+            from .journal_recovery import repair_gaps
+            runs, recovered_count = repair_gaps(
+                session_id, runs, events, baseline_seq, current_text, max_chars,
             )
-            recovery_run = {
-                "run_id": f"journal-recovery-{uuid.uuid4()}",
-                "session_id": session_id,
-                "status": "COMPLETED",
-                "content": last_assistant,
-                "content_type": "str",
-                "messages": messages,
-                "metadata": {
-                    "continuity_recovery": True,
-                    "journal_from_seq": selected[0]["seq"],
-                    "journal_through_seq": selected[-1]["seq"],
-                    "events_recovered": len(selected),
-                },
-                "created_at": max(1, selected[0]["ts_ms"] // 1000),
-            }
+            if not recovered_count:
+                return 0
 
             # Old runtime envelopes can carry the complete framework prompt
             # and copied history inside every run's ``messages`` array.  They
@@ -7821,12 +7705,11 @@ class MemoryDB:
                     if len(direct_messages) != len(raw_messages)
                     else run
                 )
-            recovery_run["metadata"]["replayed_messages_removed"] = (
-                replayed_messages_removed
-            )
-            encoded = json.dumps(
-                [recovery_run, *cleaned_runs], ensure_ascii=False,
-            )
+            for run in cleaned_runs:
+                meta = run.get("metadata") or {}
+                if meta.get("journal_event_seqs"):
+                    meta.setdefault("replayed_messages_removed", replayed_messages_removed)
+            encoded = json.dumps(cleaned_runs, ensure_ascii=False)
             await conn.execute("BEGIN IMMEDIATE")
             updated = await conn.execute(
                 "UPDATE sessions SET runs = ?, updated_at = ? "
@@ -7851,7 +7734,7 @@ class MemoryDB:
                 session_id,
                 exc,
             )
-        return len(messages)
+        return recovered_count
 
     # ── Generic state flags ──
 

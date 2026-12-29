@@ -1,0 +1,106 @@
+"""Non-persistent model view of local provider sessions."""
+from __future__ import annotations
+
+from copy import copy
+from typing import Any
+
+from openagent_core.core._run_state.base import RunStatus
+from openagent_core.memory.history_view import Admission, conversation_view, text_part
+from openagent_core.models.providers.message import Message
+
+
+def admitted_turns(conn: Any, context: Any) -> dict[str, Admission]:
+    """Collect only visible authored text for the current admitted session.
+
+    No tool arguments, attachments, raw output or other sessions are read.
+    The index is attached only to a live, deserialized session and never
+    serialized back into its stored fields.
+    """
+    rows = conn.execute(
+        """SELECT r.id,r.ordinal,r.status,m.text
+           FROM session_runs r
+           JOIN sessions_v2 s ON s.id=r.session_id AND s.tenant_id=r.tenant_id
+           JOIN session_messages m ON m.run_id=r.id AND m.session_id=s.id AND m.tenant_id=s.tenant_id
+           WHERE r.session_id=? AND r.tenant_id=? AND r.agent_id=?
+             AND s.deleted_at_ms IS NULL AND s.visibility<>'quarantined'
+             AND json_extract(r.metadata_json,'$.runtime_contract')=1
+             AND json_extract(r.metadata_json,'$.execution_context.authority.authority')=?
+             AND r.status IN ('success','failed','cancelled','interrupted','timed_out')
+             AND r.status_raw<>'cancelled_before_accept' AND r.finished_at_ms IS NOT NULL
+             AND m.visibility='user_visible' AND m.role='user' AND m.ordinal=0
+           ORDER BY r.ordinal DESC LIMIT 2000""",
+        (context.session_id, context.tenant_id, context.agent_id, context.authority.authority),
+    ).fetchall()
+    return {rid: Admission(ordinal, text, status) for rid, ordinal, status, text in reversed(rows)
+            if isinstance(text, str)}
+
+
+def _row(run: Any) -> dict:
+    # Shallow references, not recursive serialization of the complete tool
+    # transcript (which can include media, traces and nested member runs).
+    return {
+        "_run": run, "run_id": run.run_id, "metadata": run.metadata,
+        "created_at": run.created_at, "content": run.content,
+        "input": {"input_content": getattr(run.input, "input_content", None)},
+        "messages": [
+            {"_source": m, "role": m.role, "content": m.content,
+             "from_history": m.from_history, "temporary": m.temporary}
+            for m in run.messages or ()
+        ],
+    }
+
+
+def _model_message(item: dict) -> Message:
+    source = item["_source"]
+    if source.content is item["content"]:
+        return source
+    return source.model_copy(update={"content": item["content"]})
+
+
+def _fill_missing(run: Any, messages: list[Message]) -> None:
+    direct = [m for m in messages if not m.from_history and not m.temporary]
+    if not any(m.role == "user" for m in direct):
+        if direct:
+            return
+        text = text_part(getattr(run.input, "input_content", None))
+        if not text:
+            return
+        messages.append(Message(role="user", content=text))
+    if run.status != RunStatus.completed:
+        return
+    # An assistant tool request is not a final answer. Preserve a final
+    # answer stored only in content, but never echo earlier narration.
+    if direct and direct[-1].role == "assistant" and not direct[-1].tool_calls:
+        return
+    if not isinstance(run.content, str) or not run.content.strip():
+        return
+    tail = run.content.strip()
+    if tail in {"Operation cancelled by user", f"Run {run.run_id} was cancelled"}:
+        return
+    for m in direct:
+        if m.role == "assistant" and isinstance(m.content, str) and tail.startswith(m.content.strip()):
+            tail = tail[len(m.content.strip()):].lstrip()
+    if tail:
+        messages.append(Message(role="assistant", content=tail))
+
+
+def model_runs(runs, admissions: dict[str, Admission] | None = None):
+    """Filter before any run-count window. Never mutate the persistence copy."""
+    result = []
+    for row in conversation_view([_row(r) for r in runs], admissions):
+        run = copy(row["_run"])
+        run.content = row["content"]
+        run.metadata = row.get("metadata")
+        run.messages = [_model_message(m) for m in row["messages"]]
+        if run.status in (RunStatus.completed, RunStatus.error, RunStatus.cancelled):
+            _fill_missing(run, run.messages)
+        if (run.metadata or {}).get("interrupted") and run.tools:
+            known = {m.tool_call_id for m in run.messages if m.role == "tool"}
+            missing = sum(1 for tool in run.tools if not tool.tool_call_id or tool.tool_call_id not in known)
+            if missing and any(m.role == "user" for m in run.messages):
+                run.messages.append(Message(role="assistant", content=(
+                    f"[Interrupted turn. {missing} recorded tool calls have no paired result in this history. "
+                    "Verify their effects before continuing. Do not repeat actions automatically.]"
+                )))
+        result.append(run)
+    return result

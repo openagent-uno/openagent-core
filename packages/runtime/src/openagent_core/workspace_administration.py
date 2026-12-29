@@ -455,7 +455,25 @@ class SessionInspection:
                            'messages': [{'role': 'assistant', 'content': row['text']}], 'tools': [],
                            'delivery': json.loads(row['raw_envelope_json'])['delivery']}
                           for row in deliveries]
-        ordered = list(reversed(legacy)) + additions + delivered_runs
+        from .memory.history_view import Admission, conversation_view, legacy_recovery
+
+        admissions = {}
+        for row in rows:
+            text = json.loads(row["input_json"]) if row["input_json"] else None
+            if isinstance(text, str):
+                admissions[row["id"]] = Admission(row["ordinal"], text, row["status"])
+        for rid in aliases:
+            canonical = admissions.get(f"run:{session_id}:{rid}")
+            if canonical:
+                admissions[rid] = admissions.pop(f"run:{session_id}:{rid}")
+        sources = {r["run_id"]: r["messages"] for r in legacy if legacy_recovery(r) and r.get("messages")}
+        ordered = conversation_view([*reversed(legacy), *additions], admissions) + delivered_runs
+        for run in ordered:
+            if legacy_recovery(run) and run.get("run_id") in sources:
+                # A mixed recovery can split into multiple turns. Retain the
+                # physical ordinals used to resolve fork IDs and attachments.
+                kept = {id(m) for m in run["messages"]}
+                run["messages"] = [m if id(m) in kept else None for m in sources[run["run_id"]]]
         ordinals = {row['id']:row['ordinal'] for row in rows}
         ordinals.update(aliases)
         ordered.sort(key=lambda run: (float(run.get('created_at') or 0), ordinals.get(str(run.get('run_id') or ''), -1)))
@@ -627,23 +645,30 @@ class SessionInspection:
                 (message_id, context.tenant_id, session_id))).fetchone()
             if boundary is None:
                 raise LookupError("Message unavailable")
+            # Pre-fix recovery runs were prepended. Only those sessions
+            # require a bounded look ahead to disambiguate their echoes.
+            old = await (await conn.execute(
+                "SELECT 1 FROM session_runs WHERE session_id=? AND tenant_id=? "
+                "AND json_extract(metadata_json,'$.continuity_recovery')=1 "
+                "AND json_type(metadata_json,'$.journal_event_seqs') IS NULL LIMIT 1",
+                (session_id, context.tenant_id))).fetchone()
             rows = await (await conn.execute(
-                "SELECT id,run_id,role,text,author_kind,author_handle_snapshot,author_display,created_at_ms,"
-                "json_type(raw_envelope_json,'$.role') IS NULL AS canonical_input "
-                "FROM session_messages WHERE tenant_id=? AND session_id=? AND sequence<=? "
-                "AND visibility='user_visible' AND status<>'streaming' AND role IN ('user','assistant') "
-                "AND json_extract(raw_envelope_json,'$.from_history') IS NOT 1 "
-                "ORDER BY sequence,id LIMIT 5001",
-                (context.tenant_id, session_id, boundary["sequence"]))).fetchall()
+                "SELECT m.id,m.run_id,m.role,m.text,m.author_kind,m.author_handle_snapshot,m.author_display,"
+                "m.created_at_ms,coalesce(r.created_at_ms,m.created_at_ms) AS run_time,"
+                "json_extract(r.metadata_json,'$.continuity_recovery')=1 AND "
+                "json_type(r.metadata_json,'$.journal_event_seqs') IS NULL AS legacy_recovery,"
+                "json_type(m.raw_envelope_json,'$.role') IS NULL AS canonical_input "
+                "FROM session_messages m LEFT JOIN session_runs r "
+                "ON r.id=m.run_id AND r.session_id=m.session_id AND r.tenant_id=m.tenant_id "
+                "WHERE m.tenant_id=? AND m.session_id=? AND (? OR m.sequence<=?) "
+                "AND m.visibility='user_visible' AND m.status<>'streaming' AND m.role IN ('user','assistant') "
+                "AND json_extract(m.raw_envelope_json,'$.from_history') IS NOT 1 "
+                "ORDER BY m.sequence,m.id LIMIT 5001",
+                (context.tenant_id, session_id, old is not None, boundary["sequence"]))).fetchall()
             if len(rows) > 5000 or sum(len(row["text"] or "") for row in rows) > 4_000_000:
                 raise ValueError("Conversation prefix is too large to fork")
-            # Exclude sibling rows with a tied legacy sequence beyond the
-            # selected boundary; no timestamp or text matching.
-            prefix = []
-            for row in rows:
-                prefix.append(row)
-                if row["id"] == message_id:
-                    break
+            from .memory.history_view import fork_prefix
+            prefix = fork_prefix(rows, message_id)
             await conn._execute(guard_unscoped_history_transaction, conn._conn, session_id, {
                 "runs": [{"run_id": rid} for rid in {row["run_id"] for row in prefix} if rid],
             })
