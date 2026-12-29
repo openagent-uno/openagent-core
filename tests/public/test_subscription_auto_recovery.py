@@ -45,8 +45,12 @@ async def test_local_account_model_rejection(tmp_path, monkeypatch, stream, mode
         transport = service.inference_client(account["id"], single_attempt=True)
 
         def driver(name):
-            return OpenAIChat(id=name, api_key=service.settings.api_key, max_retries=0,
-                              http_client=transport, base_url="http://subscription.internal/v1")
+            model = OpenAIChat(id=name, api_key=service.settings.api_key, max_retries=0,
+                               http_client=transport, base_url="http://subscription.internal/v1")
+            # Identical model names can be bound to independent accounts. Keep
+            # each case's cooldown local even when a test host shares a runtime.
+            model._openagent_health_scope = str(tmp_path)
+            return model
 
         async def run():
             model = driver("primary")
@@ -60,6 +64,8 @@ async def test_local_account_model_rejection(tmp_path, monkeypatch, stream, mode
         if mode in {"auto", "failed_event"}:
             assert await run() == "recovered"
             assert calls == ["primary", "backup"]
+            assert await run() == "recovered"
+            assert calls == ["primary", "backup", "backup"]
         else:
             with pytest.raises(ModelProviderError) as caught:
                 await run()
