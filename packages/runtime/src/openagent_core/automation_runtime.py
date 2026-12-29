@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Sequence
 
 from .contracts import AutomationRunCancellationStore, AutomationRunKind
+from .core.logging import elog
 from .core.scheduler import Scheduler
 
 
@@ -54,6 +55,28 @@ class AutomationRuntime:
                 self._domains=previous
                 await self.scheduler.set_enabled_domains(previous)
                 raise
+
+    async def settle_interrupted_runs(self):
+        """Close the runs that a previous process of this host left open.
+
+        Only the host knows that no other worker uses this scheduling store.
+        One that does, because it keeps a single process for each store, calls
+        this before it starts the automations. Open runs end as failed, and as
+        cancelled where a stop was pending. None is repeated: its effects are
+        uncertain. Event deliveries carry a lease and recover by themselves.
+        """
+        async with self._lock:
+            if self.running:
+                raise RuntimeError("Interrupted runs are settled before the automations start")
+            db=self.scheduler.db
+            await db.connect()
+            settled=0
+            for kind in ("task","workflow"):
+                count=await getattr(db,f"reap_orphan_{kind}_runs")()
+                if count:
+                    elog(f"{kind}.orphan_reaped",count=count)
+                settled+=count
+            return settled
 
     async def disable(self, domain):
         async with self._lock:

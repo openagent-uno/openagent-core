@@ -3105,6 +3105,18 @@ class MemoryDB:
                 )
             return True
 
+    async def skip_due_task_occurrence(
+        self, *, task_id: str, expected_next_run: float, next_run: float | None,
+    ) -> bool:
+        """Move one due task to its next occurrence without opening a run."""
+        async with self._isolated_write(lock_wait_ms=sqlite_busy_timeout_ms()) as conn:
+            cursor = await conn.execute(
+                "UPDATE scheduled_tasks SET next_run = ?, updated_at = ? "
+                "WHERE id = ? AND enabled = 1 AND next_run = ?",
+                (next_run, time.time(), task_id, expected_next_run),
+            )
+            return cursor.rowcount == 1
+
     # ── Task Runs (scheduled-task execution history) ──
     #
     # Mirrors the Workflow Runs API below: a row is opened ``running`` by
@@ -3537,6 +3549,31 @@ class MemoryDB:
                 )
         return run_id
 
+    @staticmethod
+    def _reservable(run_table: str) -> str:
+        # A stalled coroutine may lose its reservation before dispatch. Only
+        # a queued row can transfer to the new claimant; begin uses its claim CAS.
+        return (f"((run_id IS NULL AND claimed_at IS NULL) OR (id=run_id AND "
+                f"id IN (SELECT id FROM {run_table} WHERE status='queued') "
+                "AND (claimed_at IS NULL OR claimed_at < ?)))")
+
+    async def has_pending_automation(self, kind: str) -> bool:
+        """Whether anything waits in one automation queue, whoever may run it.
+
+        The scheduler asks before it has the host authorize every definition.
+        """
+        now = time.time()
+        if kind == "event":
+            query, values = ("SELECT 1 FROM event_deliveries WHERE claimed_at IS NULL "
+                             "AND finished_at IS NULL LIMIT 1"), ()
+        else:
+            table, runs = {"task": ("task_run_requests", "task_runs"),
+                           "workflow": ("workflow_run_requests", "workflow_runs")}[kind]
+            query = f"SELECT 1 FROM {table} WHERE {self._reservable(runs)} AND created_at <= ? LIMIT 1"
+            values = (now - 30.0, now)
+        async with self._scheduler_reader() as reader:
+            return bool(await reader.execute_fetchall(query, values))
+
     async def _claim_authorized_requests(self, table: str, definition_column: str, *, limit: int,
                                          definition_ids: tuple[str, ...] | None = None,
                                          reserve_runs: bool = False, only_id: str | None = None) -> list[dict]:
@@ -3554,11 +3591,7 @@ class MemoryDB:
         unclaimed = "claimed_at IS NULL"
         bindings = [now, *values]
         if reserve_runs:
-            # A stalled coroutine may lose its reservation before dispatch. Only
-            # a queued row can transfer to the new claimant; begin uses its claim CAS.
-            unclaimed = (f"((run_id IS NULL AND claimed_at IS NULL) OR (id=run_id AND "
-                         f"id IN (SELECT id FROM {run_table} WHERE status='queued') "
-                         "AND (claimed_at IS NULL OR claimed_at < ?)))")
+            unclaimed = self._reservable(run_table)
             bindings = [now - 30.0, *bindings]
         pending = f"SELECT id FROM {table} WHERE {unclaimed} AND created_at <= ?{clause}"
         async with self._scheduler_reader() as reader:

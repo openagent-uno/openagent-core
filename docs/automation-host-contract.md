@@ -61,6 +61,19 @@ workflow. A stopped queued occurrence cannot begin. A claim interrupted before
 dispatch can transfer under the existing compare-and-swap. Once execution starts,
 generic queue recovery cannot repeat effects with an unknown outcome.
 
+## Reporting a scheduled failure
+
+Nobody watches a scheduled firing. An execution service may implement
+`unattended_run_failed(kind, definition, run)`, where `kind` is
+`scheduled_task` or `workflow` and `run` is the failed projection. A workflow run
+also names the schedule block that fired as `entry_node_id`. The scheduler
+awaits it after the outcome is durable and no automatic retry is queued. It is
+called for the first failure of a streak: attempts of one retry chain count
+once, and a definition that keeps failing is not reported again until a run
+succeeds. Cancelled runs and manual workflow launches are not reported. The hook
+is optional. An exception it raises is logged and never changes the outcome.
+The host owns the recipient, wording and delivery.
+
 ## Durable cancellation on the scheduling store
 
 The scheduling store passed to `AutomationRuntime` implements the public
@@ -92,7 +105,24 @@ cancellation requests to the worker's projection store.
 
 ## Interrupted execution and projection limits
 
-On startup the scheduler recalculates the next occurrence of enabled tasks.
+On startup the scheduler recalculates the next occurrence of enabled tasks and
+workflow schedules. An occurrence that fell due less than an hour before is kept
+and fires once, late: a restart or an update at the wrong moment must not skip a
+daily task. Older ones are dropped with a `scheduler.slot_missed` log line, and
+no occurrence is replayed more than once.
+`OPENAGENT_SCHEDULER_MISSED_SLOT_GRACE_S` changes the limit; `0` drops them all.
+Occurrences that pass while a host keeps a domain switched off in a running
+process are a deliberate pause and are not made up.
+
+A recurring task does not run beside itself. When an occurrence falls due while
+the scheduler is still working on an earlier firing of the same task, it is passed
+over with a `scheduler.slot_skipped` log line and the task waits for its next
+time. Manual runs are not affected; workflows keep their own
+`max_concurrent_runs`.
+
+A cancelled run says why it ended. `Stopped by user` is stored only when a stop
+was requested; a host time limit or a shutdown is stored as interrupted.
+
 If a concurrent SQLite write leaves the runtime's shared reader on an older
 WAL snapshot, the task update retries on a dedicated writer using the
 configured SQLite timeout. The reader's transaction stays open and the
@@ -101,10 +131,13 @@ scheduler can complete startup once the update commits.
 `SqliteRuntimeStore.recover()` settles unfinished canonical runtime runs as
 `interrupted`, with external effects unknown and automatic retry forbidden.
 It does not reconcile the separate `task_runs` or `workflow_runs` projections.
-The current `AutomationRuntime` worker startup does not invoke the legacy orphan
-reapers either. A synthetic restart can therefore leave a projected task row
-`running` after its canonical run has become terminal. A dashboard's running
-badge, or a durable session remaining active, is not proof of a live execution.
+Starting `AutomationRuntime` does not reconcile them either, because it cannot
+know whether another worker owns an open row. A host that keeps a single process
+for each scheduling store calls `AutomationRuntime.settle_interrupted_runs()`
+once, before it starts the automations. Rows left open then end as `failed`, or
+`cancelled` where a stop was pending, and are never repeated. Without that call a
+restart can leave a projected row `running` after its canonical run has become
+terminal. A dashboard's running badge, or a durable session remaining active, is not proof of a live execution.
 
 The scheduler records terminal task status before returning, but its projection
 write is best effort: a failed write is logged as `task.run_finish_failed`.
@@ -137,4 +170,13 @@ was undone nor retry the occurrence merely to clear a stale projection.
 
 `automation_definitions` exposes graph validation, block specifications and timezone-aware schedule calculations/projection. `workflow_schedules.timezone` is an additive nullable column. Migration retains previous IDs and deadlines; synchronizing an unchanged cron and timezone retains the deadline. Changing the timezone recalculates the next occurrence using IANA/DST rules. Historical rows without a zone retain UTC behavior.
 
+`OPENAGENT_SCHEDULER_TZ` in the runtime environment names the host's default
+zone. The scheduled-task and workflow tools write it into each schedule they
+create without a zone; an explicit empty `timezone` means UTC. Changing the
+default never moves an existing schedule. A host with its own definition editor
+writes the zone itself: storage does not add one.
+
 Evidence: public webhook authentication 4 tests, event administration 5 tests including batch rollback, workflow timezone 3 tests including migration/reopen and DST. embedding-host's native HTTP test also runs a queued event, disabled task manually, workflow AI block, exact retry, cancellation, and a scheduled trigger authorized by a different actor through the real scheduler and NativeProvider with a deterministic authenticated local HTTP model endpoint. This does not assert commercial-provider or Kubernetes acceptance.
+
+The scheduler asks `authorized_definition_ids(kind)` only when something waits in
+that queue. An idle host is not asked about every enabled definition each tick.

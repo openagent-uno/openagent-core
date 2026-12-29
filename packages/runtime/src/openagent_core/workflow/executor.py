@@ -51,6 +51,7 @@ from typing import Any, Awaitable, Callable
 from openagent_core.configuration import sqlite_busy_timeout_s
 from openagent_core.memory.db import AutomationOutcomeWriteError, MemoryDB
 from openagent_core.workflow.blocks import BLOCK_CATALOG, get_block_spec
+from openagent_core.workflow.cancellation import cancellation_error
 from openagent_core.workflow.templating import (
     TemplateError,
     evaluate_expression,
@@ -322,11 +323,12 @@ class WorkflowExecutor:
                 # ``running``.
                 catalog_snapshot = await _runtime_capability_snapshot()
                 if catalog_snapshot is not None:
-                    inventory, callability = catalog_snapshot
+                    inventory, callability, errors = catalog_snapshot
                     validate_graph(
                         graph,
                         mcp_inventory=inventory,
                         mcp_callability=callability,
+                        mcp_errors=errors,
                     )
                 else:
                     pool = getattr(self.agent, "_mcp", None)
@@ -337,7 +339,8 @@ class WorkflowExecutor:
                         mcp_errors=mcp_errors_from_pool(pool),
                     )
                 await self._walk(graph, ctx, on_status, entry_node_id=entry_node_id)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
+                reason = await cancellation_error(self.db, "workflow", ctx.run_id, exc)
                 # Cancellation is a terminal workflow outcome.  The active
                 # node task is cancelled before its handler can replace the
                 # incremental ``running`` trace entry, so close every such
@@ -349,16 +352,16 @@ class WorkflowExecutor:
                     if entry.get("status") == "running":
                         entry["status"] = "cancelled"
                         entry["finished_at"] = finished_at
-                        entry["error"] = "Stopped by user"
+                        entry["error"] = reason
                         node_id = entry.get("node_id")
                         if node_id:
                             ctx.nodes[node_id] = {
                                 "output": None,
                                 "status": "cancelled",
-                                "error": "Stopped by user",
+                                "error": reason,
                             }
                 await self._finalize_run(
-                    ctx, status="cancelled", error="Stopped by user",
+                    ctx, status="cancelled", error=reason,
                 )
                 raise
             except WorkflowExecutionError as exc:
@@ -803,7 +806,7 @@ def _runtime_capability_binding() -> tuple[Any, Any] | None:
 
 
 async def _runtime_capability_snapshot(
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, bool]]] | None:
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, bool]], dict[str, str]] | None:
     """Build the workflow validator's view from the unified catalog."""
     binding = _runtime_capability_binding()
     if binding is None:
@@ -819,7 +822,8 @@ async def _runtime_capability_snapshot(
         source_id: {name: True for name in tools}
         for source_id, tools in inventory.items()
     }
-    return inventory, callability
+    errors = {source_id: "temporarily unavailable" for source_id in getattr(descriptors, "failed_sources", ())}
+    return inventory, callability, errors
 
 
 async def _h_trigger_manual(
@@ -887,7 +891,7 @@ async def _h_mcp_tool(
     runtime_binding = _runtime_capability_binding()
     if runtime_binding is not None:
         catalog, context = runtime_binding
-        descriptors = await catalog.discover(context)
+        descriptors = await catalog.discover(context, source_id=mcp_name)
         matches = [
             descriptor
             for descriptor in descriptors
@@ -977,6 +981,9 @@ async def _h_ai_prompt(
         # in token-by-token like any interactive session.
         stream=True,
     )
+    if result.failed:
+        # An empty text would let the next node act on work that was not done.
+        raise RuntimeError(result.error or f"Child session {result.session_id} ended without an answer")
     # ``child_session_id`` is lifted onto the trace entry by ``_run_node`` so
     # the run screen can deep-link a node to its full session.
     return {"text": result.text, "child_session_id": result.session_id}

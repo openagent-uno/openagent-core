@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 
 from openagent_core.memory.db import MemoryDB
+from openagent_core.workflow.cancel import flag_workflow_runs_cancelling
+from openagent_core.workflow.cancellation import INTERRUPTED, STOPPED_BY_USER, cancellation_error
 from openagent_core.workflow.executor import WorkflowExecutor
 
 
@@ -50,7 +52,25 @@ class WorkflowCancellationTraceTest(unittest.IsolatedAsyncioTestCase):
             pause = next(entry for entry in row["trace"] if entry["node_id"] == "pause")
             self.assertEqual("cancelled", pause["status"])
             self.assertIsNotNone(pause["finished_at"])
-            self.assertEqual("Stopped by user", pause["error"])
+            # Nobody asked for this stop: the host cancelled the run.
+            self.assertEqual(INTERRUPTED, pause["error"])
+            self.assertEqual(INTERRUPTED, row["error"])
+            await db.close()
+
+    async def test_only_a_requested_stop_is_attributed_to_the_user(self):
+        with tempfile.TemporaryDirectory() as root:
+            db = MemoryDB(str(Path(root) / "state.sqlite3"))
+            await db.connect()
+            workflow_id = await db.add_workflow(name="w", graph={"version": 1, "nodes": [], "edges": []})
+            run_id = await db.add_workflow_run(workflow_id=workflow_id, trigger="manual", inputs={})
+            silent = asyncio.CancelledError()
+            self.assertEqual(await cancellation_error(db, "workflow", run_id, silent), INTERRUPTED)
+            await flag_workflow_runs_cancelling(db._conn, workflow_id=workflow_id, run_id=run_id)
+            self.assertEqual(await cancellation_error(db, "workflow", run_id, silent), STOPPED_BY_USER)
+            self.assertEqual(
+                await cancellation_error(None, "workflow", None, asyncio.CancelledError(STOPPED_BY_USER)),
+                STOPPED_BY_USER,
+            )
             await db.close()
 
 

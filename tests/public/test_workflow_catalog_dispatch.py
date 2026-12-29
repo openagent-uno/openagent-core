@@ -60,7 +60,7 @@ class _Catalog:
         self.calls = []
         self.discoveries = 0
 
-    async def discover(self, context):
+    async def discover(self, context, *, source_id=None):
         self.discoveries += 1
         if not self.expose_tool:
             return ()

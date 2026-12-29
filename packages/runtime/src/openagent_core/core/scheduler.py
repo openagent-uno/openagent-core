@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from openagent_core.workflow.executor import WorkflowExecutor
 
 from openagent_core.core.logging import elog
+from openagent_core.workflow.cancellation import STOPPED_BY_USER, cancellation_error
 
 
 CHECK_INTERVAL = 30  # seconds between checking for due tasks
@@ -109,6 +110,10 @@ def _task_retry_delays() -> tuple[float, ...]:
     if not values or any(value < 0 for value in values):
         return _TASK_RETRY_DELAYS_DEFAULT
     return values[:8]
+
+
+# How far back a failure streak is looked up before it is reported again.
+_FAILURE_HISTORY = 20
 
 
 def _parse_task_retry_trigger(trigger: object) -> tuple[int, str | None]:
@@ -213,6 +218,11 @@ async def _announce_loop_turn_end(session_id: str, reason: str, error: str = "")
 # for the run list, so a chatty turn can't bloat the DB. The preview keeps the
 # END of the text (the run's conclusion), not its opening narration.
 _MAX_TASK_RUN_OUTPUT = RUN_PREVIEW_CHARS
+
+def _missed_slot_grace() -> int:
+    """How long after its time a slot missed by a restart still runs, in seconds."""
+    return max(0, _env_int("OPENAGENT_SCHEDULER_MISSED_SLOT_GRACE_S", 3600))
+
 
 _CHILD_FAILURE_STATUSES = {"ERROR", "FAILED"}
 _CHILD_CANCELLED_STATUSES = {"CANCELLED"}
@@ -338,6 +348,8 @@ class Scheduler:
         self._workflow_run_tasks: dict[str, asyncio.Task] = {}
         self._workflow_schedule_cursor = None
         self._scheduled_run_tasks: dict[str, asyncio.Task] = {}
+        # task id -> firings of that task this scheduler is working on now.
+        self._active_firings: dict[str, int] = {}
         # Number of event-delivery dispatch turns currently in flight. The
         # bound that stops a burst from jamming the pipeline: each drain tick
         # claims + dispatches at most ``(concurrency - in_flight)`` deliveries,
@@ -348,6 +360,9 @@ class Scheduler:
         # decremented in that task's ``finally`` — a crashing/cancelled turn
         # still frees its slot. Single-threaded asyncio: no lock needed.
         self._event_dispatch_in_flight: int = 0
+        # Domains switched off while this process was running. What fell due
+        # during a deliberate pause is not made up when they return.
+        self._paused_domains: set[str] = set()
         # Monotonic timestamp of the last periodic stale-orphan sweep. Set at
         # the top of ``_cancellation_loop`` so the first sweep fires one
         # interval AFTER boot (the startup reap already covers t=0), then gated
@@ -368,6 +383,7 @@ class Scheduler:
         if unknown:
             raise ValueError("Unknown automation domains: " + ", ".join(sorted(unknown)))
         had_workflows = "workflows" in self.enabled_domains
+        self._paused_domains |= self.enabled_domains - selected
         # A different domain may already be ticking. Do not expose a new
         # schedule to it while authorization and cursor updates await I/O.
         if self._task is not None and not self._task.done():
@@ -432,6 +448,17 @@ class Scheduler:
             bind_interactive(None)
         elog("scheduler.stop")
 
+    async def _run_firing(self, claim: dict, task: dict) -> None:
+        """Run one due occurrence that ``_dispatch_due`` has counted as active."""
+        try:
+            await self._run_requested_task(claim, task)
+        finally:
+            left = self._active_firings.get(task["id"], 0) - 1
+            if left > 0:
+                self._active_firings[task["id"]] = left
+            else:
+                self._active_firings.pop(task["id"], None)
+
     def _spawn_workflow(self, coro) -> asyncio.Task:
         """Dispatch ``coro`` as a tracked background task.
 
@@ -458,6 +485,16 @@ class Scheduler:
         if "scheduler" in selected - previous:
             tasks = await self.db.get_tasks(enabled_only=True)
         now = time.time()
+
+        def late(due) -> bool:
+            """A slot that fell due just before a restart fires once, late.
+
+            Its claim moves the cursor on from now, so older slots are not
+            replayed.
+            """
+            return (not self._paused_domains and isinstance(due, (int, float))
+                    and now - _missed_slot_grace() <= due < now)
+
         for task in tasks:
             if self.execution_service is None or not await self.execution_service.definition_authorized('task',task):
                 continue
@@ -466,8 +503,12 @@ class Scheduler:
                     if task.get("last_run"):
                         await self.db.update_task(task["id"], enabled=0, next_run=None)
                     continue
-                # A next_run already in the past is a slot that elapsed while
-                # we were down. Recalculating from `now` drops it on purpose —
+                if late(task.get("next_run")):
+                    elog("scheduler.slot_late", task=task["name"],
+                         late_seconds=round(now - float(task["next_run"])))
+                    continue
+                # An older next_run is a slot that elapsed while we were down
+                # for long. Recalculating from `now` drops it on purpose —
                 # firing every missed window would stampede — but dropping it
                 # SILENTLY is how a weekly task goes missing for a week with no
                 # trace. Say it once, here, so the gap is searchable.
@@ -514,6 +555,14 @@ class Scheduler:
                             sched["id"], enabled=False,
                         )
                     continue
+                missed_at = sched.get("next_run_at")
+                if late(missed_at):
+                    elog("scheduler.slot_late", schedule=sched["id"],
+                         late_seconds=round(now - float(missed_at)))
+                    continue
+                if isinstance(missed_at, (int, float)) and missed_at < now:
+                    elog("scheduler.slot_missed", level="warning", schedule=sched["id"],
+                         due=float(missed_at), late_seconds=round(now - float(missed_at)))
                 await self.db.update_schedule(
                     sched["id"], next_run_at=self._next_run(cron, now, sched.get("timezone")),
                 )
@@ -678,7 +727,7 @@ class Scheduler:
             return
         try:
             requests = await self.db.claim_pending_task_requests(
-                definition_ids=await self.execution_service.authorized_definition_ids("task") if self.execution_service else (),
+                definition_ids=await self._authorized_queue("task"),
                 limit=min(_CANCEL_SCAN_LIMIT, self._background_slots()), reserve_runs=True,
             )
         except Exception as e:  # noqa: BLE001
@@ -701,6 +750,19 @@ class Scheduler:
             self._spawn_workflow(
                 self._run_requested_task(req, task)
             )
+
+    async def _authorized_queue(self, kind: str) -> tuple[str, ...]:
+        """The definitions the host allows now, asked only when work is waiting.
+
+        This runs every couple of seconds. An empty queue must not cost the
+        host one decision for each enabled definition.
+        """
+        if self.execution_service is None:
+            return ()
+        waiting = getattr(self.db, "has_pending_automation", None)
+        if waiting is not None and not await waiting(kind):
+            return ()
+        return await self.execution_service.authorized_definition_ids(kind)
 
     async def _run_requested_task(self, request: dict, task: dict, *, propagate: bool = False):
         """Run one claimed request and continue a bounded retry chain safely.
@@ -739,9 +801,12 @@ class Scheduler:
             if propagate:
                 raise
             return
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             if reserved:
-                await self._record_task_finish(reserved, task, status="cancelled", error="Stopped by user")
+                await self._record_task_finish(
+                    reserved, task, status="cancelled",
+                    error=await cancellation_error(self.db, "scheduled_task", reserved, exc),
+                )
             raise
         except AutomationOutcomeWriteError:
             raise
@@ -767,7 +832,7 @@ class Scheduler:
             and row is not None
             and row.get("status") == "failed"
         ):
-            await self._maybe_schedule_task_retry(task, row)
+            await self._settle_failed_task(task, row)
         return result
 
     def _background_slots(self) -> int:
@@ -861,7 +926,7 @@ class Scheduler:
             return
         try:
             deliveries = await self.db.claim_pending_event_deliveries(
-                definition_ids=await self.execution_service.authorized_definition_ids("event") if self.execution_service else (),
+                definition_ids=await self._authorized_queue("event"),
                 limit=free,
             )
         except Exception as e:  # noqa: BLE001
@@ -966,7 +1031,7 @@ class Scheduler:
                     "scheduler.cancel_requested", kind=kind, run_id=run_id,
                     target=run.get("workflow_id") or run.get("task_id"),
                 )
-                task.cancel()
+                task.cancel(STOPPED_BY_USER)
             return
         # No live task owns this row — a stale flag (crash) or a run that
         # finished between the MCP write and now. Finalize directly so the
@@ -1375,6 +1440,13 @@ class Scheduler:
                 child_issue = await self._child_session_terminal_issue(
                     result.session_id,
                 )
+                if child_issue is None and result.failed:
+                    # The stored provider run can look complete, or be missing,
+                    # while the admitted run failed. The admitted run decides.
+                    child_issue = (
+                        "cancelled" if result.status == "cancelled" else "failed",
+                        result.error or f"Child session {result.session_id} ended without an answer",
+                    )
             else:
                 # Legacy (non-durable) scheduled turns bypass
                 # ``run_child_session``. Clear explicitly here as well: a
@@ -1426,7 +1498,7 @@ class Scheduler:
             # A storage failure cannot turn a successful external action into
             # an execution failure eligible for a fresh attempt.
             raise
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             # A stop request (or shutdown) cancelled this firing mid-turn.
             # Finalize the task_runs row as ``cancelled`` — not ``failed`` —
             # before re-raising so the dashboard shows it was stopped, not
@@ -1435,7 +1507,8 @@ class Scheduler:
             # the only place the cancelled firing gets recorded.
             elog("task.cancelled", name=task_name)
             await self._record_task_finish(
-                finish_run_id, task, status="cancelled", error="Stopped by user",
+                finish_run_id, task, status="cancelled",
+                error=await cancellation_error(self.db, "scheduled_task", finish_run_id, exc),
             )
             raise
         except Exception as e:
@@ -1630,9 +1703,10 @@ class Scheduler:
             return
         except AutomationOutcomeWriteError:
             raise
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             await self._record_task_finish(
-                run_id, task, status="cancelled", error="Stopped by user",
+                run_id, task, status="cancelled",
+                error=await cancellation_error(self.db, "scheduled_task", run_id, exc),
             )
             raise
         except Exception as exc:  # noqa: BLE001 — failure is finalized durably
@@ -1656,7 +1730,7 @@ class Scheduler:
                 error=(row or {}).get("error") or str(exc) or type(exc).__name__,
             )
             if row is not None and row.get("status") == "failed":
-                await self._maybe_schedule_task_retry(task, row)
+                await self._settle_failed_task(task, row)
             return
         row = await self.db.get_task_run(run_id) if self.db is not None else None
         if row is not None and row.get("status") == "running":
@@ -1667,7 +1741,44 @@ class Scheduler:
                 output="Completed by scheduled-task execution hook",
             )
         elif row is not None and row.get("status") == "failed":
-            await self._maybe_schedule_task_retry(task, row)
+            await self._settle_failed_task(task, row)
+
+    async def _settle_failed_task(self, task: dict, run: dict) -> None:
+        """Retry a failed unattended firing, or tell the host nobody will."""
+        if await self._maybe_schedule_task_retry(task, run) is not None:
+            return
+        _, root = _parse_task_retry_trigger(run.get("trigger"))
+        await self._report_unattended_failure(
+            "scheduled_task", await self.db.get_task(task["id"]), run,
+            await self.db.list_task_runs(task["id"], limit=_FAILURE_HISTORY), chain=root or run["id"],
+        )
+
+    async def _report_unattended_failure(
+        self, kind: str, definition: dict | None, run: dict | None, history: list[dict], *, chain: str,
+    ) -> None:
+        """Hand the host the first failure of a scheduled definition.
+
+        Nobody watches a scheduled firing, so its failure is otherwise visible
+        only to someone who opens the history. The hook is optional and called
+        once per streak: a definition that keeps failing does not repeat it
+        until a run has succeeded. Attempts of one retry chain count as one.
+        """
+        report = getattr(self.execution_service, "unattended_run_failed", None)
+        if report is None or definition is None or not run or run.get("status") != "failed":
+            return
+        for earlier in history:
+            if chain in (earlier["id"], _parse_task_retry_trigger(earlier.get("trigger"))[1]):
+                continue
+            if earlier["id"] == run["id"] or earlier.get("status") in {"running", "queued", "cancelling", "cancelled"}:
+                continue
+            if earlier.get("status") == "failed":
+                return
+            break
+        try:
+            await report(kind, definition, run)
+        except Exception as exc:  # noqa: BLE001 - the outcome is already durable
+            elog("scheduler.failure_report_failed", level="warning", kind=kind,
+                 name=definition.get("name"), run_id=run["id"], error=str(exc) or type(exc).__name__)
 
     async def _maybe_schedule_task_retry(self, task: dict, run: dict) -> str | None:
         """Queue a delayed retry for a transient, side-effect-free failure.
@@ -1768,6 +1879,16 @@ class Scheduler:
                 next_run = None if one_shot else self._next_run(
                     task["cron_expression"], now, self._task_tz(task),
                 )
+                if not one_shot and self._active_firings.get(task["id"]):
+                    # The previous firing is still working. A second copy would
+                    # repeat its effects and take a slot from other automations.
+                    if await self.db.skip_due_task_occurrence(
+                        task_id=task["id"], expected_next_run=task["next_run"], next_run=next_run,
+                    ):
+                        elog("scheduler.slot_skipped", level="warning", task=task["name"],
+                             task_id=task["id"], reason="previous_run_active")
+                        self._broadcast("scheduled_task", "updated", task["id"])
+                    continue
                 run_id = str(uuid.uuid4())
                 durable = _durable_child_sessions()
                 if task.get("target_session_id"):
@@ -1814,7 +1935,8 @@ class Scheduler:
                 continue
             claim = {"id": run_id, "run_id": run_id, "task_id": task["id"], "trigger": "schedule",
                      "claimed_at": now}
-            self._spawn_workflow(self._run_requested_task(claim, task))
+            self._active_firings[task["id"]] = self._active_firings.get(task["id"], 0) + 1
+            self._spawn_workflow(self._run_firing(claim, task))
 
         # Per-block schedules. Each due row fires its own
         # trigger-schedule node as the entry point; a workflow with
@@ -1863,7 +1985,7 @@ class Scheduler:
             requests = []
             limit = min(5, self._background_slots())
             if self.domain_enabled("workflows") and self.execution_service and limit:
-                definitions = await self.execution_service.authorized_definition_ids("workflow")
+                definitions = await self._authorized_queue("workflow")
                 schedule_policy = getattr(self.execution_service, "schedule_authorized", None)
                 if schedule_policy is not None:
                     pending = await self.db.pending_workflow_schedules(after=self._workflow_schedule_cursor)
@@ -1910,15 +2032,24 @@ class Scheduler:
         if not await self.db.begin_requested_workflow_run(request):
             return
         run_id = request["run_id"]
+        schedule = request.get("schedule")
+
+        async def report_failure():
+            if schedule is not None:
+                run = await self.db.get_workflow_run(run_id)
+                await self._report_unattended_failure(
+                    "workflow", await self.db.get_workflow(workflow["id"]),
+                    {**run, "entry_node_id": schedule["node_id"]} if run else None,
+                    await self.db.list_workflow_runs(workflow["id"], limit=_FAILURE_HISTORY), chain=run_id)
+
         try:
-            schedule = request.get("schedule")
             check = getattr(self.execution_service, "schedule_authorized", None)
             if schedule is not None and check is not None and not await check(workflow, schedule):
                 raise PermissionError("Workflow schedule is no longer authorized")
             host_key = request.get("host_request_id", request["id"])
             if "host_request_id" in request:
                 workflow = {**workflow, "_manual_request_id": host_key}
-            return await self._run_workflow(
+            result = await self._run_workflow(
                 workflow, trigger=request.get("trigger") or "api", inputs=request.get("inputs") or {},
                 request_id=host_key, queue_request_id=request["id"], run_id=run_id,
                 entry_node_id=schedule["node_id"] if schedule else None,
@@ -1935,7 +2066,10 @@ class Scheduler:
             raise
         except Exception as exc:
             await self.db.update_workflow_run(run_id, status="failed", error=str(exc), finished_at=time.time())
+            await report_failure()
             raise
+        await report_failure()
+        return result
 
     # ── Workflow helpers (Phase 2) ──
 
@@ -2137,7 +2271,7 @@ class Scheduler:
                 run_id=final.get("id"),
                 status=final.get("status"),
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             # A stop request (or shutdown) cancelled this run. The executor
             # catches only ``Exception``, so ``CancelledError`` unwinds it
             # with the row left ``running`` — finalize it to ``cancelled``
@@ -2148,7 +2282,7 @@ class Scheduler:
             try:
                 await self.db.update_workflow_run(
                     run_id, status="cancelled", finished_at=time.time(),
-                    error="Stopped by user",
+                    error=await cancellation_error(self.db, "workflow", run_id, exc),
                 )
                 self._broadcast("workflow", "updated", wf.get("id"))
             except Exception as e:  # noqa: BLE001

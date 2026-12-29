@@ -41,6 +41,29 @@ def iter_trigger_schedule_blocks(
             yield node
 
 
+def name_new_schedule_timezones(
+    graph: dict[str, Any], previous: dict[str, Any] | None, default: str | None,
+) -> None:
+    """Say in which zone each schedule of ``graph`` that names none is read.
+
+    A schedule that is not in ``previous`` gets the host's default. One that is
+    there keeps the zone it had, and none means UTC: it must go on firing at the
+    same instant. An empty ``timezone`` is an explicit choice of UTC.
+    """
+    before = {
+        node.get("id"): node["config"] for node in iter_trigger_schedule_blocks(previous)
+        if (node.get("config") or {}).get("cron_expression")
+    }
+    for node in iter_trigger_schedule_blocks(graph):
+        config = node.get("config") or {}
+        if "timezone" in config or not config.get("cron_expression"):
+            continue
+        known = before.get(node.get("id"))
+        timezone = default if known is None else known.get("timezone")
+        if timezone:
+            node["config"] = {**config, "timezone": timezone}
+
+
 async def sync_workflow_schedules(
     db: Any,
     workflow_id: str,

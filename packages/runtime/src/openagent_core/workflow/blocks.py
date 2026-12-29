@@ -109,6 +109,10 @@ BLOCK_CATALOG: dict[str, BlockSpec] = {
                 "string", required=True,
                 description="Standard 5-field cron or '@once:<epoch>' for one-shot.",
             ),
+            "timezone": _field(
+                "string", required=False,
+                description="IANA zone the cron is read in, e.g. 'Europe/Rome'. Empty means UTC.",
+            ),
         },
         target_handles=(),
         output_shape='{"triggered_at": ISO8601}',

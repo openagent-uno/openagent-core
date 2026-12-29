@@ -46,10 +46,12 @@ from openagent_core.workflow.examples import (
 )
 from openagent_core.workflow.schedule_sync import (
     iter_trigger_schedule_blocks,
+    name_new_schedule_timezones,
     trigger_types_from_graph,
 )
 from openagent_core.memory.db import SCHEMA_SQL, sqlite_busy_timeout_ms, sqlite_busy_timeout_s
 from openagent_core.memory.schedule import (
+    default_timezone_name,
     epoch_to_iso,
     next_run_for_expression,
     validate_schedule_expression,
@@ -246,22 +248,24 @@ async def _sync_workflow_schedules(
         node_id = node.get("id")
         cfg = node.get("config") or {}
         cron = cfg.get("cron_expression")
+        timezone = cfg.get("timezone") or None
         if not node_id or not cron:
             continue
         try:
-            validate_schedule_expression(cron)
-            nxt = next_run_for_expression(cron)
+            validate_schedule_expression(cron, timezone)
+            nxt = next_run_for_expression(cron, timezone=timezone)
         except ValueError:
             continue
         keep_node_ids.append(node_id)
         cursor = await conn.execute(
-            "SELECT id, cron_expression FROM workflow_schedules "
+            "SELECT id, cron_expression, timezone FROM workflow_schedules "
             "WHERE workflow_id = ? AND node_id = ?",
             (workflow_id, node_id),
         )
         existing = await cursor.fetchone()
         if existing is not None:
-            keep_next = existing["cron_expression"] == cron
+            keep_next = (existing["cron_expression"] == cron
+                         and (existing["timezone"] or None) == timezone)
             if keep_next:
                 await conn.execute(
                     "UPDATE workflow_schedules SET cron_expression = ?, "
@@ -271,20 +275,21 @@ async def _sync_workflow_schedules(
             else:
                 await conn.execute(
                     "UPDATE workflow_schedules SET cron_expression = ?, "
-                    "next_run_at = ?, updated_at = ? WHERE id = ?",
-                    (cron, nxt, now, existing["id"]),
+                    "timezone = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+                    (cron, timezone, nxt, now, existing["id"]),
                 )
         else:
             await conn.execute(
                 "INSERT INTO workflow_schedules "
-                "(id, workflow_id, node_id, cron_expression, next_run_at, "
+                "(id, workflow_id, node_id, cron_expression, timezone, next_run_at, "
                 " enabled, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
                 (
                     str(uuid.uuid4()),
                     workflow_id,
                     node_id,
                     cron,
+                    timezone,
                     nxt,
                     now,
                     now,
@@ -316,6 +321,8 @@ async def _save_graph(
     row, editing its cron updates the row, removing it prunes the row.
     """
     validate_graph(graph)
+    name_new_schedule_timezones(
+        graph, await _load_graph(conn, workflow_id), default_timezone_name())
     now = time.time()
     await conn.execute(
         "UPDATE workflow_tasks SET graph_json = ?, updated_at = ? WHERE id = ?",
@@ -394,7 +401,10 @@ async def create_workflow(
       row itself has no ``trigger_kind``.
     - ``trigger-schedule`` blocks with a ``cron_expression`` in their
       ``config`` automatically appear in ``workflow_schedules`` and
-      are fired by the main-process scheduler.
+      are fired by the main-process scheduler. ``timezone`` (IANA, e.g.
+      ``'Europe/Rome'``) in the same ``config`` says which clock the cron
+      is read on; omitted, a new schedule gets the host's default zone,
+      or UTC when the host names none.
     - ``max_concurrent_runs`` (optional, default ``None``) caps how many
       runs of THIS workflow can execute at the same time. ``None`` means
       unlimited — every run starts immediately. ``1`` fully serializes
@@ -455,6 +465,7 @@ async def create_workflow(
         _require_available_integrations(graph)
     except ValidationError as e:
         raise ValueError(f"graph validation failed: {e}") from e
+    name_new_schedule_timezones(graph, None, default_timezone_name())
 
     conn = await _get_conn()
     workflow_id = str(uuid.uuid4())
@@ -553,6 +564,7 @@ async def update_workflow(
             _require_available_integrations(new_graph)
         except ValidationError as e:
             raise ValueError(f"graph validation failed: {e}") from e
+        name_new_schedule_timezones(new_graph, current_graph, default_timezone_name())
         updates["graph_json"] = json.dumps(new_graph)
 
     if not updates:
