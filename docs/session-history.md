@@ -343,3 +343,22 @@ alive until release. Queued callers retain the same mutex during handoff,
 even if the first waiter is cancelled. Once the last reference is gone,
 the pool forgets the ID. Background compaction and event delivery therefore
 need no subsequent foreground turn to release an idle lock.
+
+## Interleaved history and activity
+
+In the SQLite operational reader, `transcript_after` returns optional
+presentation rows keyed by the ID of an authorized user or tool message.
+Append them immediately after that message. Keep the parent ID and ordinal
+for pagination, and use each supplemental ID for display identity only.
+These rows describe discovery, delegation and unfinished replies. They
+are never model input, executable tool requests or editable messages.
+A terminal turn without a saved answer can show its interrupted state even
+when no public prose survived. The reader omits private or ambiguous evidence,
+and checks a child session independently before exposing a link. If the
+journal exceeds the per-turn limits, the stored messages still stand.
+
+New native writes advance the history revision and update existing activity
+entries in the same transaction. On first open, a one-time repair catches
+up stale activity times for listed native sessions. It does not create feed
+entries for internal work, resurrect withdrawn entries or rewrite messages.
+See [history continuity](history-continuity.md) for the separate model view.

@@ -21,6 +21,7 @@ import base64
 from openagent_core.persistence import run_sync
 from openagent_core.content_privacy import PrivacyConflict,PrivacyFence
 from openagent_core.configuration import sqlite_busy_timeout_ms, sqlite_busy_timeout_s
+from openagent_core.memory.operational.repository import advance_session_history, repair_session_activity
 from openagent_core.memory.operational.search_repair import initialize_runtime_search_repair
 
 from .search import enqueue_source
@@ -157,6 +158,7 @@ class SqliteRuntimeStore:
                     END""")
                 legacy_continuation.initialize(db)
                 ensure_delegated_ancestry(db)
+                repair_session_activity(db)
                 initialize_runtime_search_repair(db)
         except BaseException:
             self._close()
@@ -377,6 +379,7 @@ class SqliteRuntimeStore:
             seq,ordinal,role,status,author_kind,principal,text if isinstance(text,str) else canonical_json(text),
             canonical_json({'author':json.loads(principal)}),1,now,now,now if status=='complete' else None,tool_call_id))
         db.execute('UPDATE sessions_v2 SET source_version=source_version+1,updated_at_ms=?,last_activity_at_ms=? WHERE id=?', (now,now,row['session_id']))
+        advance_session_history(db, row['session_id'], now)
         enqueue_source(db, 'message', message_id, now)
         enqueue_source(db, 'session', row['session_id'], now)
         # The existing typed tool resolver uses the newest visible message as
@@ -416,6 +419,8 @@ class SqliteRuntimeStore:
                 principal={'authority':context['authority']['authority'],'tenant_id':row['tenant_id'],
                            'subject_id':context['agent_id'],'kind':'agent'}
                 self._message(db,run_id,'assistant',output,canonical_json(principal),'agent',now)
+            else:
+                advance_session_history(db, row['session_id'], now)
             self._event(db,run_id,'run.'+status,{'status':status,'output':output})
             return self._record(db.execute('SELECT * FROM session_runs WHERE id=?',(run_id,)).fetchone())
 
@@ -533,6 +538,7 @@ class SqliteRuntimeStore:
             if anchor is not None:
                 db.execute("UPDATE session_messages SET text=?,status='complete',updated_at_ms=?,completed_at_ms=?,source_version=source_version+1 WHERE id=?",
                     (encoded if error is None else canonical_json(error),now,now,anchor['id']))
+                advance_session_history(db, row['session_id'], now)
                 enqueue_source(db,'message',anchor['id'],now)
             self._event(db,run_id,'tool.completed',payload)
             if _privacy_provenance is not None:
@@ -855,6 +861,7 @@ class SqliteRuntimeStore:
                 (identifier,context.tenant_id,context.session_id,sequence,delivery.key,author.key,delivery.text,
                  canonical_json(envelope),sent_at,now,sent_at))
             db.execute('UPDATE sessions_v2 SET source_version=source_version+1,updated_at_ms=?,last_activity_at_ms=? WHERE id=?', (now,now,context.session_id))
+            advance_session_history(db, context.session_id, now)
             enqueue_source(db,'message',identifier,now)
             enqueue_source(db,'session',context.session_id,now)
             if self._content_privacy_publication is not None and source_run_id is not None:
