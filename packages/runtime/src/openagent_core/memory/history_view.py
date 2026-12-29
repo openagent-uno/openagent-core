@@ -140,6 +140,11 @@ def _ordered(runs: list[dict], admissions: dict[str, Admission], witnesses: dict
     # A missing but admitted request can be the only genuine item in a
     # multi-message recovery. Assign each absent ordinal at most once.
     present = {r.get("run_id") for r in real}
+    # Admissions survive compaction. A newer journal echo of a retained
+    # turn must not resurrect an older matching question behind the recap.
+    recap = max((r.get("created_at") or 0 for r in real
+                 if (r.get("metadata") or {}).get("compaction")), default=0)
+    first_retained = min((a.ordinal for k, a in admissions.items() if k in present), default=0)
     gaps = defaultdict(deque)
     for rid, admission in admissions.items():
         if rid not in present:
@@ -168,7 +173,9 @@ def _ordered(runs: list[dict], admissions: dict[str, Admission], witnesses: dict
                 continue
             first = group[0]
             text = text_part(first.get("content"))
-            if first.get("role") == "user" and gaps.get(text):
+            recent_copy = (recap and stamp >= recap and copies.get(text) and gaps.get(text)
+                           and gaps[text][-1][1].ordinal < first_retained)
+            if first.get("role") == "user" and gaps.get(text) and not recent_copy:
                 _, anchor = gaps[text].popleft()
                 position = next((i for i, r in enumerate(real)
                                  if r.get("run_id") in admissions

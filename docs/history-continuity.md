@@ -104,3 +104,7 @@ joins up to 16 witnesses using the original paragraph separator and requires
 the entire joined text to match. It keeps existing answers, individual turns,
 unmatched repetitions and ambiguous fragments. It never splits a user message
 into several turns based on blank lines.
+
+When the same question occurs on both sides of a compaction, a recent journal
+witness matching a retained turn does not reopen a folded occurrence. The
+older admission remains available in the operational history.

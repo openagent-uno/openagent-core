@@ -89,3 +89,13 @@ def test_distinct_legacy_witness_and_explicit_repetition_survive():
            run("a","one"),run("b","one\n\ntwo")]
     index = {"a":Admission(0,"one","success"),"b":Admission(1,"one\n\ntwo","success")}
     assert sorted(questions(raw,index)) == sorted(["one","two","one\n\ntwo"])
+
+
+def test_recent_witness_does_not_revive_a_matching_question_inside_an_older_recap():
+    recap = {"metadata":{"compaction":True},"messages":[],"created_at":100}
+    raw = [recap, run("b","next"),run("c","again"),dict(run("w","again",seq=3),created_at=120)]
+    index = {"a":Admission(0,"again","success"), "b":Admission(1,"next","success"),
+             "c":Admission(2,"again","success")}
+    assert questions(raw,index)==["next","again"]
+    # Without a compaction witness an earlier occurrence really can be absent.
+    assert questions(raw[1:],index)==["again","next","again"]
