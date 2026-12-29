@@ -7,6 +7,7 @@ scoped content addresses, the attachment index, final answers and integrity
 checks. Index and file chunks use one transaction. No object storage or
 filesystem path is needed.
 
+Artifacts SQL 0.1.14 pairs with Core 1.2.0b28.
 Artifacts SQL 0.1.13 pairs with Core 1.2.0b27.
 Artifacts SQL 0.1.12 pairs with Core 1.2.0b26.
 Artifacts SQL 0.1.11 pairs with Core 1.2.0b25. Artifacts SQL 0.1.3 pairs with Core 1.2.0b17. Artifacts SQL 0.1.2 pairs with Core 1.2.0b7. The package keeps its own
