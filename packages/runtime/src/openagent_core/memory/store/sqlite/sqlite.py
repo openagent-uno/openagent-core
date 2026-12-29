@@ -908,7 +908,8 @@ class SqliteDb(BaseDb):
             from openagent_core.memory.operational.privacy_snapshots import withheld_replies
 
             context = current_execution_context()
-            session._history_admissions = admitted_turns(driver, context)
+            history = session.runs if session_type in (SessionType.AGENT, SessionType.TEAM) else None
+            session._history_admissions = admitted_turns(driver, context, runs=history)
             session._withheld_replies = withheld_replies(
                 driver, context.tenant_id, session.session_id,
                 [r.run_id for r in getattr(session, "runs", None) or () if getattr(r, "run_id", None)],

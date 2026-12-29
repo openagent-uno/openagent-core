@@ -65,6 +65,75 @@ async def seed(db, runs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("variant", [
+    "cancelled", "other-tenant", "no-authored-row", "managed", "withheld", "redacted",
+    "current", "completed", "old-recap", "child", "different-session", "envelope", "erased", "unmatched",
+])
+async def test_stopped_placeholder_uses_only_admitted_visible_text(tmp_path, variant):
+    path = tmp_path / "placeholder.sqlite"
+    db = MemoryDB(str(path))
+    await db.connect()
+    store = SqliteRuntimeStore(path)
+    runtime = Runtime(RuntimeSettings("agent", tmp_path), RuntimeServices(store, None, Policy()))
+    await runtime.start()
+    provider = SqliteDb(db_file=str(path), session_table="sessions")
+    try:
+        ctx = context("tenant")
+        await store.accept(RunRequest("stopped", "s", "key", "prior request"), ctx)
+        await store.transition("stopped", "running")
+        if variant == "withheld":
+            await store.append_event("stopped", "run.stream", {"privacy_redacted": True})
+        if variant != "current":
+            await store.transition("stopped", "success" if variant == "completed" else "cancelled")
+        stub = {"run_id": "stopped", "session_id": "s", "team_id": "t",
+                "status": "RUNNING", "created_at": 1_700_000_000, "content": "unverified output"}
+        if variant == "child":
+            stub["parent_run_id"] = "parent"
+        if variant == "different-session":
+            stub["session_id"] = "different"
+        if variant == "unmatched":
+            stub["run_id"] = "unrelated"
+        if variant == "envelope":
+            stub["input"] = {"input_content": "different input"}
+        if variant == "erased":
+            stub["metadata"] = {"privacy_redacted": True}
+        runs = [stub]
+        if variant == "old-recap":
+            runs.append(turn("recap", "older", "recap", metadata={"compaction": True}))
+        conn = await seed(db, runs)
+        if variant == "redacted":
+            await conn.execute("UPDATE session_messages SET raw_envelope_json=? WHERE run_id='stopped'",
+                               (json.dumps({"privacy_redacted": True}),))
+        elif variant == "no-authored-row":
+            await conn.execute("UPDATE session_messages SET legacy_inferred=1 WHERE run_id='stopped'")
+        elif variant == "managed":
+            await conn.execute("CREATE TABLE journal_privacy_nodes(artifact TEXT PRIMARY KEY, tenant TEXT, "
+                               "session TEXT, seq INTEGER, path TEXT)")
+            await conn.execute("INSERT INTO journal_privacy_nodes VALUES('a','tenant','s',2,'[]')")
+        await conn.commit()
+
+        caller = context("other") if variant == "other-tenant" else ctx
+        with execution_scope(runtime, caller, "next"):
+            for kind in (SessionType.TEAM, SessionType.AGENT):
+                session = provider.get_session("s", session_type=kind)
+                out = wire(session)
+                assert out == wire(session)
+                assert "unverified output" not in str(out)
+                if variant == "cancelled":
+                    assert [role for role, _ in out] == ["user", "assistant"]
+                    assert out[0][1] == "prior request"
+                    assert "Verify" in out[1][1]
+                else:
+                    assert "prior request" not in str(out)
+        stored = (await conn.execute_fetchall("SELECT runs FROM sessions WHERE session_id='s'"))[0][0]
+        assert json.loads(stored) == runs
+    finally:
+        provider.close()
+        await runtime.close()
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_real_shadow_store_and_provider_replay_do_not_rewrite_old_mixed_blocks(tmp_path):
     path = tmp_path / "session.sqlite"
     db = MemoryDB(str(path))

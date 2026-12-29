@@ -25,6 +25,11 @@ PARTIAL_TOOL_NOTE = (
     "Other effects are unknown. Verify them before repeating any action.]"
 )
 
+LOST_CHECKPOINT_NOTE = (
+    "[Interrupted turn. Tool history is unavailable and actions may have taken effect. "
+    "Verify the current state before continuing. Do not retry actions automatically.]"
+)
+
 
 def _call_id(call) -> str:
     value = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
