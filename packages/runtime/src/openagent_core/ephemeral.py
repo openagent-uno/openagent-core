@@ -153,6 +153,7 @@ class EphemeralTurnResult:
     confidence: float | None = None
     assessment: ResponseAssessment | None = None
     handoff_target: str | None = field(default=None, repr=False)
+    assessment_unavailable_reason: str | None = None
 
     @property
     def usage(self) -> dict[str, int]:
@@ -307,6 +308,10 @@ class AnthropicMessagesTurnProvider:
         return EphemeralProviderReply(message, usage=counts)
 
 
+class _TransientProviderError(EphemeralTurnError):
+    """Retryable during a read-only assessment only."""
+
+
 async def _request_json(endpoint, headers, body, on_quota):
     import httpx
 
@@ -320,6 +325,9 @@ async def _request_json(endpoint, headers, body, on_quota):
                 if quota:
                     on_quota(MappingProxyType(quota))
             if response.status_code != 200:
+                if (response.status_code in {408, 500, 502, 503, 504} and "retry-after" not in response.headers
+                        and response.headers.get("x-should-retry", "").lower() != "false"):
+                    raise _TransientProviderError("provider_request_failed")
                 raise EphemeralTurnError("provider_request_failed")
             encoded = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=65536):
@@ -357,6 +365,38 @@ def _prepare_calls(calls: list, definitions: dict[str, ToolDefinition], used_ids
         used_ids.add(ident)
         resolved.append((ident, name, arguments, original))
     return resolved
+
+
+def _assessment_failure(exc: Exception) -> tuple[str, bool]:
+    """Never include provider messages, account identifiers or transcript data in a failure."""
+    from .subscriptions.errors import SubscriptionError, UNAVAILABLE
+
+    if isinstance(exc, TimeoutError):
+        return "timeout", True
+    if isinstance(exc, (ConnectionError, _TransientProviderError)):
+        return "provider_error", True
+    if isinstance(exc, SubscriptionError):
+        return "provider_error", exc.code == UNAVAILABLE and not (exc.retry_after_s or exc.resets_at_ms)
+    if isinstance(exc, EphemeralTurnError) and exc.reason in {"incomplete_provider_response", "invalid_provider_message"}:
+        return "invalid_verdict", True
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid_verdict", True
+    try:
+        import httpx
+    except ImportError:
+        return "provider_error", False
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout", True
+    return "provider_error", isinstance(exc, httpx.NetworkError)
+
+
+def _missing_verdict(reply) -> bool:
+    if reply is None:
+        return True
+    if not isinstance(reply, Mapping) or reply.get("tool_calls"):
+        return False
+    content = reply.get("content")
+    return content is None or (isinstance(content, str) and not content.strip())
 
 
 class EphemeralToolTurn:
@@ -398,22 +438,39 @@ class EphemeralToolTurn:
             _private_io.reset(privacy)
 
     async def _assess(self, context, messages, result, instructions, timeout):
+        start = asyncio.get_running_loop().time()
         try:
             if instructions:
                 numbered = "\n".join(f"[L{i}] {line}" for i, line in enumerate(instructions.splitlines(), 1))
                 messages = [{"role": "system", "content": numbered}, *messages[1:]]
-            evidence = _encode({"transcript": messages, "candidate": result.text}, limit=192 * 1024)
+            evidence = canonical_json({"transcript": messages, "candidate": result.text})
+            if len(evidence.encode("utf-8")) > 192 * 1024:
+                return replace(result, assessment_unavailable_reason="evidence_too_large")
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            return replace(result, assessment_unavailable_reason="invalid_evidence")
+
+        # Reserve one third of the original review budget for a single tool-free retry.
+        for deadline in (start + timeout * 2 / 3, start + timeout):
+            if asyncio.get_running_loop().time() >= deadline:
+                return replace(result, assessment_unavailable_reason="timeout")
             review = [{"role": "system", "content": ASSESSMENT_INSTRUCTIONS},
                       {"role": "user", "content": evidence}]
-            async with asyncio.timeout(timeout):
-                verdict = await self.provider.reply(context, review, ())
-        except Exception:
-            # A completed answer is still useful for manual review.
-            return result
-        assessment = read_assessment(verdict, instructions=instructions)
-        counts = verdict.usage if isinstance(verdict, EphemeralProviderReply) else {}
-        totals = {key: value + counts[key] if key in counts else None for key, value in result.usage.items()}
-        return replace(result, assessment=assessment, confidence=assessment.confidence if assessment else None, **totals)
+            try:
+                async with asyncio.timeout_at(deadline):
+                    verdict = await self.provider.reply(context, review, ())
+            except Exception as exc:
+                reason, retryable = _assessment_failure(exc)
+                if not retryable:
+                    break
+                continue
+            counts = verdict.usage if isinstance(verdict, EphemeralProviderReply) else {}
+            totals = {key: value + counts[key] if key in counts else None for key, value in result.usage.items()}
+            result = replace(result, **totals)
+            assessment = read_assessment(verdict, instructions=instructions)
+            if assessment is not None:
+                return replace(result, assessment=assessment, confidence=assessment.confidence)
+            reason = "missing_verdict" if _missing_verdict(verdict) else "invalid_verdict"
+        return replace(result, assessment_unavailable_reason=reason)
 
     async def _run(self, request, context, outstanding, messages):
         messages.extend(json.loads(_encode([dict(message) for message in request.messages])))

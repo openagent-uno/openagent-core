@@ -12,7 +12,35 @@ for the turn. Never expose private system text through a citation.
 
 Only version 2 responses with all three findings qualify. Free-form reasons, duplicate fields and legacy score-only responses are invalid. The separate `read_confidence` helper still reads stored legacy scores. Never authorize operations based on the rating. The host must enforce its own permissions and delivery policy.
 
-Assessment has a separate timeout of up to 30 seconds, bounded by the configured turn timeout. An unavailable verdict, oversized review input or invalid score leaves the answer available for human review with `confidence=None`. Token counters include the review when reported. Core persists neither the transcript nor the verdict.
+Assessment has a separate budget of up to 30 seconds, bounded by the configured
+turn timeout. Core reserves one third of that budget for a possible second
+attempt. A timeout, temporary transport failure, or missing or malformed verdict
+permits a single retry using the same evidence and an empty tool catalog.
+The original generation, tool calls and peer operations run only once. Every
+valid verdict stands, including a veto. Cancellation propagates to the caller.
+Credential, access and quota errors, provider backoff requests and oversized
+evidence skip the retry.
+
+An unavailable verdict leaves the answer available for human review with
+`confidence=None` and `assessment=None`. Read `result.assessment_unavailable_reason`
+for the last failure. This field defaults to `None` on success and when no
+assessment was requested or a transfer ended the turn.
+
+| Code | Meaning |
+| --- | --- |
+| `timeout` | The provider timed out or the review budget expired. |
+| `provider_error` | A provider request failed. |
+| `missing_verdict` | The reviewer supplied no answer or blank content. |
+| `invalid_verdict` | The reply failed the assessment contract. |
+| `evidence_too_large` | The complete encoded review would exceed 192 KiB. |
+| `invalid_evidence` | Core could not encode the review. |
+
+Token counters include every returned review with reported usage, including
+malformed verdicts. The reason code carries no provider response, exception
+text or transcript. Core persists neither the transcript nor the verdict.
+The local tests in `tests/public/test_ephemeral_assessment_retry.py` exercise
+retry limits, usage, failure codes, privacy, cancellation and veto preservation
+using scripted providers.
 
 The main source checkout provides `openagent_core.ephemeral.EphemeralToolTurn` for a bounded operation whose conversation and effect receipts belong to the caller. Install `python -m pip install ".[ephemeral]"` from that checkout for the Chat Completions, native Anthropic Messages and streamable HTTP MCP adapters. The regular durable Runtime and tool-free StatelessInference remain independent entry points.
 
