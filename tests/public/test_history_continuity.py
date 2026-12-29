@@ -248,3 +248,72 @@ async def test_compactor_uses_real_turns_and_never_promotes_a_retained_echo(monk
     assert [r["run_id"] for r in seen] == ["1"]
     assert seen[0]["messages"][0]["content"] == "first"
     assert json.dumps(raw) == original
+
+
+@pytest.mark.asyncio
+async def test_protected_history_cannot_replay_or_rewrite_untracked_legacy_gaps(tmp_path):
+    from openagent_core.core.compaction import _load_runs
+    path = tmp_path / "private.sqlite"
+    db = MemoryDB(str(path))
+    await db.connect()
+    provider = SqliteDb(db_file=str(path), session_table="sessions")
+    try:
+        runs = [recovered(1, {"role": "user", "content": "question"},
+                          {"role": "assistant", "content": "untracked"}),
+                turn("r", "question", "current answer")]
+        conn = await seed(db, runs)
+        await db.append_session_event("s", "user/message", {"text": "old"})
+        await db.append_session_event("s", "assistant/message", {"text": "missing"})
+        await conn.execute("CREATE TABLE journal_privacy_nodes(artifact TEXT PRIMARY KEY, tenant TEXT, "
+                           "session TEXT, seq INTEGER, path TEXT)")
+        await conn.execute("INSERT INTO journal_privacy_nodes VALUES('a','tenant','s',2,'[]')")
+        await conn.commit()
+        assert await db.recover_session_from_journal("s") == 0
+        assert _load_runs(str(path), "s") == []
+        assert await db.list_session_runs("s") == runs[1:]
+        for kind in (SessionType.TEAM, SessionType.AGENT):
+            out = wire(provider.get_session("s", session_type=kind))
+            assert out == [("user", "question"), ("assistant", "current answer")]
+        assert json.loads((await conn.execute_fetchall("SELECT runs FROM sessions"))[0][0]) == runs
+    finally:
+        provider.close()
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mirror", [True, False])
+async def test_redacted_terminal_cannot_reappear_from_deltas_or_the_mirror(tmp_path, mirror):
+    path = tmp_path / "redacted.sqlite"
+    db = MemoryDB(str(path))
+    await db.connect()
+    store = SqliteRuntimeStore(path)
+    runtime = Runtime(RuntimeSettings("agent", tmp_path), RuntimeServices(store, None, Policy()))
+    await runtime.start()
+    try:
+        ctx = context("tenant")
+        await store.accept(RunRequest("r", "s", "key", "authored"), ctx)
+        await store.transition("r", "running")
+        await store.append_event("r", "run.stream", {"kind": "delta", "text": "withheld"})
+        await store.append_event("r", "run.stream", {"kind": "done", "text": "withheld"})
+        await store.append_event("r", "run.stream", {"privacy_redacted": True})
+        await store.transition("r", "success", output="withheld")
+        if mirror:
+            await seed(db, [recovered(1, {"role": "user", "content": "authored"},
+                                       {"role": "assistant", "content": "withheld"}),
+                            turn("r", "authored", "withheld")])
+            provider = SqliteDb(db_file=str(path), session_table="sessions")
+            try:
+                with execution_scope(runtime, ctx, "next"):
+                    for kind in (SessionType.TEAM, SessionType.AGENT):
+                        assert "withheld" not in str(wire(provider.get_session("s", session_type=kind)))
+            finally:
+                provider.close()
+        inspection = SessionInspection(db, Policy())
+        transcript = await inspection.transcript(ctx, "s")
+        live = await inspection.live_runs(ctx, "s")
+        assert [m["text"] for m in transcript["messages"]] == ["authored"]
+        assert live["runs"][0]["input"] == "authored"
+        assert "withheld" not in json.dumps([live, transcript])
+    finally:
+        await runtime.close()
+        await db.close()

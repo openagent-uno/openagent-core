@@ -759,6 +759,12 @@ def _load_runs(db_path: str, session_id: str) -> list[dict[str, Any]]:
                 runs = json.loads(runs)
         except (TypeError, ValueError):
             return []
+        from openagent_core.memory.operational.privacy_snapshots import managed_history, untracked_recovery
+
+        if isinstance(runs, list) and any(map(untracked_recovery, runs)) and managed_history(conn, session_id):
+            # A historical, untracked echo cannot be summarized into a
+            # protected recap, or dropped from the physical source list.
+            return []
         return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
     finally:
         conn.close()

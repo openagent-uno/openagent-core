@@ -217,3 +217,19 @@ The SQLite and PostgreSQL runtime stores commit opaque revision receipts before 
 Core rechecks the current vault binding, space, audience, authority and surviving revisions when publishing, replaying and returning a final answer. Forgetting a revision, including a derived revision, blocks historical run output and tool replay. A rolled-back forget leaves both the note and the authorized history accessible. Whole-session projections and search hits require every contributing document grant. Native model history checks individual earlier turns, omits inaccessible turns and can continue with independent messages in the same session. A model using a retained earlier turn inherits its receipts before receiving its text. SQL document profiles use this canonical conversation history on both storage adapters, including when the worker has a local workspace.
 
 The host must route readers through these Core services. Backups, database administrators, external recipients, arbitrary custom observers and model-provider retention have separate custody. The canonical run ledger retains the original payload behind the live authorization checks. A backup restore or binary downgrade must retain the vault mappings, run receipts, current revocations and a reader that enforces them before reopening access.
+
+### Interrupted session recovery
+
+Repairing a stale turn can create a second copy of generated text under a
+different JSON path. Both legacy repair writers therefore check for engine,
+journal and runtime provenance under the same SQLite write lock as the
+conditional update. A managed session keeps its original paths so an
+in-place erasure remains effective. Historical, untracked repair blocks stay
+out of provider and transcript reads for managed sessions. Compaction skips
+such mixed sources until they can be handled by a managed writer.
+
+A redaction marker can replace the entire terminal payload, including its
+event kind. Neither the live view nor the reopened transcript may infer that
+reply from earlier deltas. A new provider request also excludes runs with
+withheld output. This does not remove independent user messages from the
+transcript or rewrite stored history.

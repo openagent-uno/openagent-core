@@ -7377,6 +7377,10 @@ class MemoryDB:
                 return []
         if not isinstance(runs, list):
             return []
+        from .operational.privacy_snapshots import managed_history, untracked_recovery
+
+        if any(map(untracked_recovery, runs)) and await conn._execute(managed_history, conn._conn, session_id):
+            runs = [r for r in runs if not untracked_recovery(r)]
         return list(reversed(runs[-limit:]))
 
     @staticmethod
@@ -7478,6 +7482,14 @@ class MemoryDB:
                 return 0
             encoded = json.dumps(runs, ensure_ascii=False)
             await conn.execute("BEGIN IMMEDIATE")
+            # A selective erasure tracks exact paths. Never copy a protected
+            # field to a new path, including if protection was added during
+            # the preceding read. Check under the same lock as the CAS.
+            from .operational.privacy_snapshots import managed_history
+
+            if await conn._execute(managed_history, conn._conn, session_id):
+                await conn.rollback()
+                return 0
             updated = await conn.execute(
                 "UPDATE sessions SET runs = ?, updated_at = ? "
                 "WHERE session_id = ? AND runs = ?",
@@ -7711,6 +7723,14 @@ class MemoryDB:
                     meta.setdefault("replayed_messages_removed", replayed_messages_removed)
             encoded = json.dumps(cleaned_runs, ensure_ascii=False)
             await conn.execute("BEGIN IMMEDIATE")
+            # A selective erasure tracks exact paths. Never copy a protected
+            # field to a new path, including if protection was added during
+            # the preceding read. Check under the same lock as the CAS.
+            from .operational.privacy_snapshots import managed_history
+
+            if await conn._execute(managed_history, conn._conn, session_id):
+                await conn.rollback()
+                return 0
             updated = await conn.execute(
                 "UPDATE sessions SET runs = ?, updated_at = ? "
                 "WHERE session_id = ? AND runs = ?",

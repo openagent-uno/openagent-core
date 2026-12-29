@@ -63,6 +63,38 @@ class EnginePrivacy(unittest.IsolatedAsyncioTestCase):
                    ToolExecution(tool_call_id='model-mail-call',tool_name='mail',tool_args={},result='UNRELATED MAIL RESULT')])
         self.session=AgentSession(session_id='session',agent_id='agent',user_id=principal.key,runs=[run],created_at=1,updated_at=1)
 
+    async def test_crash_recovery_does_not_duplicate_a_path_before_in_place_erasure(self):
+        from openagent_core.content_privacy import ContentRevision
+        from openagent_core.core._run_state.agent import RunInput
+        from openagent_core.core._run_state.base import RunStatus
+        from openagent_core.memory.db import MemoryDB
+
+        run = self.session.runs[0]
+        run.input = RunInput(input_content="HUMAN INPUT")
+        run.messages = None
+        run.status = RunStatus.running
+        with execution_scope(self.runtime, self.context, "run"):
+            self.db.upsert_session(self.session)
+        memory = MemoryDB(str(self.store.path))
+        self.assertEqual(await memory.recover_stale_session_runs("session"), 0)
+        origin = self.origin
+        request = PrivacyRequest("crash", origin.tenant_id, origin.source_id, origin.group_id,
+                                 origin.generation, "redact")
+        await self.store.transition("run", "cancelled")
+        await self.ledger.enqueue(request)
+        nodes = self.store.connection.execute(
+            "SELECT * FROM privacy_revisions WHERE sink='engine-history'"
+        ).fetchall()
+        self.assertTrue(nodes)
+        for node in nodes:
+            revision = ContentRevision(node["tenant"], node["artifact"], node["revision"], node["sink"], node["digest"])
+            self.assertEqual(await self.sink.apply(request, revision), "complete")
+        self.assertEqual(await memory.recover_stale_session_runs("session"), 0)
+        raw = self.db.get_session("session", deserialize=False)
+        self.assertIn("HUMAN INPUT", str(raw))
+        self.assertNotIn("PRIVATE DERIVED FINAL", str(raw))
+        self.assertNotIn("PRIVATE DERIVED FINAL", str(self.db.get_session("session").get_messages()))
+
     async def test_actual_engine_upsert_read_and_selective_redaction_preserve_human_and_other_provider(self):
         with execution_scope(self.runtime,self.context,'run'):
             self.db.upsert_session(self.session)

@@ -188,15 +188,6 @@ class AgentSession:
             # possibly repeat) real side effects. See ``interrupted``.
             skip_statuses = [RunStatus.paused]
 
-        from openagent_core.memory.sessions.interrupted import interrupted_history
-        from openagent_core.memory.sessions._synth import completed_history_messages
-
-        def _run_messages(run_response) -> List[Message]:
-            messages = completed_history_messages(run_response)
-            if getattr(run_response, "status", None) in (RunStatus.error, RunStatus.cancelled):
-                return interrupted_history(messages)
-            return messages
-
         runs = self.runs
 
         # Filter by agent_id and team_id
@@ -213,7 +204,9 @@ class AgentSession:
 
         from openagent_core.memory.sessions.replay import model_runs
 
-        runs = model_runs(runs, getattr(self, "_history_admissions", None))
+        from ..operational.privacy_snapshots import visible_provider_runs
+
+        runs = model_runs(visible_provider_runs(self, runs), getattr(self, "_history_admissions", None))
 
         # Filter by last_n_runs before applying message limit
         if last_n_runs is not None:
@@ -230,7 +223,7 @@ class AgentSession:
                 if not run_response or not run_response.messages:
                     continue
 
-                for message in _run_messages(run_response):
+                for message in run_response.messages:
                     if _should_skip_message(message, skip_roles, skip_history_messages):
                         continue
 
@@ -264,7 +257,7 @@ class AgentSession:
                 if not run_response or not run_response.messages:
                     continue
 
-                for message in _run_messages(run_response):
+                for message in run_response.messages:
                     if _should_skip_message(message, skip_roles, skip_history_messages):
                         continue
 

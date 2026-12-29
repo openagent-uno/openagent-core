@@ -251,6 +251,12 @@ class SessionInspection:
             result.pop(RESULT_ATTRIBUTIONS_FIELD, None)
         return result
 
+    @staticmethod
+    async def _withheld_replies(conn, context, session_id, rows):
+        from .memory.operational.privacy_snapshots import withheld_replies
+        return await conn._execute(withheld_replies, conn._conn, context.tenant_id, session_id,
+                                   [r["id"] for r in rows])
+
     async def live_runs(self,context,session_id,*,limit=8):
         """Bounded canonical stream snapshots, without authority/credential data.
 
@@ -269,6 +275,7 @@ class SessionInspection:
             "json_extract(raw_envelope_json,'$.metrics.details.model')))) END AS envelope_models "
             "FROM session_runs WHERE tenant_id=? AND session_id=? AND json_extract(metadata_json,'$.runtime_contract')=1 ORDER BY ordinal DESC LIMIT ?",(context.tenant_id,session_id,max(1,min(int(limit),8))))).fetchall()
         result=[];revision=0
+        withheld = await self._withheld_replies(conn, context, session_id, rows)
         for row in reversed(rows):
             metadata=json.loads(row["metadata_json"])
             author=metadata.get("execution_context",{}).get("author",{})
@@ -289,9 +296,11 @@ class SessionInspection:
             latest=await (await conn.execute("SELECT max(sequence) FROM domain_events WHERE tenant_id=? AND run_id=?",(context.tenant_id,row["id"]))).fetchone()
             revision=max(revision,int(latest[0] or 0))
             from .session_transcript import public_transcript_attachments
-            result.append({"id":row["id"],"status":row["status"],"input":json.loads(row["input_json"]),
+            if row["id"] in withheld:
+                events = []
+            result.append({"id":row["id"],"status":row["status"],"input":json.loads(row["input_json"]) if row["input_json"] else None,
                 "attachments":await self._public_input_refs(context,session_id,metadata.get("attachments", ())),
-                "output":json.loads(row["output_json"]) if row["output_json"] else None,
+                "output":json.loads(row["output_json"]) if row["output_json"] and row["id"] not in withheld else None,
                 "created_at_ms":row["created_at_ms"],"finished_at_ms":row["finished_at_ms"],
                 "model":answered[0],"model_provider":answered[1],
                 "author":{key:author[key] for key in ("authority","tenant_id","subject_id","kind") if isinstance(author.get(key),str)},
@@ -414,6 +423,10 @@ class SessionInspection:
             "AND json_extract(metadata_json,'$.execution_context.authority.authority')=? "
             "ORDER BY ordinal DESC LIMIT ?",
             (context.tenant_id, session_id, context.agent_id, context.authority.authority, limit))).fetchall()
+        withheld = await self._withheld_replies(conn, context, session_id, rows)
+        if withheld:
+            from .memory.operational.privacy_snapshots import untracked_recovery
+            legacy = [r for r in legacy if not untracked_recovery(r)]
         represented = {str(run.get('run_id') or '') for run in legacy}
         additions = []
         aliases = {}
@@ -422,6 +435,15 @@ class SessionInspection:
             attested = next((rid for rid in represented
                 if row['id'] == f'run:{session_id}:{rid}' and
                 (source.get('run_id') == rid or source.get('id') == rid)), None)
+            if row["id"] in withheld or not row["input_json"]:
+                legacy = [r for r in legacy if r.get("run_id") not in {row["id"], attested}]
+                if row["input_json"]:
+                    text = json.loads(row["input_json"])
+                    if isinstance(text, str):
+                        additions.append({"run_id": row["id"], "status": row["status"],
+                                          "created_at": row["created_at_ms"] / 1000, "tools": [],
+                                          "messages": [{"role": "user", "content": text}]})
+                continue
             if attested is not None:
                 aliases[attested] = row['ordinal']
             if row['id'] in represented or attested is not None:
@@ -630,7 +652,9 @@ class SessionInspection:
             # under the same writer lock so ACL/source changes cannot race the copy.
             await require_authorized(self.authorizer, context, "session.fork", resource)
             from .memory.legacy_document_history import protected_projection_sessions
-            if await protected_projection_sessions(conn, {session_id}):
+            from .memory.operational.privacy_snapshots import managed_history
+            if await protected_projection_sessions(conn, {session_id}) or await conn._execute(
+                    managed_history, conn._conn, session_id):
                 raise PermissionError("A text-only fork cannot preserve protected source receipts")
             source = await (await conn.execute(
                 "SELECT title,visibility,agent_id FROM sessions_v2 WHERE id=? AND tenant_id=? AND deleted_at_ms IS NULL",
