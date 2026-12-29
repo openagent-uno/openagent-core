@@ -893,6 +893,28 @@ class SqliteDb(BaseDb):
         if row is not None:
             serialized['user_id'] = row[0]
 
+    def _read_session(self, driver, session_type, session_raw):
+        session = deserialize_session(session_type, session_raw)
+        from openagent_core.memory.operational.privacy_snapshots import managed_history, untracked_recovery
+
+        if session is not None and any(map(untracked_recovery, getattr(session, "runs", None) or ())):
+            # A provider may persist this session again. Filter only the
+            # read view so raw witnesses remain unchanged.
+            session._managed_history = managed_history(driver, session.session_id)
+        if session is not None and self._runtime_session(session.session_id):
+            from openagent_core.memory.sessions.replay import admitted_turns
+            from openagent_core.runtime import current_execution_context
+
+            from openagent_core.memory.operational.privacy_snapshots import withheld_replies
+
+            context = current_execution_context()
+            session._history_admissions = admitted_turns(driver, context)
+            session._withheld_replies = withheld_replies(
+                driver, context.tenant_id, session.session_id,
+                [r.run_id for r in getattr(session, "runs", None) or () if getattr(r, "run_id", None)],
+            )
+        return session
+
     def get_session(
         self,
         session_id: str,
@@ -946,7 +968,7 @@ class SqliteDb(BaseDb):
                             session_raw = deserialize_session_json_fields(v2_raw)
                             if not deserialize:
                                 return session_raw
-                            return deserialize_session(session_type, session_raw)
+                            return self._read_session(driver, session_type, session_raw)
 
                 stmt = select(table).where(table.c.session_id == session_id)
 
@@ -979,7 +1001,7 @@ class SqliteDb(BaseDb):
                 if not session_raw or not deserialize:
                     return session_raw
 
-            return deserialize_session(session_type, session_raw)
+                return self._read_session(driver, session_type, session_raw)
 
         except Exception as e:
             log_debug(f"Exception reading from sessions table: {e}")

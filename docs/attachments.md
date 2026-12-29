@@ -69,7 +69,11 @@ stricter limits or disable the extractor.
 
 Catalog-backed models apply their own input modalities to media returned by
 tools during a run. A text-only responder receives the tool receipt and a
-notice identifying unavailable previews. A compatible responder receives
+notice identifying unavailable previews on the corresponding tool message.
+That notice is never attributed to the user. For a missing image, use an
+authorized text or accessibility observation. If a delegated member supports
+image input, give it the exact verified target for a fresh observation.
+A compatible responder receives
 the supported previews. This applies when a backup takes over the turn.
 The tool executes once and its result retains the original media for delivery.
 

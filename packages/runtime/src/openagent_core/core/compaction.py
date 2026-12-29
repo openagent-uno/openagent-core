@@ -544,16 +544,34 @@ def _history_budget(model: Any) -> int:
     return min(int(_resolve_max_context(model) * _threshold()), _cost_ceiling())
 
 
-def _history_ceiling(runs: list[dict[str, Any]], model: Any) -> int:
+def _tracked_for_erasure(db_path: str, session_id: str) -> bool:
+    from openagent_core.memory.operational.privacy_snapshots import managed_history
+
+    conn = sqlite3.connect(db_path, timeout=2.0)
+    try:
+        return managed_history(conn, session_id)
+    except sqlite3.Error:
+        return True
+    finally:
+        conn.close()
+
+
+def _history_ceiling(runs: list[dict[str, Any]], model: Any, *, db_path: str, session_id: str) -> int:
     """The tool-result ceiling for *runs*: the operator's, else one only when needed.
 
     Folding never touches the latest runs. When those alone are over budget,
     every following turn would fold again and still not fit.
+
+    A selective erasure recognises a stored value by its exact content. In a
+    session it may have to act on, results stay whole: a shortened one could
+    no longer be matched, and the erasure would never complete.
     """
     if runtime_environment().get("OPENAGENT_COMPACTION_HISTORY_TOOL_RESULT_CHARS", "").strip():
-        return _history_tool_result_chars()
-    over = replayed_tokens(runs, _resolve_model_id(model)) > _history_budget(model)
-    return _OVER_BUDGET_TOOL_RESULT_CHARS if over else 0
+        ceiling = _history_tool_result_chars()
+    else:
+        over = replayed_tokens(runs, _resolve_model_id(model)) > _history_budget(model)
+        ceiling = _OVER_BUDGET_TOOL_RESULT_CHARS if over else 0
+    return 0 if ceiling and _tracked_for_erasure(db_path, session_id) else ceiling
 
 
 # ── Skills that the summariser is about to make invisible ────────────────────
@@ -819,6 +837,12 @@ def _load_runs(db_path: str, session_id: str) -> list[dict[str, Any]]:
                 runs = json.loads(runs)
         except (TypeError, ValueError):
             return []
+        from openagent_core.memory.operational.privacy_snapshots import managed_history, untracked_recovery
+
+        if isinstance(runs, list) and any(map(untracked_recovery, runs)) and managed_history(conn, session_id):
+            # A historical, untracked echo cannot be summarized into a
+            # protected recap, or dropped from the physical source list.
+            return []
         return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
     finally:
         conn.close()
@@ -961,7 +985,8 @@ def should_compact(session_id: str | None, model: Any, *, agent: Any) -> bool:
     runs = _load_runs(db_path, session_id)
     if len(runs) < 2:
         return False
-    if len(runs) <= keep and not _trim_kept_tool_results(runs, _history_ceiling(runs, model))[1]:
+    if len(runs) <= keep and not _trim_kept_tool_results(
+            runs, _history_ceiling(runs, model, db_path=db_path, session_id=session_id))[1]:
         return False
 
     model_id = _resolve_model_id(model)
@@ -1935,7 +1960,7 @@ async def compact(
     ]
     if not real_old:
         # Nothing to summarise, but the runs kept verbatim may not fit.
-        cap = _history_ceiling(runs, model)
+        cap = _history_ceiling(runs, model, db_path=db_path, session_id=session_id)
         trimmed, results_elided, chars_elided = _trim_kept_tool_results(runs, cap)
         if results_elided and await _save_drained(
                 db_path, session_id, trimmed, privacy_source_digest=_runs_digest(runs)):
@@ -1984,7 +2009,13 @@ async def compact(
     if privacy_writer is not None:
         await asyncio.to_thread(privacy_writer.validate_compaction, session_id, folded_ids)
     skills_folded = _skills_loaded_in(old_runs)
-    summary = await _summarize_runs(old_runs, model, agent)
+    # Do not let prepended journal echoes become new facts in the recap.
+    # Preserve the physical source IDs and digest for the write/privacy guard.
+    from openagent_core.memory.history_view import conversation_view
+
+    tagged = [{**run, "_fold": i < len(old_runs)} for i, run in enumerate(runs)]
+    summary_source = [run for run in conversation_view(tagged) if run["_fold"]]
+    summary = await _summarize_runs(summary_source, model, agent)
     if summary:
         summary = _reinject_skill_notice(summary, skills_folded)
     if not summary:
@@ -2030,7 +2061,7 @@ async def compact(
     # Second-stage bound: elide oversized tool results from the KEPT runs (all
     # but the most recent) so a long tool-loop's accumulated output stops being
     # re-sent on every following turn.
-    cap = _history_ceiling([recap_run, *kept], model)
+    cap = _history_ceiling([recap_run, *kept], model, db_path=db_path, session_id=session_id)
     kept, results_elided, chars_elided = _trim_kept_tool_results(kept, cap)
     new_runs = [recap_run, *kept]
     saved = await _save_drained(

@@ -176,7 +176,7 @@ class TeamSession:
             return []
 
         if skip_statuses is None:
-            skip_statuses = [RunStatus.paused, RunStatus.cancelled, RunStatus.error]
+            skip_statuses = [RunStatus.paused]
 
         session_runs = self.runs
 
@@ -211,6 +211,12 @@ class TeamSession:
         # Filter by status
         session_runs = [run for run in session_runs if hasattr(run, "status") and run.status not in skip_statuses]  # type: ignore
 
+        from openagent_core.memory.sessions.replay import model_runs
+
+        from ..operational.privacy_snapshots import visible_provider_runs
+
+        session_runs = model_runs(visible_provider_runs(self, session_runs), getattr(self, "_history_admissions", None))
+
         # Filter by last_n_runs before applying message limit
         if last_n_runs is not None:
             if last_n_runs <= 0:
@@ -219,7 +225,6 @@ class TeamSession:
 
         messages_from_history = []
         system_message = None
-        from openagent_core.memory.sessions.interrupted import run_history
 
         # Limit the number of messages returned if limit is set
         if limit is not None:
@@ -227,7 +232,7 @@ class TeamSession:
                 if not run_response or not run_response.messages:
                     continue
 
-                for message in run_history(run_response):
+                for message in run_response.messages:
                     if _should_skip_message(message, skip_roles, skip_history_messages):
                         continue
 
@@ -259,7 +264,7 @@ class TeamSession:
                 if not (run_response and run_response.messages):
                     continue
 
-                for message in run_history(run_response):
+                for message in run_response.messages:
                     if _should_skip_message(message, skip_roles, skip_history_messages):
                         continue
 

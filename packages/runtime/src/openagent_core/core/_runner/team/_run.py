@@ -61,7 +61,7 @@ from openagent_core.core._run_state.team import (
     TeamRunOutputEvent,
 )
 from openagent_core.memory.sessions import TeamSession
-from openagent_core.memory.sessions.interrupted import keep_interrupted_messages, store_stopped_run
+from openagent_core.memory.sessions.checkpoint import checkpoint_cancelled, retain_interruption
 from openagent_core.mcp._runtime.function import Function
 from openagent_core.core._runner.utils.agent import (
     await_for_open_threads,
@@ -435,7 +435,7 @@ def _run_tasks(
 
     except RunCancelledException as e:
         log_info(f"Team task run {run_response.run_id} was cancelled")
-        run_response.status = RunStatus.cancelled
+        retain_interruption(run_response, run_context, stopped=True)
         run_response.content = run_response.content or str(e)
         _cleanup_and_store(team, run_response=run_response, session=session)
         return run_response
@@ -464,6 +464,7 @@ def _run_tasks(
 
     except Exception as e:
         run_response.status = RunStatus.error
+        retain_interruption(run_response, run_context, stopped=False)
         run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
         run_response.events = add_team_error_event(error=run_error, events=run_response.events)
         if run_response.content is None:
@@ -898,16 +899,17 @@ def _run_tasks_stream(
 
     except RunCancelledException as e:
         log_info(f"Team task run {run_response.run_id} was cancelled during streaming")
-        run_response.status = RunStatus.cancelled
+        retain_interruption(run_response, run_context, stopped=True)
         run_response.content = run_response.content or str(e)
 
-        yield handle_event(
+        cancelled_event = handle_event(
             create_team_run_cancelled_event(from_run_response=run_response, reason=str(e)),
             run_response,
             events_to_skip=team.events_to_skip,
             store_events=team.store_events,
         )
         _cleanup_and_store(team, run_response=run_response, session=session)
+        yield cancelled_event
 
     except (InputCheckError, OutputCheckError) as e:
         run_response.status = RunStatus.error
@@ -942,6 +944,7 @@ def _run_tasks_stream(
 
     except Exception as e:
         run_response.status = RunStatus.error
+        retain_interruption(run_response, run_context, stopped=False)
         run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
         run_response.events = add_team_error_event(error=run_error, events=run_response.events)
         if run_response.content is None:
@@ -1237,7 +1240,7 @@ def _run(
             except RunCancelledException as e:
                 # Handle run cancellation during streaming
                 log_info(f"Team run {run_response.run_id} was cancelled during streaming")
-                run_response.status = RunStatus.cancelled
+                retain_interruption(run_response, run_context, stopped=True)
                 run_response.content = run_response.content or str(e)
 
                 # Cleanup and store the run response and session
@@ -1287,6 +1290,7 @@ def _run(
                     continue
 
                 run_response.status = RunStatus.error
+                retain_interruption(run_response, run_context, stopped=False)
                 run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
 
@@ -1678,17 +1682,18 @@ def _run_stream(
             except RunCancelledException as e:
                 # Handle run cancellation during streaming
                 log_info(f"Team run {run_response.run_id} was cancelled during streaming")
-                run_response.status = RunStatus.cancelled
+                retain_interruption(run_response, run_context, stopped=True)
                 run_response.content = run_response.content or str(e)
 
                 # Yield the cancellation event
-                yield handle_event(
+                cancelled_event = handle_event(
                     create_team_run_cancelled_event(from_run_response=run_response, reason=str(e)),
                     run_response,
                     events_to_skip=team.events_to_skip,
                     store_events=team.store_events,
                 )
                 _cleanup_and_store(team, run_response=run_response, session=session)
+                yield cancelled_event
                 break
             except (InputCheckError, OutputCheckError) as e:
                 run_response.status = RunStatus.error
@@ -1737,6 +1742,7 @@ def _run_stream(
                     continue
 
                 run_response.status = RunStatus.error
+                retain_interruption(run_response, run_context, stopped=False)
                 run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
@@ -2239,10 +2245,10 @@ async def _arun_tasks(
 
     except RunCancelledException as e:
         log_info(f"Team task run {run_response.run_id} was cancelled")
-        run_response.status = RunStatus.cancelled
+        retain_interruption(run_response, run_context, stopped=True)
         run_response.content = run_response.content or str(e)
         if team_session is not None:
-            await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
+            await _acleanup_and_store(team, run_response=run_response, session=team_session)
         return run_response
 
     except (InputCheckError, OutputCheckError) as e:
@@ -2262,10 +2268,11 @@ async def _arun_tasks(
             await _acleanup_and_store(team, run_response=run_response, session=team_session)
         return run_response
 
-    except asyncio.CancelledError:
-        await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
-            team, run_response=run_response, session=team_session, run_context=run_context,
-        ))
+    except (asyncio.CancelledError, GeneratorExit):
+        await checkpoint_cancelled(
+            run_response, run_context, team_session,
+            lambda: _acleanup_and_store(team, run_response, team_session, run_context),
+        )
         raise
 
     except KeyboardInterrupt:
@@ -2276,6 +2283,7 @@ async def _arun_tasks(
 
     except Exception as e:
         run_response.status = RunStatus.error
+        retain_interruption(run_response, run_context, stopped=False)
         run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
         run_response.events = add_team_error_event(error=run_error, events=run_response.events)
         if run_response.content is None:
@@ -2732,17 +2740,18 @@ async def _arun_tasks_stream(
 
     except RunCancelledException as e:
         log_info(f"Team task run {run_response.run_id} was cancelled during async streaming")
-        run_response.status = RunStatus.cancelled
+        retain_interruption(run_response, run_context, stopped=True)
         run_response.content = run_response.content or str(e)
 
-        yield handle_event(  # type: ignore
+        cancelled_event = handle_event(  # type: ignore
             create_team_run_cancelled_event(from_run_response=run_response, reason=str(e)),
             run_response,
             events_to_skip=team.events_to_skip,
             store_events=team.store_events,
         )
         if team_session is not None:
-            await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
+            await _acleanup_and_store(team, run_response=run_response, session=team_session)
+        yield cancelled_event
 
     except (InputCheckError, OutputCheckError) as e:
         run_response.status = RunStatus.error
@@ -2762,9 +2771,10 @@ async def _arun_tasks_stream(
         yield run_error
 
     except (asyncio.CancelledError, GeneratorExit):
-        await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
-            team, run_response=run_response, session=team_session, run_context=run_context,
-        ))
+        await checkpoint_cancelled(
+            run_response, run_context, team_session,
+            lambda: _acleanup_and_store(team, run_response, team_session, run_context),
+        )
         raise
 
     except KeyboardInterrupt:
@@ -2785,6 +2795,7 @@ async def _arun_tasks_stream(
 
     except Exception as e:
         run_response.status = RunStatus.error
+        retain_interruption(run_response, run_context, stopped=False)
         run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
         run_response.events = add_team_error_event(error=run_error, events=run_response.events)
         if run_response.content is None:
@@ -3117,11 +3128,11 @@ async def _arun(
             except RunCancelledException as e:
                 # Handle run cancellation
                 log_info(f"Run {run_response.run_id} was cancelled")
+                retain_interruption(run_response, run_context, stopped=True)
                 run_response.content = run_response.content or str(e)
-                run_response.status = RunStatus.cancelled
 
                 # Cleanup and store the run response and session
-                await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
+                await _acleanup_and_store(team, run_response=run_response, session=team_session)
 
                 return run_response
 
@@ -3144,10 +3155,11 @@ async def _arun(
 
                 return run_response
 
-            except asyncio.CancelledError:
-                await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
-                    team, run_response=run_response, session=team_session, run_context=run_context,
-                ))
+            except (asyncio.CancelledError, GeneratorExit):
+                await checkpoint_cancelled(
+                    run_response, run_context, team_session,
+                    lambda: _acleanup_and_store(team, run_response, team_session, run_context),
+                )
                 raise
 
             except KeyboardInterrupt:
@@ -3173,6 +3185,7 @@ async def _arun(
                     continue
 
                 run_response.status = RunStatus.error
+                retain_interruption(run_response, run_context, stopped=False)
                 run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
 
@@ -3818,11 +3831,11 @@ async def _arun_stream(
             except RunCancelledException as e:
                 # Handle run cancellation during async streaming
                 log_info(f"Team run {run_response.run_id} was cancelled during async streaming")
-                run_response.status = RunStatus.cancelled
+                retain_interruption(run_response, run_context, stopped=True)
                 run_response.content = run_response.content or str(e)
 
                 # Yield the cancellation event
-                yield handle_event(  # type: ignore
+                cancelled_event = handle_event(  # type: ignore
                     create_team_run_cancelled_event(from_run_response=run_response, reason=str(e)),
                     run_response,
                     events_to_skip=team.events_to_skip,
@@ -3830,7 +3843,8 @@ async def _arun_stream(
                 )
 
                 # Cleanup and store the run response and session
-                await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
+                await _acleanup_and_store(team, run_response=run_response, session=team_session)
+                yield cancelled_event
                 break
 
             except (InputCheckError, OutputCheckError) as e:
@@ -3855,9 +3869,10 @@ async def _arun_stream(
                 break
 
             except (asyncio.CancelledError, GeneratorExit):
-                await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
-                    team, run_response=run_response, session=team_session, run_context=run_context,
-                ))
+                await checkpoint_cancelled(
+                    run_response, run_context, team_session,
+                    lambda: _acleanup_and_store(team, run_response, team_session, run_context),
+                )
                 raise
 
             except KeyboardInterrupt:
@@ -3889,6 +3904,7 @@ async def _arun_stream(
                     continue
 
                 run_response.status = RunStatus.error
+                retain_interruption(run_response, run_context, stopped=False)
                 run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
@@ -4170,8 +4186,6 @@ def _cleanup_and_store(
     from openagent_core.core._run_state.approval import update_approval_run_status
     from openagent_core.core._runner.team._session import update_session_metrics
 
-    keep_interrupted_messages(run_response, run_context)
-
     # Scrub a shallow copy for storage — the original run_response is never
     # mutated so the caller always sees generated media regardless of store_media.
     storage_copy = copy.copy(run_response)
@@ -4220,8 +4234,6 @@ async def _acleanup_and_store(
 
     from openagent_core.core._run_state.approval import aupdate_approval_run_status
     from openagent_core.core._runner.team._session import update_session_metrics
-
-    keep_interrupted_messages(run_response, run_context)
 
     # Scrub a shallow copy for storage — the original run_response is never
     # mutated so the caller always sees generated media regardless of store_media.
@@ -6053,7 +6065,7 @@ def _continue_run(
 
             except RunCancelledException as e:
                 log_info(f"Team run {run_response.run_id} was cancelled")
-                run_response.status = RunStatus.cancelled
+                retain_interruption(run_response, run_context, stopped=True)
                 run_response.content = run_response.content or str(e)
                 _cleanup_and_store(team, run_response=run_response, session=session)
                 return run_response
@@ -6092,6 +6104,7 @@ def _continue_run(
                     continue
 
                 run_response.status = RunStatus.error
+                retain_interruption(run_response, run_context, stopped=False)
                 run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
@@ -6302,17 +6315,18 @@ def _continue_run_stream(
 
             except RunCancelledException as e:
                 log_info(f"Team run {run_response.run_id} was cancelled")
-                run_response.status = RunStatus.cancelled
+                retain_interruption(run_response, run_context, stopped=True)
                 if not run_response.content:
                     run_response.content = str(e)
 
-                yield handle_event(
+                cancelled_event = handle_event(
                     create_team_run_cancelled_event(from_run_response=run_response, reason=str(e)),
                     run_response,
                     events_to_skip=team.events_to_skip,
                     store_events=team.store_events,
                 )
                 _cleanup_and_store(team, run_response=run_response, session=session)
+                yield cancelled_event
                 break
 
             except (InputCheckError, OutputCheckError) as e:
@@ -6356,6 +6370,7 @@ def _continue_run_stream(
                     continue
 
                 run_response.status = RunStatus.error
+                retain_interruption(run_response, run_context, stopped=False)
                 run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
@@ -6762,11 +6777,11 @@ async def _acontinue_run(
                     run_response = TeamRunOutput(run_id=run_id)
                 run_response = cast(TeamRunOutput, run_response)
                 log_info(f"Team run {run_response.run_id} was cancelled")
-                run_response.status = RunStatus.cancelled
+                retain_interruption(run_response, run_context, stopped=True)
                 run_response.content = run_response.content or str(e)
 
                 if team_session is not None:
-                    await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
+                    await _acleanup_and_store(team, run_response=run_response, session=team_session)
                 return run_response
 
             except (InputCheckError, OutputCheckError) as e:
@@ -6780,10 +6795,11 @@ async def _acontinue_run(
                     await _acleanup_and_store(team, run_response=run_response, session=team_session)
                 return run_response
 
-            except asyncio.CancelledError:
-                await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
-                    team, run_response=run_response, session=team_session, run_context=run_context,
-                ))
+            except (asyncio.CancelledError, GeneratorExit):
+                await checkpoint_cancelled(
+                    run_response, run_context, team_session,
+                    lambda: _acleanup_and_store(team, run_response, team_session, run_context),
+                )
                 raise
 
             except KeyboardInterrupt:
@@ -6804,6 +6820,7 @@ async def _acontinue_run(
                     continue
 
                 run_response.status = RunStatus.error
+                retain_interruption(run_response, run_context, stopped=False)
                 run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:
@@ -7296,18 +7313,19 @@ async def _acontinue_run_stream(
                     run_response = TeamRunOutput(run_id=run_id)
                 run_response = cast(TeamRunOutput, run_response)
                 log_info(f"Team run {run_response.run_id} was cancelled")
-                run_response.status = RunStatus.cancelled
+                retain_interruption(run_response, run_context, stopped=True)
                 if not run_response.content:
                     run_response.content = str(e)
 
-                yield handle_event(
+                cancelled_event = handle_event(
                     create_team_run_cancelled_event(from_run_response=run_response, reason=str(e)),
                     run_response,
                     events_to_skip=team.events_to_skip,
                     store_events=team.store_events,
                 )
                 if team_session is not None:
-                    await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
+                    await _acleanup_and_store(team, run_response=run_response, session=team_session)
+                yield cancelled_event
                 break
 
             except (InputCheckError, OutputCheckError) as e:
@@ -7330,9 +7348,10 @@ async def _acontinue_run_stream(
                 break
 
             except (asyncio.CancelledError, GeneratorExit):
-                await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
-                    team, run_response=run_response, session=team_session, run_context=run_context,
-                ))
+                await checkpoint_cancelled(
+                    run_response, run_context, team_session,
+                    lambda: _acleanup_and_store(team, run_response, team_session, run_context),
+                )
                 raise
 
             except KeyboardInterrupt:
@@ -7363,6 +7382,7 @@ async def _acontinue_run_stream(
                     continue
 
                 run_response.status = RunStatus.error
+                retain_interruption(run_response, run_context, stopped=False)
                 run_error = create_team_run_error_event(run_response, error=str(e), additional_data=_public_error_data(e))
                 run_response.events = add_team_error_event(error=run_error, events=run_response.events)
                 if run_response.content is None:

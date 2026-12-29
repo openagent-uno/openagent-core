@@ -786,6 +786,24 @@ def _get_delegate_task_function(
         if member_agent_run_response is not None:
             _update_team_media(team, member_agent_run_response)  # type: ignore
 
+    # This factory belongs to one parent run. Different tasks can still run
+    # in parallel. Never replay a failed request just because it has a new ID.
+    busy = set()
+    failed_tasks = {}
+    uncertain_tasks = set()
+    unavailable = {}
+
+    def delegation_error(status, code, *, dispatched):
+        from openagent_core.core.public_errors import GENERIC, PUBLIC_MESSAGES
+        if not isinstance(code, str) or code not in PUBLIC_MESSAGES:
+            code = GENERIC
+        return RuntimeError(json.dumps({
+            "status": status, "error_code": code, "dispatched": dispatched,
+            "message": PUBLIC_MESSAGES[code] if code != GENERIC else "The delegated task did not complete.",
+            "recovery": "Do not repeat this delegation. Verify any effects before further action. "
+                        "For a new observation, choose an available member with the required inputs.",
+        }))
+
     async def _canonical_member(member_agent, member_id, task, public):
         """Execute through admission, the host model catalog and canonical storage.
 
@@ -796,7 +814,8 @@ def _get_delegate_task_function(
         """
         from openagent_core.contracts import RunRequest
         from openagent_core.runtime import current_run_id
-        from openagent_core.core.child_session import mint_child_session_id, public_failure
+        from openagent_core.core.child_session import mint_child_session_id
+        from openagent_core.models.providers.fallback import member_cooldown_code, remember_member_refusal
 
         runtime, context = public
         if getattr(run_response, "run_id", None) != current_run_id():
@@ -811,14 +830,38 @@ def _get_delegate_task_function(
         prompt = input if team.determine_input_for_members is False else task
         if not isinstance(prompt, str):
             raise TypeError("A delegated task must be text")
+        normalized = prompt.strip()
+        key = (model_ref, normalized)
+        blocked = (unavailable.get(model_ref) or failed_tasks.get(key)
+                   or member_cooldown_code(team, model_ref, member_agent.model, context))
+        if blocked or key in busy or normalized in uncertain_tasks:
+            raise delegation_error("blocked", blocked or "outcome_unknown", dispatched=False)
         child_id = mint_child_session_id("delegation", {
             "parent_session_id": context.session_id, "model_id": model_ref,
         })
         request = RunRequest(uuid.uuid4().hex, child_id, uuid.uuid4().hex, prompt,
                              attachments=parent.request.attachments, model_ref=model_ref)
-        record = await runtime.spawn(request, context)
+        busy.add(key)
+        try:
+            record = await runtime.spawn(request, context)
+        finally:
+            busy.discard(key)
         if record.status != "success":
-            raise RuntimeError("The delegated work did not finish. It ended as " + public_failure(record))
+            from openagent_core.core.public_errors import GENERIC, PUBLIC_MESSAGES
+            code = record.output.get("error_code") if isinstance(record.output, dict) else None
+            if not isinstance(code, str) or code not in PUBLIC_MESSAGES:
+                code = GENERIC
+            failed_tasks[key] = code
+            if code == "outcome_unknown":
+                uncertain_tasks.add(normalized)
+            if code == "model_unavailable":
+                remember_member_refusal(team, model_ref, context)
+            if code in {"model_unavailable", "model_not_configured", "provider_not_configured",
+                        "auth", "auth_expired", "budget_exhausted", "quota_exhausted",
+                        "credit_exhausted", "rate_limit", "provider_unavailable"}:
+                unavailable[model_ref] = code
+            await _emit_member_card_link(run_response, session, member_id, record.session_id)
+            raise delegation_error(record.status, code, dispatched=True)
         response = RunOutput(run_id=record.run_id, session_id=record.session_id,
                              agent_id=context.agent_id, model=model_ref, content=record.output)
         await _emit_member_card_link(run_response, session, member_id, record.session_id)
@@ -971,7 +1014,9 @@ def _get_delegate_task_function(
         member_id: str, task: str
     ) -> AsyncIterator[Union[RunOutputEvent, TeamRunOutputEvent, str]]:
         """Use this function to delegate a task to the selected team member.
-        You must provide a clear and concise description of the task the member should achieve AND the expected output.
+        Provide the task, confirmed context, exact target and expected output. The member gets a new
+        session with the original attachments, not the parent's tool results or screenshots. Choose
+        a member supporting image input for visual work. Delegation cannot change permissions.
 
         Args:
             member_id (str): The ID of the member to delegate the task to. Use only the ID of the member, not the ID of the team followed by the ID of the member.
@@ -984,6 +1029,8 @@ def _get_delegate_task_function(
         # Find the member agent using the helper function
         result = _find_member_by_id(team, member_id, run_context=run_context)
         if result is None:
+            if public is not None:
+                raise LookupError("Unknown member_id. Use an exact ID from the available team members.")
             yield f"Member with ID {member_id} not found in the team or any subteams. Please choose the correct member from the list of members:\n\n{team.get_members_system_message_content(indent=0, run_context=run_context, async_mode=True)}"
             return
 

@@ -1,0 +1,110 @@
+# Conversation order after a provider change
+
+A provider session is a mirror of the turn history. The SQLite runtime also
+records accepted requests separately. When opening a provider session in the
+active execution scope, the reader uses visible human inputs from that same
+tenant, authority, agent and session. The last 2,000 finished admissions can
+anchor request order and identify stopped turns. The reader excludes the
+current request and pre-accept cancellations. The index lives on the open
+session only and is never serialized into the provider envelope.
+
+Older recovery runs sometimes put copies of enriched requests ahead of the
+conversation. The reader matches these witnesses one occurrence at a time,
+before applying the requested history window. Only a marked recovery can be
+suppressed. Repeated direct turns remain distinct. An otherwise missing
+question in a mixed recovery can take its original admission position.
+Without that anchor the reader uses the recovery order and available times.
+Only known reminder and continuation framing is removed, with an exact check
+against the authored text when an admission is available. The read does not
+rewrite the source session, execute a tool or change an outcome.
+
+The model view can fill a missing reply from completed user-only envelopes
+or after fully paired tool groups. It preserves the stored text, including
+indentation, omitting only narration already present. Compaction recaps never
+supply missing turns. If the last tool group is incomplete, the model sees
+matched results and a warning to verify effects before repeating an action.
+Reading history neither attests completion nor changes the stored turn.
+The compactor uses the reconciled text while retaining the original source
+IDs and digest for its write guard. Transcript and fork operate on visible
+messages and preserve the selected message ID. A hidden or unresolved
+boundary fails closed.
+
+## Legacy event journal
+
+An inbound transport event is a witness of receipt, before authorization and
+dispatch. New witnesses carry that distinction. They do not prove admission.
+Canonical sessions never rebuild provider runs from transport text.
+
+Older sessions without an admission ledger may repair paired conversational
+gaps at a safe turn boundary. The reader respects the last verified recap,
+reserves matching question and answer pairs before matching by question,
+and places complete gaps between their neighbors. It may fill the missing
+answer of a completed turn with a matching question. Unpaired responses,
+new ingress witnesses and tool chatter cannot establish a turn. A bounded
+character budget and a compare-and-swap protect concurrent work. The
+original event sequence numbers remain attached to inserted groups.
+
+## Local checks
+
+Run `python -m pytest -q tests/public/test_history_continuity.py` from the
+repository root. These tests use disposable SQLite databases and inspect
+the provider request format without contacting a remote model.
+
+## Interrupted groups
+
+If a parallel tool group is interrupted, only calls with one matching result
+in that group enter the next request. Duplicate IDs and unrelated results are
+excluded. A partial group carries an uncertainty note. An observed result
+can itself describe an error, and an absent result is never synthesized.
+The original requests and tool records remain unchanged. The strict prefix
+helper still stops before an incomplete group. Run
+`tests/public/test_partial_tool_history.py` for the provider-format cases.
+
+## Cancellation checkpoint
+
+The runner captures matched results and any streamed answer before assigning
+a cancellation diagnostic. It marks an interrupted turn separately from the
+legacy provider storage status. The next request receives a warning if an
+answer stopped midstream. Cooperative cancellation saves before yielding the
+terminal event, so a reader can stop at that event. A cancelled task drains the
+normal session writer, including its storage and media policy, and propagates
+the cancellation.
+
+`tests/public/test_provider_switch_after_stop.py` executes a local tool,
+switches models after a normal result, a provider exception, a cooperative
+stop or task cancellation, and checks the next provider payload after
+reopening SQLite. Both the individual and team runners use this test.
+
+## Generated context and attached documents
+
+A provider may receive several prefixes before the user input. Background
+task updates and memory recall can precede a periodic vault checkpoint and a
+continuation. Replay recognizes the complete checkpoint template using the
+same source as its producer. It removes framing only up to the exact admitted
+text. An independent input field or a matched journal occurrence can supply
+that evidence for older turns. A matching occurrence cannot be spent twice.
+Unverified reminder-looking text remains intact.
+
+Text framing is separate from document handling. Inline attachment references,
+extracted previews and other media parts remain in the provider request.
+Removing a prefix does not grant access to an attachment. The session copy
+stored on disk stays unchanged. `tests/public/test_history_reminders.py`
+covers stacked prefixes, literal user text, media and reopened sessions.
+
+## Bursts after an interruption
+
+Some older streams admitted the continuation wrapper itself. A replay can
+recover the correction when the immediately preceding stopped turn remains
+present and reproduces the complete wrapper. For unwrapped buffered input,
+the reader also requires a journal witness of the new text. The result is a
+temporary model view. The admission record and original session stay intact.
+
+Consecutive legacy messages can represent a single admitted burst. The reader
+joins up to 16 witnesses using the original paragraph separator and requires
+the entire joined text to match. It keeps existing answers, individual turns,
+unmatched repetitions and ambiguous fragments. It never splits a user message
+into several turns based on blank lines.
+
+When the same question occurs on both sides of a compaction, a recent journal
+witness matching a retained turn does not reopen a folded occurrence. The
+older admission remains available in the operational history.

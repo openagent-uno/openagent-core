@@ -118,9 +118,11 @@ async def run_result_attributions(runtime, context, run_id) -> tuple[ResultAttri
     return credits
 
 
-def attribution_metadata(credits: tuple[ResultAttribution, ...]) -> dict[str, list[dict[str, str]]]:
-    # Keep text-only producer envelopes byte-for-byte compatible.
-    if not any(credit.logo_url is not None for credit in credits):
+def attribution_metadata(
+    credits: tuple[ResultAttribution, ...], *, structured: bool = False,
+) -> dict[str, list[dict[str, str]]]:
+    # Older hosts expect text-only envelopes when no logo is present.
+    if not credits or (not structured and not any(credit.logo_url is not None for credit in credits)):
         return {}
     items = []
     for credit in credits:
@@ -142,7 +144,53 @@ def stored_attribution_metadata(message: Mapping) -> dict[str, list[dict[str, st
         credits = tuple(_source_credit(item) for item in items)
     except ValueError:
         return {}
-    return attribution_metadata(credits)
+    # Verify an existing typed claim against its published fallback.
+    # Never infer a source from prose or from current reader settings.
+    metadata = attribution_metadata(credits, structured=True)
+    if metadata[RESULT_ATTRIBUTIONS_FIELD] != list(items) or len(set(credits)) != len(credits):
+        return {}
+    suffix = attribution_suffix(credits, after_text=False)
+
+    def matches(text):
+        return isinstance(text, str) and (text == suffix or text.endswith("\n\n" + suffix))
+
+    if not matches(message.get("text")) or message.get("result_attribution", suffix) != suffix:
+        return {}
+    if "parts" in message:
+        parts = message["parts"]
+        if (not isinstance(parts, (tuple, list)) or not parts or not isinstance(parts[-1], Mapping)
+                or parts[-1].get("kind") != "text" or not matches(parts[-1].get("text"))):
+            return {}
+    return metadata
+
+
+def validated_attribution_frame(frame: Mapping) -> Mapping:
+    """Drop invalid claims before projecting a terminal event or its selected answer."""
+    key = RESULT_ATTRIBUTIONS_FIELD
+    answer = frame.get("final_answer")
+    if key not in frame and not (isinstance(answer, Mapping) and key in answer):
+        return frame
+    result = dict(frame)
+    result.pop(key, None)
+    metadata = stored_attribution_metadata(frame)
+    if isinstance(answer, Mapping):
+        selected = dict(answer)
+        selected.pop(key, None)
+        claims = stored_attribution_metadata(answer)
+        if (key in answer or answer.get("text") or answer.get("attachments")) and claims != metadata:
+            # The prose of a full transcript may differ from the selected
+            # answer. Both credited outputs must name the same sources.
+            metadata = claims = {}
+        result["final_answer"] = {**selected, **claims}
+    return {**result, **metadata}
+
+
+def stored_final_answer(frame: Mapping) -> dict | None:
+    """Validate the selected answer before the enclosing event is discarded."""
+    if frame.get("privacy_redacted"):
+        return None
+    answer = validated_attribution_frame(frame).get("final_answer")
+    return answer if isinstance(answer, dict) else None
 
 
 def attribution_suffix(credits, *, after_text: bool) -> str:

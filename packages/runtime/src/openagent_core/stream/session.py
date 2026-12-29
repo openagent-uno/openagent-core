@@ -470,6 +470,10 @@ class StreamSession:
             self._review_epoch = object()
             await self._journal("user/message", {
                 "text": evt.text[:4000],
+                # Witness written before dispatch. Only the admission
+                # ledger can authenticate it as a particular run.
+                "ingress_only": True,
+                "run_id": getattr(getattr(ingress_identity, "turn_context", None), "request_id", None),
                 "source": getattr(evt, "source", "") or "",
                 "handle": self.handle or "",
             })

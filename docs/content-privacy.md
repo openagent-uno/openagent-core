@@ -64,6 +64,27 @@ blocked readers prevent completion. The ledger snapshots export targets at
 request admission and fences matching late redaction writes. Replays are
 idempotent only for the same immutable request.
 
+For an authenticated host to acknowledge a completed redaction,
+both `SqliteContentPrivacyStore` and `PostgresContentPrivacyStore` implement
+`ContentPrivacyCompletionReader`.
+Call `completed_redaction(request, required_surfaces=...)` on the canonical
+storage owner. Supply the entire expected `PrivacyRequest` and the minimum
+surface set required by the host. A read-only database snapshot compares the
+persisted request, immutable ledger coverage, terminal job state and every
+recorded revision target. It returns progress only for the exact completed
+redaction with zero remaining revisions. Missing work, partial erasure and
+insufficient coverage yield no completion. A reused identity with a different
+request raises `PrivacyConflict`. PostgreSQL reads the scope, policy and
+target counts in one transaction set to read-only, with one query and no
+worker lease. A job with no targets still requires a persisted terminal
+request. The caller must attest the configured storage surfaces before
+processing any job, including jobs with no targets.
+
+The readback does not enqueue a job or run a sink. The host must authenticate
+the storage owner and match the expected request before using this result to
+update its own durable delivery record. A progress payload supplied by a
+caller is not evidence from the storage owner.
+
 ## PostgreSQL ledger and canonical public-run publisher
 
 Start `PostgresRuntimeStore` and initialize
@@ -137,6 +158,21 @@ or permission to delete historical data. Actual writer/fence qualification is
 still necessary. A blocked baseline cannot silently become admitted by deleting
 its history.
 
+For a fresh PostgreSQL history, set `protected_history=True` on
+`PostgresRuntimeStore` and install the canonical tool result publisher with
+full required coverage before startup. Use a new, dedicated schema. The
+first start creates the schema and records its agent in the same transaction
+as the runtime tables. Existing unreserved schemas are rejected even when
+empty. A concurrent ordinary startup and a protected startup cannot both
+claim the namespace. Compatible workers can reopen it after restart.
+
+This policy applies to workers using the current storage implementation.
+Keep old binaries, direct writers and independent roles out of the schema.
+The reservation proves how the history started. It does not attest backups,
+model caches, other services or completion of any redaction. Include their
+coverage in the host policy and verify actual withdrawal separately. The
+default remains ordinary operation on unreserved schemas.
+
 Protected pre-DDL and migration snapshots are fenced before destination creation.
 Vault/Git/Node, attachment delivery, unmanaged files, shell/editor writes and
 external MCP/channel caches without exact lineage remain unsupported for
@@ -181,3 +217,19 @@ The SQLite and PostgreSQL runtime stores commit opaque revision receipts before 
 Core rechecks the current vault binding, space, audience, authority and surviving revisions when publishing, replaying and returning a final answer. Forgetting a revision, including a derived revision, blocks historical run output and tool replay. A rolled-back forget leaves both the note and the authorized history accessible. Whole-session projections and search hits require every contributing document grant. Native model history checks individual earlier turns, omits inaccessible turns and can continue with independent messages in the same session. A model using a retained earlier turn inherits its receipts before receiving its text. SQL document profiles use this canonical conversation history on both storage adapters, including when the worker has a local workspace.
 
 The host must route readers through these Core services. Backups, database administrators, external recipients, arbitrary custom observers and model-provider retention have separate custody. The canonical run ledger retains the original payload behind the live authorization checks. A backup restore or binary downgrade must retain the vault mappings, run receipts, current revocations and a reader that enforces them before reopening access.
+
+### Interrupted session recovery
+
+Repairing a stale turn can create a second copy of generated text under a
+different JSON path. Both legacy repair writers therefore check for engine,
+journal and runtime provenance under the same SQLite write lock as the
+conditional update. A managed session keeps its original paths so an
+in-place erasure remains effective. Historical, untracked repair blocks stay
+out of provider and transcript reads for managed sessions. Compaction skips
+such mixed sources until they can be handled by a managed writer.
+
+A redaction marker can replace the entire terminal payload, including its
+event kind. Neither the live view nor the reopened transcript may infer that
+reply from earlier deltas. A new provider request also excludes runs with
+withheld output. This does not remove independent user messages from the
+transcript or rewrite stored history.

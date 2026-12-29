@@ -11,6 +11,7 @@ from typing import Any
 
 from openagent_core.contracts import ResourceRef, SessionRef
 from openagent_core.mcp.pagination import collection_page, page_character_budget
+from openagent_core.read_convergence import result_cursors
 from openagent_core.runtime import current_run_id, current_runtime
 
 _PAGE_ITEMS = 20
@@ -76,6 +77,15 @@ def _lists(value: Any, path: tuple[str, ...] = ()):
                 yield from _lists(child, (*path, key))
 
 
+def _matches(item, needle):
+    """Match scalar values without matching every row on a common column name."""
+    if isinstance(item, dict):
+        return any(_matches(value, needle) for value in item.values())
+    if isinstance(item, list):
+        return any(_matches(value, needle) for value in item)
+    return item is not None and needle in str(item).casefold()
+
+
 class ModelResultPages:
     """Continue a page without rerunning the tool or copying its persisted output."""
 
@@ -86,10 +96,19 @@ class ModelResultPages:
         scope = json.dumps([run_id, context.coalescing_key]).encode()
         return hmac.digest(self._key, scope + b"\0" + payload, hashlib.sha256)
 
-    def _cursor(self, context, run_id, tool_ref, invocation, path, offset):
+    def _cursor(self, context, run_id, tool_ref, invocation, path, offset, query=None):
         path_hash = self._path_hash(path)
-        payload = json.dumps([tool_ref, invocation, path_hash, offset], separators=(",", ":")).encode()
-        return base64.urlsafe_b64encode(payload + self._signature(payload, context, run_id)).decode()
+        payload = json.dumps([tool_ref, invocation, path_hash, offset, query], separators=(",", ":")).encode()
+        signed = base64.urlsafe_b64encode(payload + self._signature(payload, context, run_id)).decode()
+        # A long receipt is hard for a model to reproduce exactly. Keep the
+        # signed proof, never the result rows. At capacity use the full cursor
+        # instead of expiring previously issued handles.
+        cursors = result_cursors()
+        if cursors is None or len(cursors) >= 256:
+            return signed
+        handle = secrets.token_urlsafe(16)
+        cursors[handle] = signed
+        return handle
 
     @staticmethod
     def _path_hash(path):
@@ -110,6 +129,7 @@ class ModelResultPages:
             if len(page) < len(items):
                 paging[path] = (page, {
                     "path": list(path),
+                    "returned": len(page),
                     "total": len(items),
                     "result_cursor": self._cursor(context, run_id, tool_ref, invocation, path, len(page)),
                 })
@@ -120,15 +140,25 @@ class ModelResultPages:
             if path in paging:
                 return paging[path][0]
             if isinstance(part, dict):
-                return {key: project(child, (*path, key)) for key, child in part.items()}
+                visible = {key: project(child, (*path, key)) for key, child in part.items()}
+                # The producer's completeness flags concern the source, not
+                # this smaller view. Never change the durable result.
+                if any((*path, key) in paging for key in part):
+                    if visible.get("truncated") is False:
+                        visible["truncated"] = True
+                    if visible.get("complete") is True:
+                        visible["complete"] = False
+                return visible
             return part
 
         return {
-            "result": project(structured),
+            "openagent_notice": "Partial result. Before ruling out a match, read the remaining pages "
+                                "or search all saved rows with tool_search_call_tool(result_cursor=..., result_query=...).",
             "openagent_pages": [page_info for _, page_info in paging.values()],
+            "result": project(structured),
         }
 
-    async def next(self, cursor, *, catalog, context):
+    async def next(self, cursor, *, catalog, context, query=None):
         runtime, run_id = current_runtime(), current_run_id()
         read = getattr(runtime.services.store, "read_tool_invocation", None)
         if run_id is None or not callable(read):
@@ -136,13 +166,22 @@ class ModelResultPages:
         try:
             if not isinstance(cursor, str) or not 1 <= len(cursor) <= 4096:
                 raise ValueError()
+            cursor = (result_cursors() or {}).get(cursor, cursor)
             raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
             payload, signature = raw[:-32], raw[-32:]
             if not hmac.compare_digest(signature, self._signature(payload, context, run_id)):
                 raise ValueError()
-            tool_ref, invocation, path_hash, offset = json.loads(payload)
+            tool_ref, invocation, path_hash, offset, previous_query = json.loads(payload)
         except (ValueError, TypeError) as exc:
             raise ValueError("Invalid or expired tool result cursor") from exc
+        if query is not None:
+            if not isinstance(query, str) or not query.strip() or len(query) > 128:
+                raise ValueError("result_query must be a non-empty substring of at most 128 characters")
+            query = query.strip()
+            if query != previous_query:
+                offset = 0
+        else:
+            query = previous_query
 
         session = ResourceRef("session", context.tenant_id, context.session_id)
 
@@ -162,14 +201,19 @@ class ModelResultPages:
              if self._path_hash(path) == path_hash),
             None,
         )
-        if collection is None or not 0 < offset < len(collection[1]):
+        if collection is None or not 0 <= offset < len(collection[1]):
             raise LookupError("This page of the original tool result is unavailable")
         path, items = collection
+        source_total = len(items)
+        if query is not None:
+            needle = query.casefold()
+            items = [item for item in items if _matches(item, needle)]
         page = collection_page(items, offset, _PAGE_ITEMS, page_character_budget())
         await authorize()
         end = offset + len(page)
         return {
             "path": list(path), "items": page, "offset": offset, "total": len(items),
-            "result_cursor": self._cursor(context, run_id, tool_ref, invocation, path, end)
+            **({"result_query": query, "searched": source_total} if query is not None else {}),
+            "result_cursor": self._cursor(context, run_id, tool_ref, invocation, path, end, query)
             if end < len(items) else None,
         }

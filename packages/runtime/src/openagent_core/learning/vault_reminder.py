@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from openagent_core.configuration import runtime_environment
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -76,6 +77,15 @@ _REMINDER_TEMPLATE = (
     "[[wikilinks]]. Saving is the default and every change is "
     "version-controlled, so write freely.]"
 )
+
+
+_CHECKPOINT = re.compile(re.escape(_REMINDER_TEMPLATE + "\n\n").replace(re.escape("{n}"), r"[1-9][0-9]*"))
+
+
+def after_checkpoint(value: str) -> str:
+    """Recognize the complete runtime template, including its separator."""
+    match = _CHECKPOINT.match(value)
+    return value[match.end():] if match else value
 
 
 def _is_enabled() -> bool:

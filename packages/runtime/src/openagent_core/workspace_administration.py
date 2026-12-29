@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from .contracts import ResourceRef, require_authorized
 from .memory.operational.repository import answering_model
-from .result_attribution import RESULT_ATTRIBUTIONS_FIELD, stored_attribution_metadata
+from .result_attribution import RESULT_ATTRIBUTIONS_FIELD, validated_attribution_frame
 from .runtime import runtime_scope
 
 
@@ -227,6 +227,7 @@ class SessionInspection:
         response_policy = response_policy or ResponsePolicy.for_turn(context)
         if not isinstance(frame,dict) or frame.get("kind") != "done":
             return frame
+        frame = validated_attribution_frame(frame)
         from .stream.content_parts import parse_response_content
         parts = frame.get("parts")
         if not isinstance(parts,list):
@@ -279,10 +280,15 @@ class SessionInspection:
             for p in public if p["kind"] in ("text", "ui_block")).strip(),
             "parts":public,"attachments":[p["attachment"] for p in public if p["kind"]=="attachment"],
             "final_answer":final}
-        result.pop(RESULT_ATTRIBUTIONS_FIELD, None)
-        if not failed:
-            result.update(stored_attribution_metadata(frame))
+        if failed:
+            result.pop(RESULT_ATTRIBUTIONS_FIELD, None)
         return result
+
+    @staticmethod
+    async def _withheld_replies(conn, context, session_id, rows):
+        from .memory.operational.privacy_snapshots import withheld_replies
+        return await conn._execute(withheld_replies, conn._conn, context.tenant_id, session_id,
+                                   [r["id"] for r in rows])
 
     async def live_state(self,context,session_id,*,limit=8):
         """An opaque value that changes when ``live_runs`` has something new.
@@ -294,7 +300,10 @@ class SessionInspection:
         rows=await (await conn.execute("SELECT id,status,finished_at_ms,length(output_json),model,"
             "(SELECT max(sequence) FROM domain_events WHERE run_id=session_runs.id) "
             "FROM session_runs WHERE tenant_id=? AND session_id=? AND json_extract(metadata_json,'$.runtime_contract')=1 ORDER BY ordinal DESC LIMIT ?",(context.tenant_id,session_id,max(1,min(int(limit),8))))).fetchall()
-        return hashlib.sha256(json.dumps([tuple(row) for row in rows]).encode()).hexdigest()
+        # An erasure rewrites stored content in place, without a new journal row.
+        from .memory.operational.privacy_snapshots import erasure_mark
+        erased=await conn._execute(erasure_mark,conn._conn)
+        return hashlib.sha256(json.dumps([erased,*(tuple(row) for row in rows)]).encode()).hexdigest()
 
     async def live_runs(self,context,session_id,*,limit=8):
         """Bounded canonical stream snapshots, without authority/credential data.
@@ -314,13 +323,14 @@ class SessionInspection:
             "json_extract(raw_envelope_json,'$.metrics.details.model')))) END AS envelope_models "
             "FROM session_runs WHERE tenant_id=? AND session_id=? AND json_extract(metadata_json,'$.runtime_contract')=1 ORDER BY ordinal DESC LIMIT ?",(context.tenant_id,session_id,max(1,min(int(limit),8))))).fetchall()
         result=[];revision=0
+        withheld = await self._withheld_replies(conn, context, session_id, rows)
         for row in reversed(rows):
             metadata=json.loads(row["metadata_json"])
             author=metadata.get("execution_context",{}).get("author",{})
             answered=answering_model(json.loads(row["envelope_models"]) if row["envelope_models"] else
                 {"model":row["answered_model"],"model_provider":row["answered_provider"]})
             # The newest rows: a long turn must keep moving while it is watched.
-            journal=await (await conn.execute("SELECT sequence,event_type,metadata_json,occurred_at_ms FROM domain_events WHERE tenant_id=? AND session_id=? AND run_id=? AND event_type IN ('run.stream','run.status','run.delta') ORDER BY sequence DESC LIMIT ?",(context.tenant_id,session_id,row["id"],_LIVE_JOURNAL_ROWS+1))).fetchall()
+            journal=[] if row["id"] in withheld else await (await conn.execute("SELECT sequence,event_type,metadata_json,occurred_at_ms FROM domain_events WHERE tenant_id=? AND session_id=? AND run_id=? AND event_type IN ('run.stream','run.status','run.delta') ORDER BY sequence DESC LIMIT ?",(context.tenant_id,session_id,row["id"],_LIVE_JOURNAL_ROWS+1))).fetchall()
             events=_joined_deltas(reversed(journal[:_LIVE_JOURNAL_ROWS]))
             truncated=len(journal)>_LIVE_JOURNAL_ROWS or len(events)>_LIVE_RUN_EVENTS
             # A monotonically increasing journal cursor survives reconnects and
@@ -328,9 +338,9 @@ class SessionInspection:
             latest=await (await conn.execute("SELECT max(sequence) FROM domain_events WHERE tenant_id=? AND run_id=?",(context.tenant_id,row["id"]))).fetchone()
             revision=max(revision,int(latest[0] or 0))
             from .session_transcript import public_transcript_attachments
-            result.append({"id":row["id"],"status":row["status"],"input":json.loads(row["input_json"]),
+            result.append({"id":row["id"],"status":row["status"],"input":json.loads(row["input_json"]) if row["input_json"] else None,
                 "attachments":await self._public_input_refs(context,session_id,metadata.get("attachments", ())),
-                "output":json.loads(row["output_json"]) if row["output_json"] else None,
+                "output":json.loads(row["output_json"]) if row["output_json"] and row["id"] not in withheld else None,
                 "created_at_ms":row["created_at_ms"],"finished_at_ms":row["finished_at_ms"],
                 "model":answered[0],"model_provider":answered[1],
                 "author":{key:author[key] for key in ("authority","tenant_id","subject_id","kind") if isinstance(author.get(key),str)},
@@ -453,6 +463,10 @@ class SessionInspection:
             "AND json_extract(metadata_json,'$.execution_context.authority.authority')=? "
             "ORDER BY ordinal DESC LIMIT ?",
             (context.tenant_id, session_id, context.agent_id, context.authority.authority, limit))).fetchall()
+        withheld = await self._withheld_replies(conn, context, session_id, rows)
+        if withheld:
+            from .memory.operational.privacy_snapshots import untracked_recovery
+            legacy = [r for r in legacy if not untracked_recovery(r)]
         represented = {str(run.get('run_id') or '') for run in legacy}
         additions = []
         aliases = {}
@@ -461,6 +475,15 @@ class SessionInspection:
             attested = next((rid for rid in represented
                 if row['id'] == f'run:{session_id}:{rid}' and
                 (source.get('run_id') == rid or source.get('id') == rid)), None)
+            if row["id"] in withheld or not row["input_json"]:
+                legacy = [r for r in legacy if r.get("run_id") not in {row["id"], attested}]
+                if row["input_json"]:
+                    text = json.loads(row["input_json"])
+                    if isinstance(text, str):
+                        additions.append({"run_id": row["id"], "status": row["status"],
+                                          "created_at": row["created_at_ms"] / 1000, "tools": [],
+                                          "messages": [{"role": "user", "content": text}]})
+                continue
             if attested is not None:
                 aliases[attested] = row['ordinal']
             if row['id'] in represented or attested is not None:
@@ -494,7 +517,25 @@ class SessionInspection:
                            'messages': [{'role': 'assistant', 'content': row['text']}], 'tools': [],
                            'delivery': json.loads(row['raw_envelope_json'])['delivery']}
                           for row in deliveries]
-        ordered = list(reversed(legacy)) + additions + delivered_runs
+        from .memory.history_view import Admission, conversation_view, legacy_recovery
+
+        admissions = {}
+        for row in rows:
+            text = json.loads(row["input_json"]) if row["input_json"] else None
+            if isinstance(text, str):
+                admissions[row["id"]] = Admission(row["ordinal"], text, row["status"])
+        for rid in aliases:
+            canonical = admissions.get(f"run:{session_id}:{rid}")
+            if canonical:
+                admissions[rid] = admissions.pop(f"run:{session_id}:{rid}")
+        sources = {r["run_id"]: r["messages"] for r in legacy if legacy_recovery(r) and r.get("messages")}
+        ordered = conversation_view([*reversed(legacy), *additions], admissions) + delivered_runs
+        for run in ordered:
+            if legacy_recovery(run) and run.get("run_id") in sources:
+                # A mixed recovery can split into multiple turns. Retain the
+                # physical ordinals used to resolve fork IDs and attachments.
+                kept = {id(m) for m in run["messages"]}
+                run["messages"] = [m if id(m) in kept else None for m in sources[run["run_id"]]]
         ordinals = {row['id']:row['ordinal'] for row in rows}
         ordinals.update(aliases)
         ordered.sort(key=lambda run: (float(run.get('created_at') or 0), ordinals.get(str(run.get('run_id') or ''), -1)))
@@ -651,7 +692,9 @@ class SessionInspection:
             # under the same writer lock so ACL/source changes cannot race the copy.
             await require_authorized(self.authorizer, context, "session.fork", resource)
             from .memory.legacy_document_history import protected_projection_sessions
-            if await protected_projection_sessions(conn, {session_id}):
+            from .memory.operational.privacy_snapshots import managed_history
+            if await protected_projection_sessions(conn, {session_id}) or await conn._execute(
+                    managed_history, conn._conn, session_id):
                 raise PermissionError("A text-only fork cannot preserve protected source receipts")
             source = await (await conn.execute(
                 "SELECT title,visibility,agent_id FROM sessions_v2 WHERE id=? AND tenant_id=? AND deleted_at_ms IS NULL",
@@ -666,23 +709,30 @@ class SessionInspection:
                 (message_id, context.tenant_id, session_id))).fetchone()
             if boundary is None:
                 raise LookupError("Message unavailable")
+            # Pre-fix recovery runs were prepended. Only those sessions
+            # require a bounded look ahead to disambiguate their echoes.
+            old = await (await conn.execute(
+                "SELECT 1 FROM session_runs WHERE session_id=? AND tenant_id=? "
+                "AND json_extract(metadata_json,'$.continuity_recovery')=1 "
+                "AND json_type(metadata_json,'$.journal_event_seqs') IS NULL LIMIT 1",
+                (session_id, context.tenant_id))).fetchone()
             rows = await (await conn.execute(
-                "SELECT id,run_id,role,text,author_kind,author_handle_snapshot,author_display,created_at_ms,"
-                "json_type(raw_envelope_json,'$.role') IS NULL AS canonical_input "
-                "FROM session_messages WHERE tenant_id=? AND session_id=? AND sequence<=? "
-                "AND visibility='user_visible' AND status<>'streaming' AND role IN ('user','assistant') "
-                "AND json_extract(raw_envelope_json,'$.from_history') IS NOT 1 "
-                "ORDER BY sequence,id LIMIT 5001",
-                (context.tenant_id, session_id, boundary["sequence"]))).fetchall()
+                "SELECT m.id,m.run_id,m.role,m.text,m.author_kind,m.author_handle_snapshot,m.author_display,"
+                "m.created_at_ms,coalesce(r.created_at_ms,m.created_at_ms) AS run_time,"
+                "json_extract(r.metadata_json,'$.continuity_recovery')=1 AND "
+                "json_type(r.metadata_json,'$.journal_event_seqs') IS NULL AS legacy_recovery,"
+                "json_type(m.raw_envelope_json,'$.role') IS NULL AS canonical_input "
+                "FROM session_messages m LEFT JOIN session_runs r "
+                "ON r.id=m.run_id AND r.session_id=m.session_id AND r.tenant_id=m.tenant_id "
+                "WHERE m.tenant_id=? AND m.session_id=? AND (? OR m.sequence<=?) "
+                "AND m.visibility='user_visible' AND m.status<>'streaming' AND m.role IN ('user','assistant') "
+                "AND json_extract(m.raw_envelope_json,'$.from_history') IS NOT 1 "
+                "ORDER BY m.sequence,m.id LIMIT 5001",
+                (context.tenant_id, session_id, old is not None, boundary["sequence"]))).fetchall()
             if len(rows) > 5000 or sum(len(row["text"] or "") for row in rows) > 4_000_000:
                 raise ValueError("Conversation prefix is too large to fork")
-            # Exclude sibling rows with a tied legacy sequence beyond the
-            # selected boundary; no timestamp or text matching.
-            prefix = []
-            for row in rows:
-                prefix.append(row)
-                if row["id"] == message_id:
-                    break
+            from .memory.history_view import fork_prefix
+            prefix = fork_prefix(rows, message_id)
             await conn._execute(guard_unscoped_history_transaction, conn._conn, session_id, {
                 "runs": [{"run_id": rid} for rid in {row["run_id"] for row in prefix} if rid],
             })

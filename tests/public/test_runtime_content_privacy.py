@@ -69,6 +69,37 @@ class RuntimePrivacy(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(restored.close)
         self.assertIsNone((await restored.get('run')).output)
         self.assertNotIn('PRIVATE CUSTOMER DATA',str(await restored.events('run')))
+        surfaces = frozenset({'terminal-public-run'})
+        ledger = SqliteContentPrivacyStore(restored.path, required_surfaces=surfaces)
+        self.assertEqual(await ledger.completed_redaction(self.request, required_surfaces=surfaces), result)
+
+    async def test_an_erasure_is_news_for_a_live_view(self):
+        """It rewrites content in place: no new journal row, no new status."""
+        from openagent_core.memory.db import MemoryDB
+        from openagent_core.workspace_administration import SessionInspection
+
+        class Allow:
+            async def authorize(self, *_, **__):
+                return True
+
+        await self.store.accept(RunRequest('run','session','key','UNRELATED HUMAN INPUT'),self.context)
+        await self.store.transition('run','running')
+        await self.store.begin_tool('run','shop',{'source_id':'shopify','name':'read'}, {})
+        await self.store.finish_tool('run','shop',result={'data':'PRIVATE CUSTOMER DATA'})
+        await self.store.append_event('run','run.stream',{'kind':'delta','text':'PRIVATE STREAM DELTA'})
+        await self.store.transition('run','cancelled')
+        memory = MemoryDB(str(self.store.path))
+        await memory.connect()
+        self.addAsyncCleanup(memory.close)
+        inspection = SessionInspection(memory, Allow())
+        self.assertIn('PRIVATE STREAM', str(await inspection.live_runs(self.context,'session')))
+        before = await inspection.live_state(self.context,'session')
+        self.assertEqual(before, await inspection.live_state(self.context,'session'))
+        await self.sink.capture('run',('shop',),(self.origin,))
+        await self.ledger.enqueue(self.request)
+        await self.ledger.process('event',(self.sink,),covered_surfaces=frozenset({'terminal-public-run'}))
+        self.assertNotEqual(before, await inspection.live_state(self.context,'session'))
+        self.assertNotIn('PRIVATE', str(await inspection.live_runs(self.context,'session')))
 
     async def test_capture_requires_terminal_exact_run_and_provider_invocation(self):
         await self.store.accept(RunRequest('run','session','key','human'),self.context)

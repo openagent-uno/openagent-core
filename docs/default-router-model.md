@@ -17,6 +17,28 @@ state, budget, required input modalities and host authorization still
 determine which routes can run. This also applies to previously stored
 catalog entries.
 
+## Delegated observations and unavailable members
+
+The coordinator sees the input modalities of catalog members. A delegated
+member receives the task and original attachments in a fresh session. Give
+it the verified target and relevant context explicitly. Earlier tool previews
+belong to the parent.
+
+The runtime checks active model cooldowns before delegating. A failed
+member returns a public error code and a message from Core's allowlist.
+The coordinator receives no provider diagnostics. In one parent run, the
+same failed task cannot start another child on the same member. A model or
+account availability failure also excludes that member for different tasks
+in the run. With cooldowns enabled, a cached team remembers an explicit
+`model_unavailable` refusal for two minutes in the same execution context.
+Changing the catalog rebuilds the team. A blocked request has
+`dispatched: false`. A dispatched child
+may already have taken actions. Check effects before continuing.
+
+The source test in `tests/public/test_team_model_catalog_delegation.py`
+uses the runtime and a scripted provider to verify one failed child, a safe
+reason visible to the coordinator and no repeated dispatch.
+
 ## Invariant
 
 - At most one model carries the flag. Setting it on one model clears it on

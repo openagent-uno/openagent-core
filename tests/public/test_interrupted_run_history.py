@@ -9,9 +9,7 @@ from openagent_core.core._run_state.base import RunContext, RunStatus
 from openagent_core.memory.sessions.agent import AgentSession
 from openagent_core.memory.sessions.interrupted import (
     INTERRUPTED_NOTE,
-    STOPPED_NOTE,
     consistent_prefix,
-    keep_interrupted_messages,
     recover_interrupted_messages,
 )
 from openagent_core.models.providers.message import Message
@@ -77,41 +75,17 @@ def test_recover_keeps_carried_history_and_the_runs_consistent_part():
 
 
 def test_cleanup_persists_the_live_messages_of_a_failed_run():
+    from openagent_core.core._runner.agent._run import _keep_interrupted_messages
+
     run = RunOutput(run_id="r", session_id="s", status=RunStatus.error)
     context = RunContext(run_id="r", session_id="s")
     context.messages = _turn("deploy") + [Message(role="assistant", tool_calls=[_call("q")])]
-    keep_interrupted_messages(run, context)
+    _keep_interrupted_messages(run, context)
     assert [m.role for m in run.messages] == ["user", "assistant", "tool", "tool"]
 
     completed = RunOutput(run_id="c", session_id="s", status=RunStatus.completed)
-    keep_interrupted_messages(completed, context)
+    _keep_interrupted_messages(completed, context)
     assert completed.messages is None
-
-
-def test_a_stopped_run_keeps_the_text_the_person_already_read():
-    run = RunOutput(run_id="r", session_id="s", status=RunStatus.cancelled, content="Cloning.The repository has")
-    context = RunContext(run_id="r", session_id="s")
-    context.messages = _turn("describe it")
-    context.messages[1].content = "Cloning."
-    keep_interrupted_messages(run, context)
-    assert [m.content for m in run.messages][-2:] == ["tests passed", "The repository has"]
-
-    session = AgentSession(session_id="s", runs=[])
-    session.upsert_run(run)
-    history = session.get_messages()
-    assert history[-1].content == f"The repository has\n\n{STOPPED_NOTE}"
-    # The stored answer stays what the person saw.
-    assert run.messages[-1].content == "The repository has"
-
-
-def test_a_stop_before_any_text_still_tells_the_model_it_was_interrupted():
-    run = RunOutput(run_id="r", session_id="s", status=RunStatus.cancelled, content="Run r was cancelled")
-    context = RunContext(run_id="r", session_id="s")
-    context.messages = _turn("describe it")
-    keep_interrupted_messages(run, context)
-    session = AgentSession(session_id="s", runs=[])
-    session.upsert_run(run)
-    assert [m.content for m in session.get_messages()][-2:] == ["tests passed", INTERRUPTED_NOTE]
 
 
 @pytest.mark.asyncio
@@ -170,6 +144,10 @@ async def test_cancelling_the_task_records_the_turn_before_the_next_one(tmp_path
         assert stored is not None and len(stored.runs) == 1
         history = stored.get_messages(skip_roles=["system"])
         assert history[0].content == "clone it"
-        assert history[-1].content == (f"partial work\n\n{STOPPED_NOTE}" if stream else INTERRUPTED_NOTE)
+        if stream:
+            assert [m.content for m in history].count("partial work") == 1
+            assert "interrupted" in history[-1].content
+        else:
+            assert history[-1].content == INTERRUPTED_NOTE
     finally:
         store.close()

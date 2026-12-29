@@ -158,6 +158,56 @@ def _allocate_revision(conn: Any, now_ms: int) -> int:
     return int(row[0])
 
 
+def advance_session_history(conn: Any, session_id: str, now_ms: int) -> None:
+    """Publish a native transcript change in the caller's write transaction.
+
+    The host owns admission to the activity feed. Internal sessions without
+    a feed item must stay unlisted. Never recreate withdrawn activity or
+    replace its authority, source identity or initial pagination revision.
+    """
+    revision = _allocate_revision(conn, now_ms)
+    _refresh_activity(conn, session_id, revision)
+
+
+def _refresh_activity(conn: Any, session_id: str, revision: int) -> None:
+    conn.execute(
+        """UPDATE activity_items AS a
+           SET occurred_at_ms=s.last_activity_at_ms,
+               updated_at_ms=max(s.updated_at_ms,s.last_activity_at_ms,a.updated_at_ms),
+               source_version=s.source_version, updated_revision=?,
+               status=(SELECT r.status FROM session_runs r WHERE r.session_id=s.id
+                       AND r.tenant_id=s.tenant_id ORDER BY r.ordinal DESC LIMIT 1)
+           FROM sessions_v2 s
+           WHERE s.id=? AND s.deleted_at_ms IS NULL AND s.visibility<>'quarantined'
+             AND a.tenant_id=s.tenant_id AND a.resource_type='session'
+             AND a.session_id=s.id AND a.resource_id=s.id
+             AND a.kind IN ('chat','delegated_session') AND a.deleted_at_ms IS NULL
+             AND a.visibility<>'quarantined'""",
+        (revision, session_id),
+    )
+
+
+def repair_session_activity(conn: Any) -> None:
+    """Catch up pre-existing native activity once, without rewriting sessions."""
+    if not conn.execute(
+        "INSERT OR IGNORE INTO runtime_storage_migrations VALUES('session-activity-v1')"
+    ).rowcount:
+        return
+    stale = conn.execute(
+        """SELECT s.id FROM activity_items a JOIN sessions_v2 s
+           ON s.id=a.session_id AND s.tenant_id=a.tenant_id AND s.id=a.resource_id
+           WHERE a.resource_type='session' AND a.kind IN ('chat','delegated_session')
+             AND a.deleted_at_ms IS NULL AND s.deleted_at_ms IS NULL
+             AND a.visibility<>'quarantined' AND s.visibility<>'quarantined'
+             AND s.last_activity_at_ms>a.occurred_at_ms
+             AND json_extract(s.metadata_json,'$.runtime_contract')=1"""
+    ).fetchall()
+    if stale:
+        revision = _allocate_revision(conn, int(time.time() * 1000))
+        for (session_id,) in stale:
+            _refresh_activity(conn, session_id, revision)
+
+
 def _mark_legacy_changes(
     conn: Any,
     session_id: str,

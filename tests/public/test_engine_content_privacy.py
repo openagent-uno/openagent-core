@@ -63,6 +63,38 @@ class EnginePrivacy(unittest.IsolatedAsyncioTestCase):
                    ToolExecution(tool_call_id='model-mail-call',tool_name='mail',tool_args={},result='UNRELATED MAIL RESULT')])
         self.session=AgentSession(session_id='session',agent_id='agent',user_id=principal.key,runs=[run],created_at=1,updated_at=1)
 
+    async def test_crash_recovery_does_not_duplicate_a_path_before_in_place_erasure(self):
+        from openagent_core.content_privacy import ContentRevision
+        from openagent_core.core._run_state.agent import RunInput
+        from openagent_core.core._run_state.base import RunStatus
+        from openagent_core.memory.db import MemoryDB
+
+        run = self.session.runs[0]
+        run.input = RunInput(input_content="HUMAN INPUT")
+        run.messages = None
+        run.status = RunStatus.running
+        with execution_scope(self.runtime, self.context, "run"):
+            self.db.upsert_session(self.session)
+        memory = MemoryDB(str(self.store.path))
+        self.assertEqual(await memory.recover_stale_session_runs("session"), 0)
+        origin = self.origin
+        request = PrivacyRequest("crash", origin.tenant_id, origin.source_id, origin.group_id,
+                                 origin.generation, "redact")
+        await self.store.transition("run", "cancelled")
+        await self.ledger.enqueue(request)
+        nodes = self.store.connection.execute(
+            "SELECT * FROM privacy_revisions WHERE sink='engine-history'"
+        ).fetchall()
+        self.assertTrue(nodes)
+        for node in nodes:
+            revision = ContentRevision(node["tenant"], node["artifact"], node["revision"], node["sink"], node["digest"])
+            self.assertEqual(await self.sink.apply(request, revision), "complete")
+        self.assertEqual(await memory.recover_stale_session_runs("session"), 0)
+        raw = self.db.get_session("session", deserialize=False)
+        self.assertIn("HUMAN INPUT", str(raw))
+        self.assertNotIn("PRIVATE DERIVED FINAL", str(raw))
+        self.assertNotIn("PRIVATE DERIVED FINAL", str(self.db.get_session("session").get_messages()))
+
     async def test_actual_engine_upsert_read_and_selective_redaction_preserve_human_and_other_provider(self):
         with execution_scope(self.runtime,self.context,'run'):
             self.db.upsert_session(self.session)
@@ -394,6 +426,32 @@ class EnginePrivacy(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('PRIVATE SHOP RESULT',compatibility)
         self.assertIn('HUMAN INPUT',compatibility)
         self.assertIn('UNRELATED MAIL RESULT',compatibility)
+
+    async def test_an_over_budget_history_keeps_tracked_results_whole_so_an_erasure_completes(self):
+        from unittest.mock import patch
+        from openagent_core.core import compaction
+        from openagent_core.content_privacy import ContentRevision
+        from openagent_core.runtime import runtime_scope
+        with execution_scope(self.runtime,self.context,'run'):
+            self.session.upsert_run(RunOutput(run_id='later',agent_id='agent',session_id='session',content='Later answer',
+                messages=[Message(role='user',content='Later'),Message(role='assistant',content='Later answer')]))
+            self.db.upsert_session(self.session)
+        await self.store.transition('run','success',output='PRIVATE DERIVED FINAL')
+        agent=SimpleNamespace(_db=SimpleNamespace(db_path=str(self.store.path)))
+        model=SimpleNamespace(model='fixture')
+        with (runtime_scope(self.runtime),patch.object(compaction,'_history_budget',return_value=1),
+              patch.object(compaction,'_OVER_BUDGET_TOOL_RESULT_CHARS',5)):
+            self.assertFalse(compaction.should_compact('session',model,agent=agent))
+            await compaction.compact('session',model,agent)
+        self.assertIn('PRIVATE SHOP RESULT',str(self.db.get_session('session',deserialize=False)))
+        request=PrivacyRequest('after-compaction','tenant','shopify/app','group',10,'redact')
+        await self.ledger.enqueue(request)
+        nodes=self.store.connection.execute("SELECT r.* FROM privacy_targets t JOIN privacy_revisions r ON t.tenant=r.tenant AND t.artifact=r.artifact AND t.revision=r.revision WHERE t.request_id=? AND r.sink='engine-history' ORDER BY r.rowid DESC",('after-compaction',)).fetchall()
+        self.assertTrue(nodes)
+        for node in nodes:
+            revision=ContentRevision(node['tenant'],node['artifact'],node['revision'],node['sink'],node['digest'])
+            self.assertEqual(await self.sink.apply(request,revision),'complete')
+        self.assertNotIn('PRIVATE SHOP RESULT',str(self.db.get_session('session',deserialize=False)))
 
     async def test_revocation_during_compaction_does_not_persist_generated_recap(self):
         from unittest.mock import patch

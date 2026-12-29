@@ -1,5 +1,19 @@
 # OpenAgent core documentation
 
+[Core 1.2.1](releases/v1.2.1.md) keeps disabled models out of backup routes.
+
+[Core 1.2.0](releases/v1.2.0.md) introduced the stable embedding release.
+
+[Core 1.2.0 beta 29](releases/v1.2.0-beta.29.md) handles stacked reminders and buffered corrections.
+
+[Core 1.2.0 beta 28](releases/v1.2.0-beta.28.md) reconciles admitted turns, interrupted tool groups and device observations.
+
+[Core 1.2.0 beta 27](releases/v1.2.0-beta.27.md) can publish
+structured credits alongside plain text and validate them during replay.
+
+[Core 1.2.0 beta 26](releases/v1.2.0-beta.26.md) supports durable redaction
+confirmation, protected PostgreSQL history and severity-only diagnostics.
+
 [Core 1.2.0 beta 25](releases/v1.2.0-beta.25.md) advances missed slots before scheduling starts.
 
 [Core 1.2.0 beta 22](releases/v1.2.0-beta.22.md) keeps the shared transaction probe off the event loop.
@@ -45,7 +59,7 @@ with authenticated read-only discovery and unchanged original execution bounds.
 
 [Core 1.1.2 source candidate](releases/v1.1.2.md) adds [explicit failed-operation recovery](durable-operations.md#explicit-recovery-of-a-failed-durable-operation-112) and [bounded transient wait transport recovery](staged-operations.md#transient-failures-of-a-read-only-wait-112). Publication and installed-cohort qualification are separate release gates.
 
-[Core 1.1.0](releases/v1.1.0.md) is the stable embedding release.
+[Core 1.1.0](releases/v1.1.0.md) introduced the stable 1.1 series.
 [Embedding beta 193](releases/v1.1.0-beta.193.md) qualifies the remote controller and private files on Windows.
 
 [Embedding beta 190](releases/v1.1.0-beta.190.md) adds native Windows locks and record replacement for computer state.

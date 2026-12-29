@@ -468,7 +468,11 @@ def build_session_projection(
                 fingerprint = _message_fingerprint(raw_message, role)
                 occurrence = current_counts.get(fingerprint, 0)
                 current_counts[fingerprint] = occurrence + 1
-                if occurrence < seen_message_counts.get(fingerprint, 0):
+                # Repeated authored text without a provider ID is still
+                # a separate occurrence in each direct turn.
+                if (raw_message.get("id") or raw_message.get("from_history")) and (
+                    occurrence < seen_message_counts.get(fingerprint, 0)
+                ):
                     skipped_message_passthrough[str(message_ordinal)] = raw_message
                     continue
                 source_message_id = str(raw_message.get("id") or "").strip()

@@ -18,10 +18,13 @@ By default, the model receives four discovery functions:
   capability words such as `create adset`. Omit `source_ref` and provide `query` to
   search across all currently authorized sources. Start with `limit=5` rather
   than listing each server. An empty query is allowed only for a selected source.
-- `tool_search_describe_tool(tool_ref)` resolves one current definition.
+- `tool_search_describe_tool(tool_ref)` resolves one current definition. It also
+  accepts an exact `source_ref` and `tool_name` pair without a reference. Supply
+  `target_label` if several destinations match. Discovery alone enables no actions.
 - `tool_search_call_tool(tool_ref, args)` invokes that exact instance and generation.
 
-The list response includes `total`, `has_more` and the current page. Page size
+The list response includes `total`, `has_more` and the current page. When more
+matches exist, pass `next_offset` as the next request's `offset`. Page size
 defaults to 20 and is bounded at 50, so a server with dozens of verbose schemas
 cannot truncate later references inside a provider result. Describe the selected
 entry if needed and call its exact reference in the same run. A revoked
@@ -218,10 +221,20 @@ model result pages.
 
 The shared model gateway also pages structured collections returned by tools
 that have no native pagination. This applies to exact and named model calls.
-The first response contains a projection in `result` and an
-`openagent_pages` entry for each shortened collection. Entries include the
-collection path, total item count and an opaque `result_cursor`. Pass that
-cursor alone to `tool_search_call_tool` to read more of the same result.
+The first response announces partial coverage before the projected `result`.
+Each shortened collection has an `openagent_pages` entry with its path,
+`returned` count, `total` and an opaque `result_cursor`. The projection
+adjusts adjacent boolean `truncated` and `complete` flags to describe what
+is visible. The stored source result remains intact.
+
+Pass the cursor alone to `tool_search_call_tool` to read more of the same
+collection. To search all saved rows including those on earlier pages, pass
+`result_query` alongside the cursor. A case-insensitive substring of up to
+128 characters matches values at any depth. The response reports `searched`
+rows and the number of matches in `total`. Continue with its cursor alone
+or change the query to search again. A miss applies only to the saved rows.
+The source itself might have returned a subset.
+
 Pages hold up to 20 items and aim for an 8,000-character budget. Items stay
 intact and the provider ceiling still applies to an exceptionally large item
 or a response whose scalar fields already exceed the ceiling.
@@ -232,6 +245,27 @@ binding, and never repeats the action. Cursors belong to the originating run
 and authority and expire when it ends. Hosts without a saved-invocation
 reader keep the original response. Programmatic calls, artifacts, media and
 opaque text keep their existing wire contracts.
+
+## Recovering from failed model requests
+
+A stale reference or an authorized source outage detected before execution
+produces a failed provider tool message with `dispatched: false`. Refresh
+discovery and check the same target. Programmatic lookup retains its status
+contract. A transport or publication exception after dispatch leaves the effect
+uncertain. During the turn the gateway blocks an identical request even through
+a named call or a newly issued reference. Verify current state before any
+further action. Hosts must still reconcile outstanding effects across turns.
+
+In the runtime's automatic asynchronous tool loop, two consecutive identical
+failed requests or missing previews prompt a change of approach. After three,
+the next decision is answer-only. A rejected request past the explicit tool
+budget also leads to an answer-only decision. A corrected argument or a
+different target breaks the repetition sequence. This guard does not convert
+an error into proof of success.
+
+Source tests in `tests/public/test_mcp_catalog.py` exercise a 30-row saved
+result, changing authorization, an uncertain effect across a reference
+refresh and a local provider simulation of repeated calls.
 
 ## Pool composition
 

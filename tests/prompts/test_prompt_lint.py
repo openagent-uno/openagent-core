@@ -143,6 +143,8 @@ class PromptLintTests(unittest.TestCase):
         for rule in ("use the narrowest kind that does the job",
                      "A read-only source is not the only way to act.",
                      "check whether another target in `<capabilities>`",
+                     "blank page says nothing about other profiles",
+                     "Check remaining result pages",
                      "After each action that changes something, check the result",
                      "Never type passwords, one-time codes or payment details",
                      "never\nsolve a CAPTCHA",

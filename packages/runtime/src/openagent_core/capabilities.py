@@ -887,6 +887,8 @@ class CapabilityCatalog:
             await recheck_definition()
 
         descriptor = self._descriptor(tool_ref, registration, definition)
+        from .read_convergence import model_tool_dispatched, reserve_model_tool
+        reserve_model_tool(call_id, descriptor, arguments)
         if durable:
             host = {"kind":"capability","device_label":registration.target_label,"source_id":registration.source_id}
             if registration.lease is not None:
@@ -932,6 +934,7 @@ class CapabilityCatalog:
             token = _current_tool_call.set(call_id if durable else None)
             decision_token = _decision_invocation.set(decision_invocation)
             try:
+                model_tool_dispatched(call_id)
                 result = await invoke(definition.name, copy.deepcopy(dict(arguments)), context)
             except ToolPreconditionFailed as error:
                 # Only the executor can attest that its operation rolled back.

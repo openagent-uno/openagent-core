@@ -10,54 +10,59 @@ close it with an explicit note that no final answer was produced.
 
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable, Iterable, List, Optional, Sequence
+from collections import Counter
+from typing import Iterable, List, Sequence
 
-from openagent_core.core._run_state.base import RunStatus
-from openagent_core.memory.sessions._synth import INTERRUPTED, completed_history_messages, streamed_text
 from openagent_core.models.providers.message import Message
 
 INTERRUPTED_NOTE = (
     "[This turn ended with an error or was cancelled before a final answer. "
     "The tool calls and results above did happen; do not assume they were undone.]"
 )
-STOPPED_NOTE = "[This answer was stopped here, before it was complete.]"
+
+PARTIAL_TOOL_NOTE = (
+    "[Interrupted tool group. Only matched results are shown. "
+    "Other effects are unknown. Verify them before repeating any action.]"
+)
 
 
-def _call_ids(message: Message) -> List[str]:
-    ids: List[str] = []
-    for call in message.tool_calls or []:
-        call_id = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
-        if call_id:
-            ids.append(str(call_id))
-    return ids
+def _call_id(call) -> str:
+    value = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+    return str(value) if value else ""
 
 
 def consistent_prefix(messages: Sequence[Message]) -> List[Message]:
-    """Return the longest prefix in which every tool call has its results.
+    """Return the prefix before the first incomplete or ambiguous group."""
+    return _prefix(messages, keep_paired=False)
 
-    Providers reject an assistant tool call without its tool results, and a
-    tool result without its call. The prefix ends before the first assistant
-    tool-call message whose results are incomplete.
-    """
+
+def _prefix(messages: Sequence[Message], *, keep_paired: bool) -> List[Message]:
+    """Only replay calls with exactly one matching result in their group."""
     kept: List[Message] = []
     index = 0
     while index < len(messages):
         message = messages[index]
         if message.role == "assistant" and message.tool_calls:
-            expected = set(_call_ids(message))
-            group = [message]
             cursor = index + 1
             while cursor < len(messages) and messages[cursor].role == "tool":
-                group.append(messages[cursor])
                 cursor += 1
-            answered = {str(m.tool_call_id) for m in group[1:] if m.tool_call_id}
-            if not expected or not expected.issubset(answered):
+            results = messages[index + 1:cursor]
+            requested = Counter(_call_id(call) for call in message.tool_calls)
+            answered = Counter(str(m.tool_call_id) for m in results if m.tool_call_id)
+            paired = {key for key, n in requested.items() if key and n == 1 and answered[key] == 1}
+            if len(paired) != len(message.tool_calls) or len(paired) != len(results):
+                if paired and keep_paired:
+                    # Do not mutate the source request, synthesize a missing
+                    # result, or expose an unrelated tool response.
+                    calls = [call for call in message.tool_calls if _call_id(call) in paired]
+                    kept.append(message.model_copy(update={"tool_calls": calls}))
+                    kept.extend(m for m in results if m.tool_call_id and str(m.tool_call_id) in paired)
+                    kept.append(Message(role="assistant", content=PARTIAL_TOOL_NOTE))
                 break
-            kept.extend(group)
+            kept.extend(messages[index:cursor])
             index = cursor
             continue
         if message.role == "tool":
-            # A result without its call cannot be replayed.
             break
         kept.append(message)
         index += 1
@@ -74,83 +79,15 @@ def recover_interrupted_messages(messages: Iterable[Message]) -> List[Message]:
     selected = [m for m in messages if m.add_to_agent_memory]
     carried = [m for m in selected if m.from_history]
     own = [m for m in selected if not m.from_history]
-    return carried + consistent_prefix(own)
+    return carried + _prefix(own, keep_paired=True)
 
 
 def interrupted_history(messages: Sequence[Message]) -> List[Message]:
     """The replayable history of an interrupted run, closed by a note."""
-    own = consistent_prefix([m for m in messages if not m.from_history])
+    own = _prefix([m for m in messages if not m.from_history], keep_paired=True)
     if not any(m.role == "user" for m in own):
         return []
     last = own[-1]
     if not (last.role == "assistant" and not last.tool_calls and last.content):
         own = own + [Message(role="assistant", content=INTERRUPTED_NOTE)]
     return own
-
-
-def run_history(run: Any) -> List[Message]:
-    """The messages of a stored run as the next turn must read them."""
-    if (getattr(run, "metadata", None) or {}).get(INTERRUPTED):
-        own = interrupted_history(list(run.messages or []))
-        if own and own[-1].role == "assistant" and own[-1].content != INTERRUPTED_NOTE:
-            # A copy: the stored answer stays what the person saw.
-            own[-1] = Message(role="assistant", content=f"{own[-1].content}\n\n{STOPPED_NOTE}")
-        return own
-    messages = completed_history_messages(run)
-    if getattr(run, "status", None) in (RunStatus.error, RunStatus.cancelled):
-        return interrupted_history(messages)
-    return messages
-
-
-def _unrecorded_answer(run: Any, messages: Sequence[Message]) -> str:
-    """The text streamed after the last complete model message.
-
-    A run's content accumulates every step's text, while each finished step is
-    already an assistant message.
-    """
-    text = streamed_text(run)
-    for message in messages:
-        if message.role != "assistant" or message.from_history or not isinstance(message.content, str):
-            continue
-        said = message.content.strip()
-        if said and text.startswith(said):
-            text = text[len(said):].lstrip()
-    return text
-
-
-def keep_interrupted_messages(run: Any, run_context: Optional[Any]) -> None:
-    """Persist the consistent part of a failed or cancelled run's messages.
-
-    ``run.messages`` is normally filled only after the model stream completes,
-    so a run that ends before that would be stored without the tool calls it
-    already executed and without the text the person already read.
-    """
-    if run.status not in (RunStatus.error, RunStatus.cancelled):
-        return
-    if run.messages or run_context is None or not run_context.messages:
-        return
-    run.messages = recover_interrupted_messages(run_context.messages)
-    # A failed run's content may be its error text, never an answer.
-    if run.status == RunStatus.cancelled:
-        partial = _unrecorded_answer(run, run.messages)
-        if partial:
-            run.messages.append(Message(role="assistant", content=partial))
-
-
-async def store_stopped_run(run: Any, session: Any, store: Callable[[], Awaitable[None]]) -> None:
-    """Record a run whose task is being cancelled, before the cancellation goes on.
-
-    A stop, a correction, a deadline and a parent that ends all cancel the task
-    from outside. Without this the turn would leave no trace in the session and
-    the next one would repeat work that already happened.
-    """
-    if session is None or run is None or run.status in (RunStatus.completed, RunStatus.error, RunStatus.paused):
-        return
-    from openagent_core.core.logging import elog
-    from openagent_core.persistence import complete_before_cancelling
-
-    run.status = RunStatus.cancelled
-    try:
-        await complete_before_cancelling(store())
-    except Exception as exc:  # noqa: BLE001 - the cancellation itself must go on
-        elog("runtime.stopped_run_not_stored", level="error", run_id=run.run_id, error_type=type(exc).__name__)

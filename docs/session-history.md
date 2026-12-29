@@ -154,7 +154,9 @@ and a fixed estimate per image. It preserves the latest four runs and summarizes
 the older span. When the preserved runs alone are over budget, tool results above
 4,000 characters are replaced by a pointer in all of them but the most recent;
 `OPENAGENT_COMPACTION_HISTORY_TOOL_RESULT_CHARS` sets that ceiling for every
-compaction instead, and `0` disables it.
+compaction instead, and `0` disables it. In a session whose content is tracked for
+selective erasure, results always stay whole: an erasure finds a stored value by its
+exact content.
 
 The request to the summarizing model has its own ceiling (16,000 tokens by
 default, `OPENAGENT_COMPACTION_SUMMARY_MAX_INPUT_TOKENS`), usually smaller than the
@@ -352,8 +354,8 @@ long turn stopped changing on screen until it finished.
 
 A host that keeps a live view open can call
 `SessionInspection.live_state(context, session_id)` first. It returns an opaque
-value that changes whenever `live_runs` has something new, at the cost of one
-indexed query. It carries no content and makes no access decision: compare it
+value that changes whenever `live_runs` has something new, including content that
+was erased in place, at the cost of a few indexed lookups. It carries no content and makes no access decision: compare it
 with the previous value, and call `live_runs`, which authorizes the reader, only
 when it differs. Read it before `live_runs`, so that a change made in between
 is found at the next look.
@@ -392,3 +394,24 @@ alive until release. Queued callers retain the same mutex during handoff,
 even if the first waiter is cancelled. Once the last reference is gone,
 the pool forgets the ID. Background compaction and event delivery therefore
 need no subsequent foreground turn to release an idle lock.
+
+## Interleaved history and activity
+
+In the SQLite operational reader, `transcript_after` returns optional
+presentation rows keyed by the ID of an authorized user or tool message.
+Append them immediately after that message. Keep the parent ID and ordinal
+for pagination, and use each supplemental ID for display identity only.
+These rows describe discovery, delegation and unfinished replies. They
+are never model input, executable tool requests or editable messages.
+On a stopped turn, earlier fragments keep their place between calls and
+carry `completeness: partial`. Only the last row marks the terminal outcome.
+A terminal turn without a saved answer can show its interrupted state even
+when no public prose survived. The reader omits private or ambiguous evidence,
+and checks a child session independently before exposing a link. If the
+journal exceeds the per-turn limits, the stored messages still stand.
+
+New native writes advance the history revision and update existing activity
+entries in the same transaction. On first open, a one-time repair catches
+up stale activity times for listed native sessions. It does not create feed
+entries for internal work, resurrect withdrawn entries or rewrite messages.
+See [history continuity](history-continuity.md) for the separate model view.
