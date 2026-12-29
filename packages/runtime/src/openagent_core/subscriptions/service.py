@@ -359,26 +359,50 @@ class SubscriptionService:
 
     async def models(self, *, account_id=None):
         # Before sign-in, the declared catalog is a credential-free preview.
-        # Signed-in Claude connections use the actual account's live catalog.
+        # A signed-in connection reports what its own account can use now: a
+        # provider retires models without notice, and advertising a retired one
+        # makes every conversation routed to it fail.
         if self._access_grant and self.provider == "codex":
-            models = await self.chat_capabilities(account_id=account_id)
-            if not models:
-                raise ValueError("Subscription model discovery failed; retry or reconnect the account")
-            return [{"id": identifier, "display_name": options.title or identifier,
-                     "kind": "llm", "catalog_source": "provider", "input_modalities": list(options.inputs)}
-                    for identifier, options in models.items()]
+            return await self._codex_models(account_id)
         if self.provider == "claude":
             from openagent_core.persistence import run_sync
             if await run_sync(self.manager.list_accounts):
                 return await self._claude_models(account_id=account_id)
+        elif await self._has_exact_codex_catalog(account_id):
+            entries = await self._codex_models(account_id)
+            if self.settings.image_enabled:
+                entries = [{**entry, "capabilities": ["chat", "image_generation"]} for entry in entries]
+            return entries + self._image_entries(entries)
         result = await self.request("GET", "/v1/models")
         entries = result.get("data", [])
+        return entries + self._image_entries(entries)
+
+    async def _has_exact_codex_catalog(self, account_id) -> bool:
+        """True when one signed-in account owns the answer and the host declared no list."""
+        from openagent_core.persistence import run_sync
+        from .codex.config import declared_models
+
+        if self.settings.models != declared_models():
+            return False
+        accounts = await run_sync(self.manager.list_accounts)
+        return sum(account.get("enabled") is not False and (account_id is None or account.get("id") == account_id)
+                   for account in accounts) == 1
+
+    async def _codex_models(self, account_id) -> list[dict]:
+        models = await self.chat_capabilities(account_id=account_id)
+        if not models:
+            raise ValueError("Subscription model discovery failed; retry or reconnect the account")
+        return [{"id": identifier, "display_name": options.title or identifier,
+                 "kind": "llm", "catalog_source": "provider", "input_modalities": list(options.inputs)}
+                for identifier, options in models.items()]
+
+    @staticmethod
+    def _image_entries(entries: list[dict]) -> list[dict]:
         # One upstream reasoning model may expose image generation too. Give that
         # capability its own typed catalog identity without colliding with text.
-        images = [{**entry, "id": "image/" + entry["id"], "kind": "image",
-                   "image_model_id": entry["id"], "display_name": entry["id"] + " · Images"}
-                  for entry in entries if "image_generation" in entry.get("capabilities", [])]
-        return entries + images
+        return [{**entry, "id": "image/" + entry["id"], "kind": "image",
+                 "image_model_id": entry["id"], "display_name": entry["id"] + " · Images"}
+                for entry in entries if "image_generation" in entry.get("capabilities", [])]
 
     async def start_sign_in(self):
         return await self.request("POST", "/admin/oauth/start")

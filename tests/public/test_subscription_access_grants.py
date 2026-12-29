@@ -63,6 +63,42 @@ async def test_codex_grant_models_come_from_exact_authenticated_catalog(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_signed_in_codex_connection_reports_its_live_catalog_not_the_preview(tmp_path):
+    from openagent_core.subscriptions.codex.config import declared_models
+
+    service = SubscriptionService("codex", tmp_path / "store.json")
+    preview = [model["id"] for model in await service.models()]
+    assert set(declared_models()) <= set(preview)
+    status = [200]
+    service._catalog_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(
+        status[0], json={"models": [{"slug": "gpt-fixture", "display_name": "Account model", "visibility": "list",
+                                     "input_modalities": ["text", "image"]}]})))
+    accounts = [{"id": "exact", "enabled": True, "account_id": "fixture-workspace"}]
+    try:
+        with patch("openagent_core.subscriptions.codex.codex_backend.catalog_client_version",
+                   new=AsyncMock(return_value="0.149.0")), \
+             patch.object(type(service.manager), "list_accounts", lambda self: accounts), \
+             patch.object(type(service.manager), "get_account_token", lambda self, identifier: "fixture-token"):
+            models = {model["id"]: model for model in await service.models(account_id="exact")}
+            assert set(models) == {"gpt-fixture", "image/gpt-fixture"}
+            assert models["gpt-fixture"]["input_modalities"] == ["text", "image"]
+            assert models["image/gpt-fixture"]["kind"] == "image"
+            assert models["image/gpt-fixture"]["image_model_id"] == "gpt-fixture"
+            # A failed live read is an error, never the preview presented as fact.
+            service._chat_catalog.clear()
+            status[0] = 503
+            with pytest.raises(ValueError, match="discovery failed"):
+                await service.models(account_id="exact")
+            # Several accounts share no entitlement, and a host-declared list wins.
+            accounts.append({"id": "other", "enabled": True})
+            assert [model["id"] for model in await service.models()] == preview
+            service.settings.models = ["host-choice"]
+            assert (await service.models(account_id="exact"))[0]["id"] == "host-choice"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('vendor', ['claude', 'codex'])
 async def test_access_grant_is_exact_ephemeral_and_cannot_manage_accounts(tmp_path, vendor):
     path = tmp_path / 'private' / 'admission'

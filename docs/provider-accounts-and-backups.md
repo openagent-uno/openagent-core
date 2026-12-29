@@ -116,7 +116,10 @@ this lane because Core owns the retry and fallback policy. Manual requests keep
 their provider settings. A provider failure never stops the Runtime service.
 
 Automatic recovery covers quota/rate limits, connection/server failures,
-rejected credentials and known unavailable-model responses. Malformed requests,
+rejected credentials and unavailable-model responses. A structured code
+(`model_not_found`, `model_not_supported`, `unsupported_model`,
+`model_not_available` or `subscription_model_unavailable`) identifies the last
+case whatever the message says. Malformed requests,
 content refusals and arbitrary permission errors are surfaced. Local request
 markers do not count as provider output. Once provider output or a tool has been
 committed, Core does not replay the tool loop on another model. Non-streaming

@@ -11,7 +11,7 @@ Three things it will not tolerate (verified against a Pro account, 2026-08-22):
      Reasoning ``effort`` is the only generation knob.
   2. Non-Codex model ids — 400 "not supported when using Codex with a ChatGPT
      account". ``gpt-5.6-codex`` and plain ``gpt-5.6`` are both rejected;
-     ``gpt-5.6-sol``, ``gpt-5.6-luna`` and ``gpt-5.3-codex-spark`` work.
+     the accepted ids are the account's own live model catalog.
   3. ``stream: false`` — there is no non-streaming mode. A non-streamed caller
      is served by aggregating the SSE here.
 

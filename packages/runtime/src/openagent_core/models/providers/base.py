@@ -43,6 +43,7 @@ from openagent_core.stream.media import Audio, File, Image, Video
 from openagent_core.core.metrics import MessageMetrics, ModelType, ToolCallMetrics
 from openagent_core.models.providers.message import Citations, Message
 from openagent_core.models.providers.response import ModelResponse, ModelResponseEvent, ToolExecution
+from openagent_core.models.providers.tool_previews import TOOL_PREVIEW_NOTICE, limit_tool_previews
 from openagent_core.core._run_state.agent import CustomEvent, RunContentEvent, RunOutput, RunOutputEvent
 from openagent_core.core._run_state.requirement import RunRequirement
 from openagent_core.core._run_state.team import RunContentEvent as TeamRunContentEvent
@@ -769,6 +770,7 @@ class Model(ABC):
             log_debug(f"{self.get_provider()} Response Start", center=True, symbol="-")
             log_debug(f"Model: {self.id}", center=True, symbol="-")
 
+            limit_tool_previews(messages)
             _log_messages(messages)
             model_response = ModelResponse()
 
@@ -993,6 +995,7 @@ class Model(ABC):
 
             log_debug(f"{self.get_provider()} Async Response Start", center=True, symbol="-")
             log_debug(f"Model: {self.id}", center=True, symbol="-")
+            limit_tool_previews(messages)
             _log_messages(messages)
             model_response = ModelResponse()
 
@@ -1483,6 +1486,7 @@ class Model(ABC):
 
             log_debug(f"{self.get_provider()} Response Stream Start", center=True, symbol="-")
             log_debug(f"Model: {self.id}", center=True, symbol="-")
+            limit_tool_previews(messages)
             _log_messages(messages)
 
             _tool_dicts = self._format_tools(tools) if tools is not None else []
@@ -1769,6 +1773,7 @@ class Model(ABC):
 
             log_debug(f"{self.get_provider()} Async Response Stream Start", center=True, symbol="-")
             log_debug(f"Model: {self.id}", center=True, symbol="-")
+            limit_tool_previews(messages)
             _log_messages(messages)
 
             _tool_dicts = self._format_tools(tools) if tools is not None else []
@@ -3188,12 +3193,13 @@ class Model(ABC):
                 omitted.append(f"{len(items)} {modality}")
 
         if included or omitted:
-            notice = "Take note of the following content" if included else ""
+            notice = TOOL_PREVIEW_NOTICE if included else ""
             if omitted:
                 notice += (" Tool previews unavailable to this model: " + ", ".join(omitted)
                            + ". Use the tool's text result or an authorized alternative. "
                              "Do not infer the contents of an unavailable preview.")
             messages.append(Message(role="user", content=notice.strip(), **included))
+            limit_tool_previews(messages)
 
     def get_system_message_for_model(self, tools: Optional[List[Any]] = None) -> Optional[str]:
         return self.system_prompt

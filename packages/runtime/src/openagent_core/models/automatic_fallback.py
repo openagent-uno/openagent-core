@@ -6,12 +6,17 @@ from copy import copy
 from .catalog import iter_configured_models, _iter_provider_entries
 from .media_capabilities import input_modalities_for, native_modalities_for_payload
 from .providers.fallback import FallbackConfig
+from ..subscriptions.errors import MISSING_MODEL_CODES
 
 
 def unavailable_model_error(error) -> bool:
     """Connection/model failures, never a content refusal or malformed request."""
     status = getattr(error, "status_code", None)
     if status == 401:
+        return True
+    # A structured code names the refusal exactly; the wording around it is the
+    # provider's (or a relay's) to change and must not decide recovery.
+    if getattr(error, "code", None) in MISSING_MODEL_CODES:
         return True
     message = str(getattr(error, "message", error)).lower()
     if status in {400, 403, 404}:

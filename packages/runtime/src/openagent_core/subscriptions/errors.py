@@ -32,6 +32,9 @@ MESSAGES = {
 # A 429 whose reset is further away than this is a usage window, not a burst.
 USAGE_WINDOW_S = 15*60
 _MISSING_MODEL_CODES = {'model_not_found','model_not_supported','unsupported_model','model_not_available'}
+# Every structured way a provider or this relay says "this model does not exist
+# for this account". Automatic routing recovers from these, never from wording.
+MISSING_MODEL_CODES = frozenset(_MISSING_MODEL_CODES | {MODEL_UNAVAILABLE})
 _CODEX_MODEL_REFUSAL = re.compile(r"""\b(?:the\s+)?['"][^'"]{1,160}['"]\s+model is not (?:supported|available)\b""")
 
 

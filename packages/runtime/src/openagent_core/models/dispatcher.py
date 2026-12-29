@@ -58,6 +58,7 @@ from openagent_core.models.catalog import (
     CatalogModel,
     FRAMEWORK_API_BASED,
     FULL_SESSION_HISTORY_RUNS,
+    rolling_summary_needed,
     RUNTIME_SESSION_USER_ID,
     framework_of,
     iter_configured_models,
@@ -1107,6 +1108,12 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         from openagent_core.tool_scope import current_capability_sources
         source_scope = current_capability_sources()
         sys_key = _system_cache_key(system)
+        # The prompt no longer names the run. A runtime still belongs to one:
+        # what it captured when it was built is never carried to another run.
+        from openagent_core.runtime import current_run_id
+        run_id = current_run_id()
+        if run_id is not None:
+            sys_key += "\0run:" + run_id
         if source_scope is not None:
             sys_key += "\0" + json.dumps(sorted(source_scope), separators=(",", ":"))
         cached = self._session_runtime.get(session_id)
@@ -1298,7 +1305,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
             add_member_tools_to_context=True,
             add_history_to_context=True,
             num_history_runs=self._history_runs,
-            enable_session_summaries=True,
+            enable_session_summaries=rolling_summary_needed(self._history_runs),
             markdown=False,
         )
         # Trusted construction-time binding, separate from legacy/model-visible

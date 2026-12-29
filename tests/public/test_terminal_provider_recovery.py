@@ -179,7 +179,8 @@ async def test_native_cancelled_actual_runner_persists_session_before_propagatio
             # The adapter must retain that envelope, without changing history.
             assert raw["runs"][0]["content"] == "partial work"
             if team:
-                assert any(message.role == "assistant" and message.content == "partial work"
+                # What the next turn reads: the partial answer, marked as stopped.
+                assert any(message.role == "assistant" and message.content.startswith("partial work\n\n[")
                            for message in history.get_messages())
         generate.assert_not_called()
     finally:

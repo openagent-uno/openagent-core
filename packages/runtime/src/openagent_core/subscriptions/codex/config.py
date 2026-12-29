@@ -4,8 +4,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
-def _parse_models() -> List[str]:
-    return ['gpt-5.6-sol', 'gpt-5.6-sol:low', 'gpt-5.6-sol:high', 'gpt-5.6-sol:xhigh', 'gpt-5.6-luna', 'gpt-5.3-codex-spark']
+def declared_models() -> List[str]:
+    """Credential-free preview; a signed-in account answers from its live catalog."""
+    return ['gpt-6.1-sol', 'gpt-6.1-sol:low', 'gpt-6.1-sol:high', 'gpt-6.1-sol:xhigh', 'gpt-6-luna', 'gpt-5.6-luna']
 
 def _parse_model_map() -> Dict[str, str]:
     return {}
@@ -37,7 +38,7 @@ class Settings:
     account_rate_limit_cooldown: float = 360.0
     account_rate_limit_max_cooldown: float = 10800.0
     account_rate_limit_probe_seconds: float = 120.0
-    image_model: str = 'gpt-5.6-sol'
+    image_model: str = 'gpt-6.1-sol'
     image_enabled: bool = True
     usage_enabled: bool = True
     usage_file: Optional[str] = None
@@ -47,5 +48,5 @@ class Settings:
     realtime_hold_seconds: float = 1200.0
     realtime_voice: str = ''
     realtime_instructions: str = ''
-    models: List[str] = field(default_factory=_parse_models)
+    models: List[str] = field(default_factory=declared_models)
     model_map: Dict[str, str] = field(default_factory=_parse_model_map)

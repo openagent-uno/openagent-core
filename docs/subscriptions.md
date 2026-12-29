@@ -85,8 +85,12 @@ and redirect options. Return no credential material to the browser. The host
 owns encrypted custody and access policy. These operations open no listener
 and read no token file or environment configuration.
 
-Calling `models(account_id=...)` on a grant service discovers the authenticated
-provider's model catalog. `accounts()` includes usage windows observed on its
+Calling `models(account_id=...)` on a grant service, or on a connection whose
+request resolves to one signed-in account, discovers the authenticated
+provider's model catalog. Providers retire models without notice, so a failed
+live read raises instead of presenting the built-in list as fact. The built-in
+list is only a credential-free preview before sign-in, or the answer when a host
+declares its own `models` setting or several accounts match the request. `accounts()` includes usage windows observed on its
 calls when the provider reported them. Each grant starts with an empty reading.
 
 `openagent_core.subscriptions.errors.SubscriptionError` provides sanitized

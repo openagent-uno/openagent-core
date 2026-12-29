@@ -634,9 +634,9 @@ def create_app(settings, *, token_manager=None, metrics_state=None, usage_ledger
         "web_search",
     ]
     _MODEL_CAPABILITIES = {
-        "gpt-5.6-sol": _TEXT_CAPABILITIES,
+        "gpt-6.1-sol": _TEXT_CAPABILITIES,
+        "gpt-6-luna": _TEXT_CAPABILITIES,
         "gpt-5.6-luna": _TEXT_CAPABILITIES,
-        "gpt-5.3-codex-spark": _TEXT_CAPABILITIES,
     }
     # Not text models: they are what /v1/realtime/calls and /v1/images/generations
     # resolve to, and they are listed so a capability lookup finds them.

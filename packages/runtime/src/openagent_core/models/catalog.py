@@ -70,6 +70,17 @@ DEFAULT_MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
 RUNTIME_SESSION_USER_ID = "openagent"
 FULL_SESSION_HISTORY_RUNS = 10_000_000
 
+
+def rolling_summary_needed(history_runs: int) -> bool:
+    """Whether older turns are left out of the replay and need a summary.
+
+    The summary is one more model call over the whole conversation, awaited
+    before each turn can finish, and its text changes the start of every
+    request. With the whole transcript replayed it says nothing new: compaction
+    is what shortens long sessions.
+    """
+    return history_runs < FULL_SESSION_HISTORY_RUNS
+
 # OpenAgent vocabulary:
 #   - **provider**  : the model's vendor / owner (anthropic, openai, google, …).
 #   - **framework** : the adapter OpenAgent uses to instantiate the runtime

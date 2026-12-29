@@ -222,6 +222,68 @@ class AutomaticEligibilityTests(unittest.TestCase):
         finally:reset_breaker()
 
 
+class RetiredModelTests(unittest.IsolatedAsyncioTestCase):
+    """A provider that retires a model must not silence every conversation using Auto."""
+
+    def test_structured_refusals_are_recognised_without_provider_wording(self):
+        from openagent_core.core.runtime_errors import ModelProviderError
+        from openagent_core.models.automatic_fallback import unavailable_model_error
+        from openagent_core.subscriptions.errors import MESSAGES, MODEL_UNAVAILABLE, REFUSED
+
+        def failure(code, message, status=404):
+            error = ModelProviderError(message, status_code=status)
+            error.code = code
+            return error
+
+        self.assertTrue(unavailable_model_error(failure(MODEL_UNAVAILABLE, MESSAGES[MODEL_UNAVAILABLE])))
+        self.assertTrue(unavailable_model_error(failure("model_not_supported", "Unavailable here", 400)))
+        self.assertFalse(unavailable_model_error(failure(REFUSED, MESSAGES[REFUSED], 400)))
+        self.assertFalse(unavailable_model_error(failure("context_length_exceeded", "Too long", 400)))
+
+    async def test_auto_answers_with_an_enabled_model_when_the_default_is_retired(self):
+        from unittest.mock import patch
+
+        from openagent_core.core.runtime_errors import ModelProviderError
+        from openagent_core.models.automatic_fallback import automatic_fallback_config
+        from openagent_core.models.providers.fallback import (
+            acall_model_stream_with_fallback, acall_model_with_fallback, reset_breaker,
+        )
+        from openagent_core.models.providers.message import Message
+        from openagent_core.models.providers.openai.chat import OpenAIChat
+        from openagent_core.models.providers.response import ModelResponse
+        from openagent_core.subscriptions.errors import MESSAGES, MODEL_UNAVAILABLE
+
+        self.addCleanup(reset_breaker)
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                reset_breaker()
+                config = automatic_fallback_config(_catalog(), None)
+                primary = config.on_error[0]
+                attempts = []
+
+                async def respond(model, **kwargs):
+                    attempts.append(model.id)
+                    if model is primary:
+                        error = ModelProviderError(MESSAGES[MODEL_UNAVAILABLE], status_code=404)
+                        error.code = MODEL_UNAVAILABLE
+                        raise error
+                    return ModelResponse(content="accepted")
+
+                async def stream(model, **kwargs):
+                    yield await respond(model, **kwargs)
+
+                request = {"messages": [Message(role="user", content="hello")],
+                           "assistant_message": Message(role="assistant")}
+                with patch.object(OpenAIChat, "aresponse", respond), patch.object(OpenAIChat, "aresponse_stream", stream):
+                    if streaming:
+                        events = [event async for event in acall_model_stream_with_fallback(primary, config, **request)]
+                        content = [event.content for event in events if event.content]
+                    else:
+                        content = [(await acall_model_with_fallback(primary, config, **request)).content]
+                self.assertEqual(content, ["accepted"])
+                self.assertEqual(len(attempts), 2)
+
+
 class AutomaticToolRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_only_catalog_rows_can_serve_tool_requests_and_backups(self):
         from unittest.mock import patch
