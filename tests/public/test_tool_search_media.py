@@ -476,10 +476,15 @@ class ToolSearchMediaTests(unittest.IsolatedAsyncioTestCase):
                         followup = body["messages"][-1]
                         if "image" in modalities:
                             self.assertEqual(followup["content"][-1]["type"], "image_url")
+                            self.assertIn("Frame captured.", body["messages"][-2]["content"])
                         else:
+                            self.assertEqual(followup["role"], "tool")
+                            self.assertEqual(followup["tool_call_id"], "call_frame")
+                            self.assertIn("Frame captured.", followup["content"])
                             self.assertIn("1 image", followup["content"])
+                            self.assertIn("Do not infer", followup["content"])
+                            self.assertEqual([m["role"] for m in body["messages"]].count("user"), 1)
                             self.assertNotIn("data:image", json.dumps(body))
-                        self.assertIn("Frame captured.", body["messages"][-2]["content"])
                         delta, finish = {"content": "Completed."}, "stop"
                     chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
                              "model": "fixture", "choices": [{"index": 0, "delta": delta,

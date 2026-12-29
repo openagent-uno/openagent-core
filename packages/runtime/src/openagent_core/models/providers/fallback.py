@@ -942,6 +942,30 @@ def _health_id(model):
     return hashlib.sha256(str(scope).encode()).hexdigest()[:24] + ':' + _route_id(model)
 
 
+def remember_member_refusal(team, model_ref, context):
+    """Keep one short-lived refusal per cached member and never share it across callers."""
+    cache = getattr(team, "_runtime_member_refusals", None)
+    if cache is not None and _breaker_enabled():
+        cache[model_ref] = (context.coalescing_key, time.monotonic() + _BREAKER_BASE_SECONDS)
+
+
+def member_cooldown_code(team, model_ref, model, context):
+    """Consult this session's refusal and Auto's scoped connection health."""
+    if not _breaker_enabled():
+        return None
+    entry = getattr(team, "_runtime_member_refusals", {}).get(model_ref)
+    if entry is not None and entry[0] == context.coalescing_key and time.monotonic() < entry[1]:
+        return "model_unavailable"
+    if getattr(model, "_openagent_health_scope", None) is None:
+        return None
+    key = _health_id(model)
+    with _breaker_lock:
+        entry = _breaker.get(key)
+        if entry and time.monotonic() < entry[0]:
+            return _breaker_public_codes.get(key, "model_unavailable")
+    return None
+
+
 def _committed_tools(kwargs, initial_messages):
     for message in (kwargs.get('messages') or [])[initial_messages:]:
         value = message.get if isinstance(message, dict) else lambda key: getattr(message, key, None)

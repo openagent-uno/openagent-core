@@ -371,6 +371,56 @@ class TeamModelCatalogDelegation(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(ANSWER, str(children[0].output))
         await self.assert_host_only_namespace(self.active, session_count=2)
 
+    async def test_unavailable_member_reports_safe_code_and_is_not_respawned(self):
+        from openagent_core.core.public_errors import RunTurnError
+        respond = self.io.response
+        offered = []
+
+        def repeat(ref, tools):
+            context = current_execution_context()
+            if context.parent_run_id is not None:
+                # The child has been durably admitted and reached the model.
+                respond(ref, tools)
+                raise RunTurnError("private provider detail", code="model_unavailable")
+            offered.append(bool(tools))
+            if not tools:
+                return ModelResponse(role="assistant", content="The specialist is unavailable.")
+            if len(offered) > 3:
+                raise AssertionError("The failed delegation must converge")
+            self.io.delegated.clear()
+            decision = respond(ref, tools)
+            decision.tool_calls[0]["id"] = f"attempt-{len(offered)}"
+            return decision
+
+        with patch.object(self.io, "response", repeat):
+            result = await self.run_turn()
+        self.assertEqual(result.status, "success")
+        # A separate summary call can follow the final, answer-only pass.
+        self.assertEqual(offered[:4], [True, True, True, False])
+        self.assertFalse(any(offered[4:]))
+        child, = await self.active.runtime.children("parent-run", self.context)
+        self.assertEqual(child.output["error_code"], "model_unavailable")
+        self.assertEqual(sum(call[0] == MEMBER_REF for call in self.io.calls), 1)
+        results = {m.tool_call_id: m for prompt in self.io.prompts for m in prompt if m.role == "tool"}
+        self.assertEqual(len(results), 3)
+        for index, event in enumerate(results.values()):
+            self.assertTrue(event.tool_call_error)
+            safe = json.loads(event.content)
+            self.assertEqual(safe["error_code"], "model_unavailable")
+            self.assertEqual(safe["dispatched"], index == 0)
+            self.assertNotIn("private provider detail", str(safe))
+        self.assertTrue(any("Supported inputs:" in str(m.content)
+                            for prompt in self.io.prompts for m in prompt if m.role == "system"))
+        await self.run_turn(run_id="immediate-followup")
+        self.assertFalse(await self.active.runtime.children("immediate-followup", self.context))
+        from openagent_core.models.providers.fallback import member_cooldown_code
+        team = self.active.dispatcher.build_override_model(LEADER_REF)._session_runtime[self.context.session_id]
+        self.assertEqual(member_cooldown_code(team, MEMBER_REF, None, self.context), "model_unavailable")
+        other = replace(self.context, scopes=("fixture:other",))
+        self.assertIsNone(member_cooldown_code(team, MEMBER_REF, None, other))
+        team._runtime_member_refusals[MEMBER_REF] = (self.context.coalescing_key, 0)
+        self.assertIsNone(member_cooldown_code(team, MEMBER_REF, None, self.context))
+
     async def test_catalog_and_automatic_routes_authorize_the_complete_execution_audience(self):
         from openagent_core.contracts import AuthorizationDenied
         from openagent_core.models.catalog_routes import authorized_model_use

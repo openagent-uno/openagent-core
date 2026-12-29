@@ -882,6 +882,8 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         # for the entire external service webhook lane while it burned 412M input tokens.
         self._budget = budget
         self._session_runtime: dict[str, Any] = {}  # session_id → Team or fallback
+        # A refreshed system prompt can rebuild the team between two turns.
+        self._session_member_refusals: dict[str, dict[str, tuple[str, float]]] = {}
         # session_id → stable hash of the system prompt the cached runtime
         # was built with; used to invalidate when the system prompt
         # changes (e.g. a workflow ai-prompt block with different system).
@@ -979,6 +981,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         """
         self._retired_runtimes.extend(self._session_runtime.values())
         self._session_runtime.clear()
+        self._session_member_refusals.clear()
         self._sessions.idle.clear()
         self._session_system_key.clear()
         self._session_media_key.clear()
@@ -1237,7 +1240,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
             self._build_agent_for(
                 e,
                 name=_member_identifier(e.runtime_id),
-                role=_build_role_blurb(e),
+                role=f"{_build_role_blurb(e)}. Supported inputs: {', '.join(sorted(input_modalities_for(e)))}.",
                 system=_compose_member_system(system, _build_role_blurb(e)),
                 db=member_db,
             )
@@ -1308,6 +1311,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
             id(leader_agent): entry.runtime_id,
             **{id(member): e.runtime_id for member, e in zip(members, members_catalog)},
         }
+        team._runtime_member_refusals = self._session_member_refusals.setdefault(session_id, {})
         self._session_runtime[session_id] = team
         self._session_system_key[session_id] = sys_key
         self._session_media_key[session_id] = required_modalities
@@ -1387,6 +1391,7 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         self._sessions.idle.pop(session_id, None)
         self._session_handles.pop(session_id, None)
         runtime = self._session_runtime.pop(session_id, None)
+        self._session_member_refusals.pop(session_id, None)
         self._session_system_key.pop(session_id, None)
         self._session_media_key.pop(session_id, None)
         self._session_runtime_entry.pop(session_id, None)

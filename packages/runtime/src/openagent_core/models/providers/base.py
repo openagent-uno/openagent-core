@@ -2223,6 +2223,28 @@ class Model(ABC):
         # every provider hands back to the model, and it is re-sent on every
         # following step of the turn. See src/core/tool_output.py.
         from openagent_core.core.tool_output import cap_tool_output
+        from openagent_core.read_convergence import tool_obstacle
+
+        # Decide this before grouping media across a batch. Keep the notice
+        # with its own tool, not in a synthetic user request. The execution
+        # record and the user's attachments retain the original media.
+        if self.tool_input_modalities is not None:
+            media = {"image": images, "video": videos, "audio": audios, "file": files}
+            omitted = []
+            for kind, values in media.items():
+                if values and kind not in self.tool_input_modalities:
+                    omitted.append(f"{len(values)} {kind}")
+                    media[kind] = None
+            if omitted:
+                images, videos, audios, files = media.values()
+                output = ("Tool previews unavailable to this model: " + ", ".join(omitted)
+                          + ". Do not infer their contents or repeat the capture. Use an authorized text "
+                            "or accessibility result, or ask an image-capable member to inspect the exact "
+                            "target if available. The member cannot see this preview automatically.\n"
+                          + str(output or ""))
+                tool_obstacle(function_call.call_id, "missing_preview")
+        if not success or mcp_failed:
+            tool_obstacle(function_call.call_id, "failure")
 
         return Message(
             role=self.tool_message_role,
@@ -2240,6 +2262,8 @@ class Model(ABC):
         )
 
     def create_tool_call_limit_error_result(self, function_call: FunctionCall) -> Message:
+        from openagent_core.read_convergence import tool_obstacle
+        tool_obstacle(function_call.call_id, "limit")
         return Message(
             role=self.tool_message_role,
             content=f"Tool call limit reached. Tool call {function_call.function.name} not executed. Don't try to execute it again.",

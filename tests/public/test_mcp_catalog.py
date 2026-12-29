@@ -208,6 +208,146 @@ class CatalogAdapters(unittest.IsolatedAsyncioTestCase):
                 await call(result_cursor=info["result_cursor"])
         self.assertEqual(self.calls, [{}])
 
+    async def test_search_saved_pages_before_concluding_an_item_is_absent(self):
+        windows = [{"id": i, "app": "Viewer" if i in (0, 20, 24) else "Editor"} for i in range(30)]
+        original = {"windows": windows, "truncated": False}
+
+        async def collect(arguments, context):
+            self.calls.append(arguments)
+            return {"content": [{"type": "text", "text": json.dumps(original)}]}
+
+        source = FunctionSource((ToolDefinition("inspect", "List records", {"type": "object"}),),
+                                {"inspect": collect})
+        self.catalog.register("desktop", source, source, target_label="device")
+        tools = build_runtime_toolkit(pool=self.pool).async_functions
+        call = tools["tool_search_call_tool"].entrypoint
+        describe = tools["tool_search_describe_tool"].entrypoint
+        with execution_scope(self.runtime, self.context, "run"):
+            ref = (await describe(source_ref="desktop", tool_name="inspect", target_label="device"))["tool_ref"]
+            with self.assertRaises(ValueError):
+                await describe(tool_ref=ref, source_ref="desktop")
+            with self.assertRaises(LookupError):
+                await describe(source_ref="desktop", tool_name="inspect", target_label="other")
+            first = await call(tool_ref=ref)
+            self.assertTrue(first["result"]["truncated"])
+            info, = first["openagent_pages"]
+            self.assertEqual((info["returned"], info["total"]), (20, 30))
+            cursor = info["result_cursor"]
+            self.assertLessEqual(len(cursor), 24)
+            with self.assertRaises(ValueError):
+                await call(tool_ref=ref, result_query="viewer")
+            with self.assertRaises(ValueError):
+                await call(result_cursor=cursor, result_query=" ")
+            result = await call(result_cursor=cursor, result_query="vieWEr")
+            self.assertEqual([w["id"] for w in result["items"]], [0, 20, 24])
+            self.assertEqual((result["searched"], result["total"]), (30, 3))
+            self.assertEqual((await call(result_cursor=cursor, result_query="missing"))["items"], [])
+            self.assertEqual((await call(result_cursor=cursor, result_query="app"))["items"], [])
+            edits = await call(result_cursor=cursor, result_query="editor")
+            rest = await call(result_cursor=edits["result_cursor"])
+            self.assertEqual(edits["items"] + rest["items"], [w for w in windows if w["app"] == "Editor"])
+            self.assertIsNone(rest["result_cursor"])
+            self.policy.denied.add("tool.publish")
+            with self.assertRaises(PermissionError):
+                await call(result_cursor=cursor, result_query="viewer")
+            self.assertEqual(json.loads(self.runtime.events[-1][3]["result"]["content"][0]["text"]), original)
+            self.assertEqual(self.calls, [{}])
+
+    async def test_dispatch_with_lost_receipt_cannot_be_replayed_by_name_or_fresh_reference(self):
+        from openagent_core import DiscoveryPresentation
+        pool = MCPPool([])
+        pool.configure_discovery(DiscoveryPresentation(named_calls="authorized"))
+        pool.bind_capability_catalog(self.catalog)
+
+        async def submit(arguments, context):
+            self.calls.append(arguments)
+            raise ConnectionError("private transport detail")
+
+        source = FunctionSource((ToolDefinition("submit", "Submit", {"type": "object"}),),
+                                {"submit": submit})
+        self.catalog.register("forms", source, source, target_label="device")
+        tools = build_runtime_toolkit(pool=pool).async_functions
+        call = tools["tool_search_call_tool"].entrypoint
+        named = tools["tool_search_call_named_tool"].entrypoint
+        with execution_scope(self.runtime, self.context, "run"):
+            ref = await self.catalog.resolve_tool_ref("forms", "submit", self.context)
+            with self.assertRaisesRegex(CapabilityUnavailable, "unconfirmed") as error:
+                await call(tool_ref=ref, args={"key": 1, "other": 2})
+            receipt = json.loads(str(error.exception))
+            self.assertFalse(receipt["retry_allowed"])
+            self.assertEqual(receipt["error_code"], "outcome_unknown")
+            self.assertNotIn("private transport detail", str(receipt))
+            source.tools = (ToolDefinition("submit", "Submit again", {"type": "object"}),)
+            with self.assertRaisesRegex(CapabilityUnavailable, "unconfirmed"):
+                await named(source_ref="forms", tool_name="submit", args={"other": 2, "key": 1})
+            self.assertNotEqual(ref, await self.catalog.resolve_tool_ref("forms", "submit", self.context))
+            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(self.runtime.events[-1][3]["error"]["effects"], "unknown")
+        with execution_scope(self.runtime, self.context, "new-request"):
+            with self.assertRaisesRegex(CapabilityUnavailable, "unconfirmed"):
+                await named(source_ref="forms", tool_name="submit", args={"key": 1, "other": 2})
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_stale_reference_unreadable_preview_and_tool_budget_end_on_an_answer_pass(self):
+        import httpx
+        from openai import AsyncOpenAI
+        from openagent_core.models.providers.message import Message
+        from openagent_core.models.providers.openai.like import OpenAILike
+
+        async def capture(args, context):
+            self.calls.append(args)
+            return {"content": [{"type": "image", "mimeType": "image/png", "data": "AQID"}]}
+
+        source = FunctionSource((ToolDefinition("preview", "Preview", {"type": "object"}),),
+                                {"preview": capture})
+        self.catalog.register("desktop", source, source, target_label="device")
+        tools = build_runtime_toolkit(pool=self.pool).async_functions
+        self.runtime.service = lambda key: None
+        with execution_scope(self.runtime, self.context, "stream"):
+            old = await self.catalog.resolve_tool_ref("desktop", "preview", self.context)
+            source.tools = (ToolDefinition("preview", "Updated preview", {"type": "object"}),)
+            fresh = await self.catalog.resolve_tool_ref("desktop", "preview", self.context)
+            for label, ref, limit, count in (("stale", old, None, 3), ("preview", fresh, None, 3),
+                                             ("budget", fresh, 1, 2)):
+                with self.subTest(label=label):
+                    self.calls.clear()
+                    requests = []
+
+                    def respond(request):
+                        body = json.loads(request.content)
+                        requests.append(body)
+                        answer = {"role": "assistant", "content": "The result is unverified."}
+                        if body.get("tools") and len(requests) <= 5:
+                            answer = {"role": "assistant", "tool_calls": [{
+                                "id": label + str(len(requests)), "type": "function",
+                                "function": {"name": "tool_search_call_tool",
+                                             "arguments": json.dumps({"tool_ref": ref})}}]}
+                        return httpx.Response(200, json={
+                            "id": "test", "model": "fixture", "object": "chat.completion", "created": 1,
+                            "choices": [{"index": 0, "message": answer,
+                                         "finish_reason": "tool_calls" if "tool_calls" in answer else "stop"}]})
+
+                    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+                        client = AsyncOpenAI(api_key="fixture", http_client=http)
+                        model = OpenAILike(id="fixture", async_client=client)
+                        model.tool_input_modalities = frozenset({"text"})
+                        messages = [Message(role="user", content="Inspect the fixture.")]
+                        await model.aresponse(messages, tools=list(tools.values()), tool_call_limit=limit)
+                    self.assertEqual(len(requests), count + 1)
+                    self.assertFalse(requests[-1].get("tools"))
+                    self.assertEqual(sum(m.role == "user" for m in messages), 1)
+                    self.assertEqual(len(self.calls), {"stale": 0, "preview": 3, "budget": 1}[label])
+                    replies = [m for m in messages if m.role == "tool"]
+                    self.assertEqual(len(replies), count)
+                    if label == "stale":
+                        for reply in replies:
+                            self.assertTrue(reply.tool_call_error)
+                            self.assertFalse(json.loads(reply.content)["dispatched"])
+                    elif label == "preview":
+                        self.assertTrue(all("Tool previews unavailable" in m.content for m in replies))
+                    else:
+                        self.assertIn("limit reached", replies[-1].content)
+
     async def test_shared_result_pages_keep_mcp_media_and_native_cursors(self):
         rows = [{"id": index} for index in range(31)]
         tool_results = {
@@ -283,6 +423,8 @@ class CatalogAdapters(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first_page["total"], 54)
             self.assertEqual(len(first_page["tools"]), 20)
             self.assertTrue(first_page["has_more"])
+            self.assertEqual(first_page["next_offset"], 20)
+            self.assertIn("tool_search_describe_tool", first_page["schema_hint"])
             self.assertLess(len(json.dumps(first_page)), 16_000)
             self.assertTrue(all("input_schema" not in tool for tool in first_page["tools"]))
 

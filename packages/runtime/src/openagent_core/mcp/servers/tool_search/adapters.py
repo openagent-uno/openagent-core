@@ -607,8 +607,9 @@ async def _list_scoped_tools_impl(
         else:
             for candidate in dict.fromkeys((source_ref, canonical)):
                 if await catalog.temporarily_unavailable_sources(context, source_id=candidate):
-                    return {"source_ref": candidate, "query": query or "", "total": 0, "offset": offset,
-                            "limit": limit, "has_more": False, "tools": [], "status": "temporarily_unavailable"}
+                    return _discovery_status("temporarily_unavailable", source_ref=candidate,
+                                             query=query or "", total=0, offset=offset,
+                                             limit=limit, has_more=False, tools=[])
             known = sorted({tool.source_id for tool in discovered})
             raise LookupError(f"No authorized source {source_ref!r}. Current sources: {', '.join(known)}")
     if source_ref is None:
@@ -638,6 +639,11 @@ async def _list_scoped_tools_impl(
     }
     if resolved_from is not None:
         result["resolved_from"] = resolved_from
+    if result["has_more"]:
+        result["next_offset"] = offset + len(page)
+    if any("input_schema" not in tool for tool in result["tools"]):
+        result["schema_hint"] = ("For a missing schema call tool_search_describe_tool with source_ref "
+                                 "and tool_name. Include target_label when multiple targets match.")
     if not ranked and (query or "").strip():
         if source_ref is None:
             unavailable = await catalog.temporarily_unavailable_sources(context)
@@ -653,13 +659,44 @@ async def _list_scoped_tools_impl(
     return result
 
 
+def _discovery_status(status, **fields):
+    """Keep the original lookup contract, but flag a failed provider call as an error."""
+    from openagent_core.runtime import current_provider_tool_call_id
+    result = {"status": status, **fields}
+    if current_provider_tool_call_id() is None:
+        return result
+    from openagent_core.mcp._runtime.function import ToolResult
+    recovery = ("Refresh list_tools and verify the same target before calling it."
+                if status == "stale_reference" else
+                "The source is temporarily unavailable. Do not retry immediately or switch targets.")
+    return ToolResult(content=_json_dump({**result, "dispatched": False, "recovery": recovery}),
+                      mcp_result={"isError": True})
+
+
+async def _named_descriptor(catalog, context, source_ref, tool_name, target_label):
+    _require_server_allowed(source_ref)
+    discovered = await catalog.discover(context)
+    matches = [tool for tool in discovered
+               if tool.source_id == source_ref and tool.name == tool_name
+               and (target_label is None or tool.target_label == target_label)]
+    if not matches:
+        unavailable = await catalog.temporarily_unavailable_sources(context, source_id=source_ref)
+        if any(target_label is None or target_label == label for _, label in unavailable):
+            return None
+        raise LookupError(_named_miss_hint(discovered, source_ref, tool_name))
+    if len(matches) > 1:
+        targets = sorted({str(tool.target_label) for tool in matches})
+        raise LookupError("This tool runs on several targets; pass target_label, one of: " + ", ".join(targets))
+    return matches[0]
+
+
 async def _describe_scoped_tool_impl(pool: Any, tool_ref: str) -> dict[str, Any]:
     catalog, context = _authorized_catalog(pool)
     tools = [tool for tool in await catalog.discover(context) if tool.tool_ref == tool_ref]
     if len(tools) != 1:
         error = await catalog.reference_failure(tool_ref, context)
         if getattr(error, "status", None):
-            return {"status": error.status}
+            return _discovery_status(error.status)
         raise error
     return _descriptor_wire(tools[0])
 
@@ -1052,7 +1089,7 @@ async def _model_visible_result(envelope: Any, *, video_frame_extractor=None) ->
     if len(blocks) > _MCP_CONTENT_MAX_ITEMS:
         text_parts.append(f"[Omitted {len(blocks) - _MCP_CONTENT_MAX_ITEMS} additional MCP content items]")
     if images:
-        text_parts.append(f"[{len(images)} image(s) attached to this tool result; inspect the pixels before describing them.]")
+        text_parts.append(f"[{len(images)} image(s) returned by the tool. Only inspect the pixels if a preview is provided.]")
     if failed:
         text_parts.insert(0, "Error from MCP tool.")
     summary, _ = _bounded_mcp_text(
@@ -1114,17 +1151,19 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
     async def invoke_for_model(catalog, context, tool_ref, args):
         invocation = secrets.token_urlsafe(24)
         from openagent_core.capabilities import CapabilityUnavailable, PreDispatchReferenceError
+        from openagent_core.read_convergence import model_tool_request
         try:
-            value = await catalog.call_tool(tool_ref, _decode_tool_args(args), context, call_id=invocation)
+            with model_tool_request(invocation):
+                value = await catalog.call_tool(tool_ref, _decode_tool_args(args), context, call_id=invocation)
+                envelope = coerce_mcp_result_to_jsonable(value)
+                result = pages.first(envelope, context=context, tool_ref=tool_ref, invocation=invocation)
+                return await present_result(result)
         except PreDispatchReferenceError as error:
             # An observer may make another lookup after the requested tool
             # already executed. Only this invocation's admission is actionable.
             if error.call_id != invocation:
                 raise CapabilityUnavailable("Tool outcome is unconfirmed; do not repeat the action") from error
-            return {"status": error.status}
-        envelope = coerce_mcp_result_to_jsonable(value)
-        result = pages.first(envelope, context=context, tool_ref=tool_ref, invocation=invocation)
-        return await present_result(result)
+            return _discovery_status(error.status)
 
     async def tool_search_list_servers(
         offset: int = 0, limit: int = _DEFAULT_DISCOVERY_PAGE_SIZE,
@@ -1189,21 +1228,37 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
         """
         return await _list_scoped_tools_impl(pool, source_ref, query, limit, offset)
 
-    async def tool_search_describe_tool(tool_ref: str) -> dict[str, Any]:
+    async def tool_search_describe_tool(
+        tool_ref: str | None = None, source_ref: str | None = None,
+        tool_name: str | None = None, target_label: str | None = None,
+    ) -> dict[str, Any]:
         """Return a tool's full description and JSON input schema.
 
         Use it when list_tools omitted input_schema or you need the full
-        instructions. Copy tool_ref exactly. Run list_tools again if the
-        reference is stale or revoked.
+        instructions. Pass source_ref and tool_name together or copy tool_ref
+        exactly. Run list_tools again if the reference is stale or revoked.
 
         Args:
             tool_ref: Exact reference returned by list_tools.
+            source_ref: Exact source ID for a named lookup.
+            tool_name: Exact tool name on that source.
+            target_label: Exact computer or account for an ambiguous named lookup.
         """
+        if tool_ref is None:
+            if not source_ref or not tool_name:
+                raise ValueError("Pass tool_ref or both source_ref and tool_name")
+            catalog, context = _authorized_catalog(pool)
+            descriptor = await _named_descriptor(catalog, context, source_ref, tool_name, target_label)
+            if descriptor is None:
+                return _discovery_status("temporarily_unavailable", source_ref=source_ref)
+            return _descriptor_wire(descriptor)
+        if any(value is not None for value in (source_ref, tool_name, target_label)):
+            raise ValueError("Pass tool_ref alone or use a named lookup")
         return await _describe_scoped_tool_impl(pool, tool_ref)
 
     async def tool_search_call_tool(
         tool_ref: str | None = None, args: dict | str | None = None,
-        result_cursor: str | None = None,
+        result_cursor: str | None = None, result_query: str | None = None,
     ) -> Any:
         """Call a discovered tool and return its result.
 
@@ -1224,6 +1279,8 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
             result_cursor: To read a further page from openagent_pages, pass
                 its exact result_cursor alone. This reads the existing result
                 in the same run and does not invoke the tool again.
+            result_query: With a cursor, search all saved rows including earlier
+                pages for a case-insensitive substring. Continue with the new cursor.
         """
         catalog, context = _authorized_catalog(pool)
         if result_cursor is not None:
@@ -1232,7 +1289,9 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
             # intent is ambiguous: say so instead of guessing.
             if tool_ref is not None:
                 raise ValueError("Pass only result_cursor to read another result page")
-            return await pages.next(result_cursor, catalog=catalog, context=context)
+            return await pages.next(result_cursor, catalog=catalog, context=context, query=result_query)
+        if result_query is not None:
+            raise ValueError("result_query requires a result_cursor, not a new invocation")
         if not tool_ref:
             raise ValueError("tool_ref is required for a new invocation")
         return await invoke_for_model(catalog, context, tool_ref, args)
@@ -1261,22 +1320,10 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
         if (presentation.named_calls != "authorized"
                 and (source_ref, tool_name) not in presentation.named_tools):
             raise PermissionError("Named calls are not enabled for this destination")
-        _require_server_allowed(source_ref)
-        discovered = await catalog.discover(context)
-        matches = [tool for tool in discovered
-                   if tool.source_id == source_ref and tool.name == tool_name]
-        if target_label is not None:
-            matches = [tool for tool in matches if tool.target_label == target_label]
-        if not matches:
-            unavailable = await catalog.temporarily_unavailable_sources(context, source_id=source_ref)
-            if any(target_label is None or target_label == label for _, label in unavailable):
-                return {"source_ref": source_ref, "status": "temporarily_unavailable"}
-            raise LookupError(_named_miss_hint(discovered, source_ref, tool_name))
-        if len(matches) > 1:
-            targets = sorted({str(tool.target_label) for tool in matches})
-            raise LookupError("This tool runs on several targets; pass target_label, one of: "
-                              + ", ".join(targets))
-        return await invoke_for_model(catalog, context, matches[0].tool_ref, args)
+        descriptor = await _named_descriptor(catalog, context, source_ref, tool_name, target_label)
+        if descriptor is None:
+            return _discovery_status("temporarily_unavailable", source_ref=source_ref)
+        return await invoke_for_model(catalog, context, descriptor.tool_ref, args)
 
     tools = [tool_search_list_servers, tool_search_list_tools,
              tool_search_describe_tool, tool_search_call_tool]
