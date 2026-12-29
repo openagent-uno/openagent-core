@@ -31,6 +31,7 @@ import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .cc_anthropic import CLAUDE_CODE_SYSTEM_PREFIX, billing_block
+from ..response_format import output_format
 from openagent_core.models.connections import subscription_model_id
 
 logger = logging.getLogger("claude_sub_proxy.translate")
@@ -118,6 +119,12 @@ def openai_to_anthropic(
             })
         # unknown roles are ignored
 
+    requested = output_format(req.get("response_format"))
+    if requested and requested["type"] == "json_object":
+        # The Messages API needs a closed schema for native JSON output. An
+        # unconstrained object has no field list, so do not invent one.
+        persona_parts.append("Return the final answer as one JSON object, without Markdown or commentary.")
+
     # Rule 1 + 2: identity + caller persona become a leading user message.
     persona = "\n\n".join(p for p in persona_parts if p).strip()
     lead_text = CLAUDE_CODE_SYSTEM_PREFIX + (("\n\n" + persona) if persona else "")
@@ -143,6 +150,10 @@ def openai_to_anthropic(
     output_config = req.get("output_config")
     if isinstance(output_config, dict) and output_config.get("effort") in ("low", "medium", "high", "xhigh", "max"):
         payload["output_config"] = {"effort": output_config["effort"]}
+    if requested and requested["type"] == "json_schema":
+        payload.setdefault("output_config", {})["format"] = {
+            "type": "json_schema", "schema": requested["schema"],
+        }
     if req.get("temperature") is not None:
         payload["temperature"] = req["temperature"]
     if req.get("top_p") is not None:

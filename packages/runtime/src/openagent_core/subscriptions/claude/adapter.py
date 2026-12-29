@@ -23,6 +23,7 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from . import translate
+from ..response_format import InvalidResponseFormat
 from .auth import (
     AccountToken,
     NoAvailableAccountError,
@@ -790,12 +791,15 @@ def create_app(settings, *, token_manager=None, metrics_state=None):
         body = await request.json()
         model = body.get("model", "")
         stream = bool(body.get("stream"))
-        payload = translate.openai_to_anthropic(
-            body,
-            default_max_tokens=settings.default_max_tokens,
-            max_tools=settings.max_tools,
-            model_map=settings.model_map,
-        )
+        try:
+            payload = translate.openai_to_anthropic(
+                body,
+                default_max_tokens=settings.default_max_tokens,
+                max_tools=settings.max_tools,
+                model_map=settings.model_map,
+            )
+        except InvalidResponseFormat:
+            raise HTTPException(status_code=400, detail="Invalid response_format") from None
 
         if stream:
             cancel_event = threading.Event()

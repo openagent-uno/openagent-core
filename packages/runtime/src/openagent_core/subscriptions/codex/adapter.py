@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import translate
+from ..response_format import InvalidResponseFormat
 from .auth import (
     REDIRECT_URI,
     AccountToken,
@@ -862,13 +863,16 @@ def create_app(settings, *, token_manager=None, metrics_state=None, usage_ledger
         body = await request.json()
         model = body.get("model", "")
         stream = bool(body.get("stream"))
-        payload, tool_name_map = translate.openai_to_responses(
-            body,
-            default_effort=settings.default_reasoning_effort,
-            reasoning_summary=settings.reasoning_summary,
-            model_map=settings.model_map,
-            reasoning_cache=_reasoning_cache,
-        )
+        try:
+            payload, tool_name_map = translate.openai_to_responses(
+                body,
+                default_effort=settings.default_reasoning_effort,
+                reasoning_summary=settings.reasoning_summary,
+                model_map=settings.model_map,
+                reasoning_cache=_reasoning_cache,
+            )
+        except InvalidResponseFormat:
+            raise HTTPException(status_code=400, detail="Invalid response_format") from None
         def make_assembler() -> translate.TurnAssembler:
             # One per attempt: a rotated retry must not inherit half-accumulated
             # state from the account that just 429'd.

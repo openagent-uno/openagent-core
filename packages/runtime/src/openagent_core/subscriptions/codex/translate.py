@@ -30,6 +30,8 @@ import uuid
 from collections import OrderedDict
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from ..response_format import output_format
+
 logger = logging.getLogger("codex_sub_proxy.translate")
 
 _SYSTEM_ROLES = ("system", "developer")
@@ -327,6 +329,9 @@ def openai_to_responses(
         "include": ["reasoning.encrypted_content"],
         "prompt_cache_key": prompt_cache_key(instructions, items),
     }
+    requested = output_format(req.get("response_format"))
+    if requested:
+        payload["text"] = {"format": requested}
     from openagent_core.models.chat_options import option_value
     if (tier := option_value(req.get("service_tier"))) is not None:
         payload["service_tier"] = "priority" if tier == "fast" else tier
