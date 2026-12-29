@@ -46,3 +46,13 @@ original event sequence numbers remain attached to inserted groups.
 Run `python -m pytest -q tests/public/test_history_continuity.py` from the
 repository root. These tests use disposable SQLite databases and inspect
 the provider request format without contacting a remote model.
+
+## Interrupted groups
+
+If a parallel tool group is interrupted, only calls with one matching result
+in that group enter the next request. Duplicate IDs and unrelated results are
+excluded. A partial group carries an uncertainty note. An observed result
+can itself describe an error, and an absent result is never synthesized.
+The original requests and tool records remain unchanged. The strict prefix
+helper still stops before an incomplete group. Run
+`tests/public/test_partial_tool_history.py` for the provider-format cases.

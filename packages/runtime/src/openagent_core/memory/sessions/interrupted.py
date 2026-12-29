@@ -10,6 +10,7 @@ close it with an explicit note that no final answer was produced.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Iterable, List, Sequence
 
 from openagent_core.models.providers.message import Message
@@ -20,41 +21,46 @@ INTERRUPTED_NOTE = (
 )
 
 
-def _call_ids(message: Message) -> List[str]:
-    ids: List[str] = []
-    for call in message.tool_calls or []:
-        call_id = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
-        if call_id:
-            ids.append(str(call_id))
-    return ids
+def _call_id(call) -> str:
+    value = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+    return str(value) if value else ""
 
 
 def consistent_prefix(messages: Sequence[Message]) -> List[Message]:
-    """Return the longest prefix in which every tool call has its results.
+    """Return the prefix before the first incomplete or ambiguous group."""
+    return _prefix(messages, keep_paired=False)
 
-    Providers reject an assistant tool call without its tool results, and a
-    tool result without its call. The prefix ends before the first assistant
-    tool-call message whose results are incomplete.
-    """
+
+def _prefix(messages: Sequence[Message], *, keep_paired: bool) -> List[Message]:
+    """Only replay calls with exactly one matching result in their group."""
     kept: List[Message] = []
     index = 0
     while index < len(messages):
         message = messages[index]
         if message.role == "assistant" and message.tool_calls:
-            expected = set(_call_ids(message))
-            group = [message]
             cursor = index + 1
             while cursor < len(messages) and messages[cursor].role == "tool":
-                group.append(messages[cursor])
                 cursor += 1
-            answered = {str(m.tool_call_id) for m in group[1:] if m.tool_call_id}
-            if not expected or not expected.issubset(answered):
+            results = messages[index + 1:cursor]
+            requested = Counter(_call_id(call) for call in message.tool_calls)
+            answered = Counter(str(m.tool_call_id) for m in results if m.tool_call_id)
+            paired = {key for key, n in requested.items() if key and n == 1 and answered[key] == 1}
+            if len(paired) != len(message.tool_calls) or len(paired) != len(results):
+                if paired and keep_paired:
+                    # Do not mutate the source request, synthesize a missing
+                    # result, or expose an unrelated tool response.
+                    calls = [call for call in message.tool_calls if _call_id(call) in paired]
+                    kept.append(message.model_copy(update={"tool_calls": calls}))
+                    kept.extend(m for m in results if m.tool_call_id and str(m.tool_call_id) in paired)
+                    kept.append(Message(role="assistant", content=(
+                        "[Interrupted tool group. Only matched results are shown. "
+                        "Other effects are unknown. Verify them before repeating any action.]"
+                    )))
                 break
-            kept.extend(group)
+            kept.extend(messages[index:cursor])
             index = cursor
             continue
         if message.role == "tool":
-            # A result without its call cannot be replayed.
             break
         kept.append(message)
         index += 1
@@ -71,12 +77,12 @@ def recover_interrupted_messages(messages: Iterable[Message]) -> List[Message]:
     selected = [m for m in messages if m.add_to_agent_memory]
     carried = [m for m in selected if m.from_history]
     own = [m for m in selected if not m.from_history]
-    return carried + consistent_prefix(own)
+    return carried + _prefix(own, keep_paired=True)
 
 
 def interrupted_history(messages: Sequence[Message]) -> List[Message]:
     """The replayable history of an interrupted run, closed by a note."""
-    own = consistent_prefix([m for m in messages if not m.from_history])
+    own = _prefix([m for m in messages if not m.from_history], keep_paired=True)
     if not any(m.role == "user" for m in own):
         return []
     last = own[-1]

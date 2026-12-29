@@ -94,7 +94,12 @@ def model_runs(runs, admissions: dict[str, Admission] | None = None):
         run.messages = [_model_message(m) for m in row["messages"]]
         if run.status in (RunStatus.completed, RunStatus.error, RunStatus.cancelled):
             _fill_missing(run, run.messages)
-        if (run.metadata or {}).get("interrupted") and run.tools:
+        interrupted = run.status in (RunStatus.error, RunStatus.cancelled) or (run.metadata or {}).get("interrupted")
+        if interrupted:
+            from .interrupted import interrupted_history
+
+            run.messages = interrupted_history(run.messages)
+        if interrupted and run.tools:
             known = {m.tool_call_id for m in run.messages if m.role == "tool"}
             missing = sum(1 for tool in run.tools if not tool.tool_call_id or tool.tool_call_id not in known)
             if missing and any(m.role == "user" for m in run.messages):
