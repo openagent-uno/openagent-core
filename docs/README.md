@@ -1,6 +1,8 @@
 # OpenAgent core documentation
 
-[Core 1.2.0](releases/v1.2.0.md) is the stable embedding release.
+[Core 1.2.1](releases/v1.2.1.md) keeps disabled models out of backup routes.
+
+[Core 1.2.0](releases/v1.2.0.md) introduced the stable embedding release.
 
 [Core 1.2.0 beta 29](releases/v1.2.0-beta.29.md) handles stacked reminders and buffered corrections.
 
