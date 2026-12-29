@@ -9,7 +9,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
-from openagent_core.steering import authored_candidate, replay_input
+from openagent_core.steering import authored_candidate, continuation_input, replay_input
 
 
 @dataclass(frozen=True)
@@ -17,6 +17,7 @@ class Admission:
     ordinal: int
     text: str
     status: str
+    envelope: str | None = None
 
 
 def text_part(value: Any) -> str:
@@ -47,6 +48,80 @@ def original_user(run: dict) -> str:
             return text_part(m.get("content"))
     data = run.get("input")
     return text_part(data.get("input_content")) if isinstance(data, dict) else ""
+
+
+def _stream_inputs(runs: list[dict], admissions: dict[str, Admission]) -> dict[str, Admission]:
+    """Undo an interrupted input prefix only with its preceding admitted turn.
+
+    A coalesced burst can salvage the interrupted text without a steering
+    wrapper. Require a separate journal witness for its entire remaining input.
+    Compare against the original envelopes, including nested corrections.
+    """
+    if not admissions:
+        return admissions
+    present = {r.get("run_id") for r in runs if not legacy_recovery(r)}
+    stopped = {a.ordinal: a.text for rid, a in admissions.items()
+               if rid in present and a.status in ("cancelled", "interrupted") and a.text}
+    if not stopped:
+        return admissions
+    witnesses = {text_part(m.get("content")) for r in runs if legacy_recovery(r)
+                 for m in direct_messages(r) if m.get("role") == "user"}
+    revised = dict(admissions)
+    for rid, a in admissions.items():
+        previous = stopped.get(a.ordinal - 1)
+        if rid not in present or not previous:
+            continue
+        latest = authored_candidate(a.text)
+        if latest == a.text or continuation_input([previous], latest) != a.text:
+            prefix = previous.strip() + "\n\n"
+            if not a.text.startswith(prefix):
+                continue
+            latest = a.text[len(prefix):]
+            if not latest or latest not in witnesses:
+                continue
+        revised[rid] = Admission(a.ordinal, latest, a.status, a.text)
+    return revised
+
+
+def _recovery_groups(old, copies, gaps):
+    """Match an exact series of journal messages to a single admitted burst.
+
+    The stream joins messages with blank lines. Never split the input on
+    that delimiter: a single witness can itself contain many paragraphs.
+    Only the last fragment can carry an answer or tool result.
+    """
+    result = [(r, list(_turns(r))) for r in old]
+    combined = {text: len(indices) for text, indices in copies.items()
+                if "\n\n" in text and len(text) < 4000 and text not in gaps}
+    if not combined:
+        return result
+    pending = deque(maxlen=16)
+    for _, groups in result:
+        for group in groups:
+            first = group[0]
+            text = text_part(first.get("content")) if first.get("role") == "user" else ""
+            if not text or len(text) >= 4000 or text in gaps or text in copies:
+                pending.clear()
+                continue
+            pending.append((text, group))
+            parts = []
+            for part, _ in reversed(pending):
+                parts.append(part)
+                if len(parts) < 2:
+                    continue
+                burst = "\n\n".join(reversed(parts))
+                if len(burst) >= 4000:
+                    break
+                if combined.get(burst):
+                    combined[burst] -= 1
+                    # Only these temporary lists change. Source messages stay intact.
+                    group[0] = {**first, "content": burst}
+                    for _, earlier in list(pending)[-len(parts):-1]:
+                        earlier.clear()
+                    break
+            if len(group) > 1 or group[0] is not first:
+                pending.clear()
+    return result
 
 
 def _ordered(runs: list[dict], admissions: dict[str, Admission], witnesses: dict[int, str]) -> list[dict]:
@@ -85,10 +160,12 @@ def _ordered(runs: list[dict], admissions: dict[str, Admission], witnesses: dict
     # Anchor recovered turns by original ordinal when known. A legacy event
     # timestamp can locate a gap, but never determines message identity.
     inserts = defaultdict(list)
-    for recovery in old:
+    for recovery, groups in _recovery_groups(old, copies, gaps):
         stamp = recovery.get("created_at") or 0
         position = None
-        for group in _turns(recovery):
+        for group in groups:
+            if not group:
+                continue
             first = group[0]
             text = text_part(first.get("content"))
             if first.get("role") == "user" and gaps.get(text):
@@ -148,6 +225,10 @@ def _replay_content(value, admitted: Admission | None, original, witness: str | 
     if not isinstance(value, str):
         return value
     if admitted:
+        if admitted.envelope:
+            cleaned = replay_input(value, admitted.envelope)
+            if cleaned == admitted.envelope or (cleaned is not value and cleaned.startswith(admitted.envelope)):
+                return admitted.text + cleaned[len(admitted.envelope):]
         return replay_input(value, admitted.text)
     if isinstance(original, str) and original != value:
         return replay_input(value, original)
@@ -156,7 +237,7 @@ def _replay_content(value, admitted: Admission | None, original, witness: str | 
 
 def conversation_view(runs: list[dict], admissions: dict[str, Admission] | None = None) -> list[dict]:
     """Return conversation turns, keeping original message ordinal and metadata."""
-    admissions = admissions or {}
+    admissions = _stream_inputs(runs, admissions or {})
     witnesses: dict[int, str] = {}
     result = []
     for run in _ordered(runs, admissions, witnesses):

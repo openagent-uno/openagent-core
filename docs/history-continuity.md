@@ -90,3 +90,17 @@ extracted previews and other media parts remain in the provider request.
 Removing a prefix does not grant access to an attachment. The session copy
 stored on disk stays unchanged. `tests/public/test_history_reminders.py`
 covers stacked prefixes, literal user text, media and reopened sessions.
+
+## Bursts after an interruption
+
+Some older streams admitted the continuation wrapper itself. A replay can
+recover the correction when the immediately preceding stopped turn remains
+present and reproduces the complete wrapper. For unwrapped buffered input,
+the reader also requires a journal witness of the new text. The result is a
+temporary model view. The admission record and original session stay intact.
+
+Consecutive legacy messages can represent a single admitted burst. The reader
+joins up to 16 witnesses using the original paragraph separator and requires
+the entire joined text to match. It keeps existing answers, individual turns,
+unmatched repetitions and ambiguous fragments. It never splits a user message
+into several turns based on blank lines.
