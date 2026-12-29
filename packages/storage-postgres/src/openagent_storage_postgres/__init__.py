@@ -12,6 +12,7 @@ from psycopg import AsyncConnection, Error, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
+from openagent_core.result_attribution import stored_final_answer
 from openagent_core.contracts import (
     AcceptedRunRequest,
     IdempotencyConflict,
@@ -69,7 +70,8 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
     """
 
     def __init__(
-        self, dsn: str, *, agent_id: str, schema="openagent_runtime", pool_size=8, lease_seconds=30
+        self, dsn: str, *, agent_id: str, schema="openagent_runtime", pool_size=8, lease_seconds=30,
+        protected_history: bool = False,
     ):
         if not agent_id or not re.fullmatch("[a-z_][a-z0-9_]{0,62}", schema):
             raise ValueError("Invalid agent or schema")
@@ -79,6 +81,9 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
         self._dsn, self._pool_size = dsn, pool_size
         self._pool = self._heartbeat = self._maintenance = self._worker = None
         self._executing = {}
+        if type(protected_history) is not bool:
+            raise ValueError("Protected history requires a boolean setting")
+        self._protected_history = protected_history
         self._content_privacy_publication = None
         self._notices = RunNotifications(dsn, schema, agent_id)
 
@@ -104,6 +109,43 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                 await self._content_privacy_publication.ledger._lock(db)
             yield db
 
+    async def _prepare_history(self, db) -> None:
+        """Under the schema startup lock, reserve a new namespace or verify its owner."""
+        from openagent_core.content_privacy import PrivacyFence, REQUIRED_CONTENT_SURFACES
+
+        if self._protected_history:
+            publisher = self._content_privacy_publication
+            if (publisher is None or publisher.runtime_store is not self
+                    or publisher.ledger.runtime_store is not self
+                    or not REQUIRED_CONTENT_SURFACES <= publisher.ledger.required_surfaces):
+                raise PrivacyFence("Protected history requires its full canonical publisher")
+        state = await (await db.execute(
+            "SELECT pg_catalog.to_regnamespace(%s) IS NOT NULL AS present, "
+            "pg_catalog.to_regclass(%s) IS NOT NULL AS reserved",
+            (f'"{self.schema}"', f'"{self.schema}"."privacy_history_owner"'),
+        )).fetchone()
+        if state["reserved"]:
+            if not self._protected_history:
+                raise PrivacyFence("This namespace requires protected history")
+            owners = await (await db.execute(sql.SQL(
+                "SELECT version,agent FROM {}.privacy_history_owner LIMIT 2"
+            ).format(sql.Identifier(self.schema)))).fetchall()
+            if owners != [{"version": 1, "agent": self.agent_id}]:
+                raise PrivacyFence("Protected history belongs to another namespace owner")
+        elif self._protected_history:
+            if state["present"]:
+                raise PrivacyFence("Protected history requires a new dedicated schema")
+            # Deliberately omit IF NOT EXISTS. A concurrent external creator
+            # must abort admission instead of contributing an unknown history.
+            await db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema)))
+            await db.execute(sql.SQL(
+                "CREATE TABLE {}.privacy_history_owner ("
+                "version integer PRIMARY KEY CHECK(version=1), agent text NOT NULL)"
+            ).format(sql.Identifier(self.schema)))
+            await db.execute(sql.SQL(
+                "INSERT INTO {}.privacy_history_owner(version,agent) VALUES(1,%s)"
+            ).format(sql.Identifier(self.schema)), (self.agent_id,))
+
     async def start(self):
         if self._pool is not None:
             return
@@ -123,11 +165,13 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                     ("openagent:" + self.schema,),
                 )
+                await self._prepare_history(db)
                 from .operation_resume_migration import require_operation_resume_migration
                 await require_operation_resume_migration(db, self.schema)
-                await db.execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema))
-                )
+                if not self._protected_history:
+                    await db.execute(
+                        sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema))
+                    )
                 await db.execute(files(__package__).joinpath("schema.sql").read_text())
                 if self._content_privacy_publication is None:
                     installed = await (await db.execute("SELECT to_regclass('privacy_runtime_origins') AS name")).fetchone()
@@ -781,12 +825,7 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
                     (self.agent_id, ident),
                 )
             ).fetchone()
-        if row:
-            payload = row["payload"]
-            answer = payload.get("final_answer")
-            if not payload.get("privacy_redacted") and isinstance(answer, dict):
-                return answer
-        return None
+        return stored_final_answer(row["payload"]) if row else None
 
     async def children(self, ident):
         async with self._db() as db:

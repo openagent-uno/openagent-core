@@ -17,6 +17,7 @@ from pymongo.errors import (
     PyMongoError,
 )
 
+from openagent_core.result_attribution import stored_final_answer
 from openagent_core.contracts import (
     AcceptedRunRequest,
     IdempotencyConflict,
@@ -825,11 +826,9 @@ class MongoRuntimeStore(MongoSessions, MongoTransactions):
             },
             sort=[("cursor", -1)],
         )
-        if event is not None and not event["privacy_redacted"]:
-            answer = json.loads(event["payload_json"]).get("final_answer")
-            if isinstance(answer, dict):
-                return answer
-        return None
+        if event is None or event["privacy_redacted"]:
+            return None
+        return stored_final_answer(json.loads(event["payload_json"]))
 
     async def children(self, run_id):
         self._identity(run_id)

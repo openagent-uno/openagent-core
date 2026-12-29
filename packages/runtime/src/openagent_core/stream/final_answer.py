@@ -7,7 +7,7 @@ from ..responses import ResponsePolicy, validate_block
 _UNAVAILABLE = "An attachment is unavailable: no authorized file publisher could deliver it."
 
 
-def _finish(text, parts, refs, unavailable, attributions=()):
+def _finish(text, parts, refs, unavailable, attributions=(), *, structured_result_attributions=False):
     if unavailable:
         note = ("\n\n" if text else "") + _UNAVAILABLE
         _append_text(parts, note)
@@ -17,21 +17,23 @@ def _finish(text, parts, refs, unavailable, attributions=()):
         suffix = attribution_suffix(attributions, after_text=bool(text))
         _append_text(parts, suffix)
         text += suffix
-        metadata = attribution_metadata(attributions)
+        metadata = attribution_metadata(attributions, structured=structured_result_attributions)
     return {"text": text, "parts": parts, "attachments": refs, **metadata}
 
 
-def canonical_final_answer(text, attachments=(), *, unavailable=False, attributions=()):
+def canonical_final_answer(text, attachments=(), *, unavailable=False, attributions=(),
+                           structured_result_attributions=False):
     """Compatibility for legacy messages without ordered authored parts."""
     text = parse_response_content(text, allow_inline_ui=False).text
     refs = [public_attachment_ref(ref) for ref in attachments]
     parts = [{"kind": "text", "text": text}] if text else []
     parts.extend({"kind": "attachment", "attachment": ref} for ref in refs)
-    return _finish(text, parts, refs, unavailable, attributions)
+    return _finish(text, parts, refs, unavailable, attributions,
+                   structured_result_attributions=structured_result_attributions)
 
 
 def project_final_answer(answer, *, parts=(), attachments=(), attachment_bindings=(),
-                         verified_views=(), policy=None, attributions=()):
+                         verified_views=(), policy=None, attributions=(), structured_result_attributions=False):
     """Only exact authored markers can select independently authorized references.
 
     Aggregate parts/attachments are accepted for API compatibility. They may
@@ -66,7 +68,8 @@ def project_final_answer(answer, *, parts=(), attachments=(), attachment_binding
             elif clean not in refs:
                 refs.append(clean)
                 result.append({"kind": kind, "attachment": clean})
-    return _finish(parsed.text, result, refs, unavailable, attributions)
+    return _finish(parsed.text, result, refs, unavailable, attributions,
+                   structured_result_attributions=structured_result_attributions)
 
 
 def reauthorize_answer(answer, selected, *, unavailable, policy, verified_views=()):

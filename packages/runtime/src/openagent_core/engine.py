@@ -149,6 +149,7 @@ class AgentExecutor:
         )
         from .stream.content_parts import ContentMarkerStreamFilter
         marker_filter = ContentMarkerStreamFilter()
+        structured = getattr(getattr(runtime, "settings", None), "structured_result_attributions", False) is True
         async def can_publish() -> None:
             await check_current_publication()
             await require_authorized(runtime.services.authorizer, context, "run.publish",
@@ -225,10 +226,14 @@ class AgentExecutor:
                         # marker cannot publish a file into another surface.
                         final_text = parsed.text
                         attested = event.get("final_answer")
-                        final_answer = canonical_final_answer(attested["text"], attributions=attributions) if (
+                        final_answer = canonical_final_answer(
+                            attested["text"], attributions=attributions, structured_result_attributions=structured,
+                        ) if (
                             isinstance(attested, dict) and isinstance(attested.get("text"), str)
                         ) else None
-                        canonical = canonical_final_answer(final_text, attributions=attributions)
+                        canonical = canonical_final_answer(
+                            final_text, attributions=attributions, structured_result_attributions=structured,
+                        )
                         if attributions:
                             final_text = canonical["text"]
                         await runtime.services.store.append_event(request.run_id, "run.stream", {
@@ -389,14 +394,14 @@ class AgentExecutor:
                     final_answer = project_final_answer(
                         event.get("final_answer"), attachment_bindings=attachment_bindings,
                         policy=policy, verified_views=verified_views,
-                        attributions=attributions,
+                        attributions=attributions, structured_result_attributions=structured,
                     )
                     event = {**event, "content_format": "openagent.canonical-content/v1", "final_answer": final_answer}
                     # Let journal readers recover the verified suffix without
                     # replaying the done text over the original model deltas.
                     if credit_text:
                         event["result_attribution"] = credit_text
-                        event.update(attribution_metadata(attributions))
+                        event.update(attribution_metadata(attributions, structured=structured))
                     else:
                         event.pop("result_attribution", None)
                 elif kind == "error":
@@ -422,7 +427,8 @@ class AgentExecutor:
                 result += "\n\n" + credit_text
                 # Delta-only agents have no done frame to carry the suffix.
                 await runtime.services.store.append_event(
-                    request.run_id, RESULT_ATTRIBUTION_EVENT, {"text": credit_text, **attribution_metadata(attributions)},
+                    request.run_id, RESULT_ATTRIBUTION_EVENT,
+                    {"text": credit_text, **attribution_metadata(attributions, structured=structured)},
                 )
         return result, bool(final_answer and final_answer["attachments"])
 

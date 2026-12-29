@@ -35,6 +35,70 @@ class PostgresPrivacy(unittest.IsolatedAsyncioTestCase):
         self.request = PrivacyRequest("request-a", "tenant-a", "source-a", "grant-a", 3, "redact")
         self.revision = ContentRevision("tenant-a", "tool-result", "v1", "sink-a", hashlib.sha256(b"value").hexdigest())
 
+    async def test_readback_requires_exact_completed_scope_on_an_independent_connection(self):
+        required = REQUIRED_CONTENT_SURFACES
+        read = self.other.completed_redaction
+        key = self.request.request_id
+        self.assertIsNone(await read(self.request, required_surfaces=required))
+        with self.assertRaises(LookupError):
+            await self.store.progress(key)
+        await self.store.record(self.revision, origins=(self.origin,))
+        await self.store.enqueue(self.request)
+        self.assertIsNone(await read(self.request, required_surfaces=required))
+        result = await self.store.process(key, (), covered_surfaces=frozenset())
+        self.assertEqual(result.reason, "coverage_incomplete")
+        self.assertIsNone(await read(self.request, required_surfaces=required))
+
+        class Sink:
+            sink_id = "sink-a"
+
+            async def apply(self, request, revision):
+                return "complete"
+
+        result = await self.store.process(key, (Sink(),), covered_surfaces=required)
+        self.assertEqual((result.status, result.completed_revisions, result.remaining_revisions), ("complete", 1, 0))
+        self.assertEqual(await read(self.request, required_surfaces=required), result)
+        self.assertIsNone(await read(self.request, required_surfaces=required | {"external"}))
+        for field in ({"tenant_id": "foreign"}, {"source_id": "foreign"}, {"group_id": "other"},
+                      {"through_generation": 4}, {"subjects": ("different",)}):
+            with self.subTest(field=field), self.assertRaises(PrivacyConflict):
+                await read(replace(self.request, **field), required_surfaces=required)
+        self.assertEqual(await self.store.progress(key), result)
+
+    async def test_readback_requires_policy_even_without_targets(self):
+        read = self.other.completed_redaction
+        required = REQUIRED_CONTENT_SURFACES
+        for invalid in (frozenset(), set(required), frozenset({""})):
+            with self.assertRaises(ValueError):
+                await read(self.request, required_surfaces=invalid)
+        with self.assertRaises(ValueError):
+            await read(replace(self.request, operation="export"), required_surfaces=required)
+        await self.store.enqueue(self.request)
+        result = await self.store.process(self.request.request_id, (), covered_surfaces=required)
+        self.assertEqual(await read(self.request, required_surfaces=required), result)
+        async with self.runtime._db() as db:
+            await db.execute("UPDATE privacy_configuration SET surfaces='[]'::jsonb")
+        with self.assertRaises(PrivacyConflict):
+            await read(self.request, required_surfaces=required)
+
+    async def test_readback_refuses_inconsistent_terminal_state(self):
+        key = self.request.request_id
+        required = REQUIRED_CONTENT_SURFACES
+        read = self.other.completed_redaction
+        await self.store.record(self.revision, origins=(self.origin,))
+        await self.store.enqueue(self.request)
+        async with self.runtime._db() as db:
+            await db.execute("UPDATE privacy_requests SET status='complete' WHERE id=%s", (key,))
+        self.assertIsNone(await read(self.request, required_surfaces=required))
+        async with self.runtime._db() as db:
+            await db.execute("UPDATE privacy_targets SET complete=true WHERE request_id=%s", (key,))
+            await db.execute("UPDATE privacy_requests SET lease='stale' WHERE id=%s", (key,))
+        self.assertIsNone(await read(self.request, required_surfaces=required))
+        async with self.runtime._db() as db:
+            await db.execute("UPDATE privacy_requests SET lease=NULL, tenant='other' WHERE id=%s", (key,))
+        with self.assertRaises(PrivacyConflict):
+            await read(self.request, required_surfaces=required)
+
     async def test_exact_origin_inheritance_fence_and_sink_coverage(self):
         await self.store.record(self.revision, origins=(self.origin,))
         await self.other.record(replace(self.revision, artifact_id="summary"), parents=(("tool-result", "v1"),))

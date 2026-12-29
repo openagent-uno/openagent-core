@@ -23,6 +23,7 @@ from openagent_storage_sqlite import SqliteRuntimeStore
 
 
 SOURCE_CREDIT = ResultAttribution("Fixture Data Office", "https://example.org/dataset#record", "Units normalized.")
+PLAIN_CREDIT = {"label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": SOURCE_CREDIT.detail}
 SOURCE_LOGO = "https://assets.example.org/source.svg"
 LOGO_CREDIT = {
     "label": SOURCE_CREDIT.label, "url": SOURCE_CREDIT.url, "detail": SOURCE_CREDIT.detail, "logo_url": SOURCE_LOGO,
@@ -75,6 +76,10 @@ class _Source:
             self.credited_file_results.append(result)
             if result is not self.file_result:
                 return ()
+        if arguments.get("missing_credit"):
+            return ()
+        if arguments.get("incomplete_credit"):
+            return (SOURCE_CREDIT, {"label": "Missing destination"})
         if arguments.get("invalid_credit"):
             return ({"label": "Source", "url": "http://example.org/unsafe"},)
         if arguments.get("invalid_logo"):
@@ -130,6 +135,8 @@ class _Agent:
                 "structural": message == "trusted", "invalid_credit": message == "invalid-credit",
                 "bracket_credit": message == "journal-bracket-credit",
                 "invalid_logo": message == "invalid-logo",
+                "missing_credit": message == "missing-credit",
+                "incomplete_credit": message == "incomplete-credit",
                 "logo_credit": message in {"journal-logo", "journal-logo-delta-only", "logo-binding-replaced",
                                            "untrusted"},
             }
@@ -170,6 +177,86 @@ class _Agent:
 
 
 class ResultAttributionValidation(unittest.TestCase):
+    def test_structured_credit_setting_requires_an_explicit_boolean(self):
+        self.assertIs(False, RuntimeSettings("agent").structured_result_attributions)
+        for value in (None, 0, 1, "true", "false"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                RuntimeSettings("agent", structured_result_attributions=value)
+
+    def test_only_complete_previously_published_metadata_survives_replay(self):
+        from openagent_core.result_attribution import stored_attribution_metadata
+
+        self.assertEqual({}, stored_attribution_metadata({"text": CREDIT_LINE}))
+        for invalid in (None, [], [PLAIN_CREDIT] * 33, [{"label": SOURCE_CREDIT.label}],
+                        [PLAIN_CREDIT, {"url": SOURCE_CREDIT.url}], [{**PLAIN_CREDIT, "url": "http://example.org"}],
+                        [{**PLAIN_CREDIT, "unknown": True}]):
+            with self.subTest(value=invalid):
+                self.assertEqual({}, stored_attribution_metadata({"result_attributions": invalid}))
+
+    def test_typed_replay_requires_consistent_terminal_metadata_and_fallback(self):
+        from openagent_core.result_attribution import validated_attribution_frame
+
+        def published(text, credit=SOURCE_CREDIT):
+            return canonical_final_answer(text, attributions=(credit,), structured_result_attributions=True)
+
+        answer = published(ANSWER)
+        frame = {**published("Earlier context. " + ANSWER), "final_answer": answer}
+        self.assertEqual(frame, validated_attribution_frame(frame))
+        alternate = published(ANSWER, ResultAttribution("Another office", "https://example.net/data"))
+        for bad in ({"text": ANSWER}, {"parts": [{"kind": "text", "text": ANSWER}]},
+                    {"result_attribution": "Another source"}, {"result_attributions": []},
+                    {"result_attributions": [PLAIN_CREDIT, PLAIN_CREDIT]},
+                    {"result_attributions": [{**PLAIN_CREDIT, "extra": "untrusted"}]},
+                    {"result_attributions": [{**PLAIN_CREDIT, "url": "http://example.org"}]},
+                    {"result_attributions": [{**PLAIN_CREDIT, "url": "https://user:pass@example.org/"}]},
+                    {"result_attributions": [{**PLAIN_CREDIT, "url": "javascript:alert(1)"}]},
+                    alternate):
+            with self.subTest(bad=bad):
+                selected = {**answer, **bad}
+                replay = validated_attribution_frame({**frame, "final_answer": selected})
+                self.assertNotIn("result_attributions", replay)
+                self.assertNotIn("result_attributions", replay["final_answer"])
+                self.assertEqual(selected["text"], replay["final_answer"]["text"])
+                self.assertEqual([PLAIN_CREDIT], frame["result_attributions"])
+                if bad is not alternate:
+                    self.assertNotIn("result_attributions", validated_attribution_frame(selected))
+
+    def test_mixed_credits_require_a_complete_and_matching_stored_answer(self):
+        from openagent_core.result_attribution import stored_final_answer
+
+        logo = ResultAttribution("Another office", "https://example.net/data", logo_url=SOURCE_LOGO)
+        answer = canonical_final_answer(ANSWER, attributions=(SOURCE_CREDIT, logo))
+        expected = [PLAIN_CREDIT, {"label": logo.label, "url": logo.url, "logo_url": logo.logo_url}]
+        frame = {"kind": "done", **answer, "final_answer": answer}
+        self.assertEqual(expected, stored_final_answer(frame)["result_attributions"])
+        self.assertIsNone(stored_final_answer({**frame, "privacy_redacted": True}))
+        for invalid in (expected[::-1], [PLAIN_CREDIT], [{**PLAIN_CREDIT, "url": "http://example.org"}, expected[1]],
+                        [PLAIN_CREDIT, {**expected[1], "logo_url": "file:///logo"}],
+                        [PLAIN_CREDIT, {**expected[1], "extra": 1}]):
+            with self.subTest(invalid=invalid):
+                changed = {**answer, "result_attributions": invalid}
+                self.assertNotIn("result_attributions", stored_final_answer({**frame, "final_answer": changed}))
+                self.assertNotIn("result_attributions", stored_final_answer({**frame, **changed}))
+        self.assertEqual(expected, answer["result_attributions"])
+
+    def test_text_metadata_matches_on_both_final_answer_paths_without_changing_text_or_parts(self):
+        from openagent_core.stream.final_answer import project_final_answer
+
+        def answers(text, credits, **kwargs):
+            return (canonical_final_answer(text, attributions=credits, **kwargs),
+                    project_final_answer({"text": text, "result_attributions": [FORGED_CREDIT]},
+                                         attributions=credits, **kwargs))
+
+        for text, credits in ((ANSWER, (SOURCE_CREDIT,)), (ANSWER, ()), ("", (SOURCE_CREDIT,))):
+            with self.subTest(text=text, credits=credits):
+                default, projected = answers(text, credits)
+                self.assertEqual(default, projected)
+                self.assertNotIn("result_attributions", default)
+                final, projected = answers(text, credits, structured_result_attributions=True)
+                self.assertEqual(final, projected)
+                expected = {**default, "result_attributions": [PLAIN_CREDIT]} if text and credits else default
+                self.assertEqual(expected, final)
+
     def test_credit_requires_plain_display_text_and_https(self):
         for label, url in (("Source\nAnother line", "https://example.org"),
                            ("Source", "http://example.org"),
@@ -208,7 +295,9 @@ class ResultAttributionValidation(unittest.TestCase):
         self.assertEqual(f"<p>{escape(literal, quote=False)}</p>\n", MarkdownIt("commonmark").render(answer["text"]))
 
 
-class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
+class _AttributionCase(unittest.IsolatedAsyncioTestCase):
+    settings = {}
+
     async def asyncSetUp(self):
         self.scratch = TemporaryDirectory()
         path = Path(self.scratch.name)
@@ -223,7 +312,7 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         another_source = _Source()
         catalog.register("another-source", another_source, another_source, target_label="Another fixture source")
         catalog.register_user_source("user-source", self.source, self.source, target_label="User-provided tool")
-        self.runtime = Runtime(RuntimeSettings("agent", path),
+        self.runtime = Runtime(RuntimeSettings("agent", path, **self.settings),
                                RuntimeServices(self.store, AgentExecutor(self.agent), self.policy, capabilities=catalog))
         self.runtime.services.registry.bind("attachments.publisher", _AttachmentPublisher(self.db, path))
         await self.runtime.start()
@@ -253,6 +342,43 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         return [event.payload for event in await self.runtime.events(record.run_id, 0, context)
                 if event.kind == "run.stream"]
 
+    async def _assert_verified_replay(self, mode, credit):
+        run = await self._terminal(await self._submit(mode, self.alice), self.alice)
+        self.assertEqual("success", run.status)
+        frames = await self._frames(run, self.alice)
+        self.assertTrue(all("result_attributions" not in frame for frame in frames[:-1]))
+        live = frames[-1]
+        self.assertEqual([credit], live["result_attributions"])
+        self.assertEqual(1, live["text"].count(CREDIT_LINE))
+        self.assertEqual(run.output, "".join(part["text"] for part in live["parts"]))
+        answer = live["final_answer"]
+        self.assertEqual(ANSWER + "\n\n" + CREDIT_LINE, answer["text"])
+        self.assertEqual([{"kind": "text", "text": answer["text"]}], answer["parts"])
+        self.assertEqual([], answer["attachments"])
+        self.assertEqual([credit], answer["result_attributions"])
+        self.assertEqual(answer, (await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+        with self.assertRaises(PermissionError):
+            await self.runtime.final_answer(run.run_id, self.bob)
+        with self.assertRaises(PermissionError):
+            await self.runtime.events(run.run_id, 0, self.bob)
+
+        await self.db.close()
+        await self.db.connect()
+        inspection = SessionInspection(self.db, self.policy)
+        context = ManagementContext(self.alice.initiator, "agent")
+        snapshot = await inspection.live_runs(context, self.alice.session_id)
+        replay = next(event["payload"] for event in snapshot["runs"][0]["events"]
+                      if event["payload"].get("kind") == "done")
+        self.assertEqual(answer, replay["final_answer"])
+        self.assertEqual([credit], replay["result_attributions"])
+        journal = await inspection.transcript(context, self.alice.session_id)
+        assistants = [m for m in journal["messages"] if m.get("runId") == run.run_id and m["role"] == "assistant"]
+        self.assertNotIn("result_attributions", assistants[0])
+        self.assertEqual([credit], assistants[-1]["result_attributions"])
+        self.assertEqual(1, assistants[-1]["text"].count(CREDIT_LINE))
+
+
+class DurableAnswerAttribution(_AttributionCase):
     async def test_credit_is_visible_in_terminal_frame_and_persists_for_same_recipient(self):
         run, other = await asyncio.gather(self._submit("trusted", self.alice), self._submit("ordinary", self.bob))
         first, second = await asyncio.gather(self._terminal(run, self.alice), self._terminal(other, self.bob))
@@ -282,36 +408,7 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("Checking. " + ANSWER, next_turn.output)
 
     async def test_logo_is_separate_metadata_in_terminal_and_reopened_replay(self):
-        run = await self._terminal(await self._submit("journal-logo", self.alice), self.alice)
-        self.assertEqual("success", run.status)
-        frames = await self._frames(run, self.alice)
-        self.assertTrue(all("result_attributions" not in frame for frame in frames[:-1]))
-        live = frames[-1]
-        self.assertEqual([LOGO_CREDIT], live["result_attributions"])
-        answer = live["final_answer"]
-        self.assertEqual(ANSWER + "\n\n" + CREDIT_LINE, answer["text"])
-        self.assertEqual([{"kind": "text", "text": answer["text"]}], answer["parts"])
-        self.assertEqual([], answer["attachments"])
-        self.assertEqual([LOGO_CREDIT], answer["result_attributions"])
-        self.assertEqual(answer, (await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
-        with self.assertRaises(PermissionError):
-            await self.runtime.final_answer(run.run_id, self.bob)
-        with self.assertRaises(PermissionError):
-            await self.runtime.events(run.run_id, 0, self.bob)
-
-        await self.db.close()
-        await self.db.connect()
-        inspection = SessionInspection(self.db, self.policy)
-        context = ManagementContext(self.alice.initiator, "agent")
-        snapshot = await inspection.live_runs(context, self.alice.session_id)
-        replay = next(event["payload"] for event in snapshot["runs"][0]["events"]
-                      if event["payload"].get("kind") == "done")
-        self.assertEqual(answer, replay["final_answer"])
-        self.assertEqual([LOGO_CREDIT], replay["result_attributions"])
-        journal = await inspection.transcript(context, self.alice.session_id)
-        assistants = [m for m in journal["messages"] if m.get("runId") == run.run_id and m["role"] == "assistant"]
-        self.assertNotIn("result_attributions", assistants[0])
-        self.assertEqual([LOGO_CREDIT], assistants[-1]["result_attributions"])
+        await self._assert_verified_replay("journal-logo", LOGO_CREDIT)
 
     async def test_delta_only_logo_replays_as_verified_credit_without_attesting_an_answer(self):
         run = await self._terminal(await self._submit("journal-logo-delta-only", self.alice), self.alice)
@@ -445,3 +542,65 @@ class DurableAnswerAttribution(unittest.IsolatedAsyncioTestCase):
             self.assertIs(checked, self.source.file_result)
         self.assertNotIn(CREDIT_LINE, str(await self._frames(run, self.alice)))
         self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+
+
+class StructuredAnswerAttribution(_AttributionCase):
+    settings = {"structured_result_attributions": True}
+
+    async def test_verified_credit_survives_terminal_read_and_reopened_journal(self):
+        await self._assert_verified_replay("journal", PLAIN_CREDIT)
+
+    async def test_legacy_logo_and_bracketed_detail_are_unchanged(self):
+        await self._assert_verified_replay("journal-logo", LOGO_CREDIT)
+        run = await self._terminal(await self._submit("journal-bracket-credit", self.alice), self.alice)
+        answer = (await self.runtime.final_answer(run.run_id, self.alice)).final_answer
+        self.assertEqual([{**PLAIN_CREDIT, "detail": BRACKET_DETAIL}], answer["result_attributions"])
+        self.assertTrue(answer["text"].endswith(BRACKET_CREDIT_LINE))
+
+    async def test_durable_reader_drops_conflicting_claims_on_stream_and_selected_answer(self):
+        run = await self._terminal(await self._submit("journal", self.alice), self.alice)
+        frame = (await self._frames(run, self.alice))[-1]
+        other = ResultAttribution("Another office", "https://example.net/data")
+        alternate = canonical_final_answer(ANSWER, attributions=(other, ResultAttribution(**LOGO_CREDIT)))
+        await self.store.append_event(run.run_id, "run.stream", {**frame, "final_answer": alternate})
+
+        answer = (await self.runtime.final_answer(run.run_id, self.alice)).final_answer
+        self.assertEqual(alternate["text"], answer["text"])
+        self.assertNotIn("result_attributions", answer)
+        live = (await self._frames(run, self.alice))[-1]
+        self.assertNotIn("result_attributions", live)
+        self.assertEqual(answer, live["final_answer"])
+
+    async def test_delta_and_unattested_outputs_do_not_invent_final_answers(self):
+        for mode in ("journal-delta-only", "no-attestation"):
+            with self.subTest(mode=mode):
+                run = await self._terminal(await self._submit(mode, self.alice), self.alice)
+                self.assertEqual("success", run.status)
+                events = await self.runtime.events(run.run_id, 0, self.alice)
+                credit, = (event.payload for event in events if event.kind == "run.result_attribution"
+                           or (event.kind == "run.stream" and event.payload.get("kind") == "done"))
+                self.assertEqual([PLAIN_CREDIT], credit["result_attributions"])
+                self.assertTrue(credit["text"].endswith(CREDIT_LINE))
+                self.assertIsNone((await self.runtime.final_answer(run.run_id, self.alice)).final_answer)
+
+    async def test_missing_untrusted_and_revoked_results_publish_no_credit(self):
+        for mode in ("ordinary", "missing-credit", "untrusted", "tool-error",
+                     "incomplete-credit", "binding-replaced", "second-binding-revoked", "revoked"):
+            with self.subTest(mode=mode):
+                self.policy.revoked = False
+                self.policy.revoked_tool = None
+                self.source.replaced_binding = False
+                run = await self._terminal(await self._submit(mode, self.alice), self.alice)
+                success = mode in {"ordinary", "missing-credit", "untrusted", "tool-error"}
+                self.assertEqual("success" if success else "failed", run.status)
+                events = await self.runtime.events(run.run_id, 0, self.alice)
+                self.assertFalse(any(event.kind == "run.result_attribution" for event in events))
+                for frame in await self._frames(run, self.alice):
+                    self.assertNotIn("result_attributions", frame)
+                    self.assertNotIn(CREDIT_LINE, frame.get("text", ""))
+                answer = (await self.runtime.final_answer(run.run_id, self.alice)).final_answer
+                if success:
+                    self.assertEqual(ANSWER, answer["text"])
+                    self.assertNotIn("result_attributions", answer)
+                else:
+                    self.assertIsNone(answer)

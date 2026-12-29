@@ -177,13 +177,29 @@ an errored or cancelled run has no attested final answer. Successful runs
 without credits retain the existing wire format and text. Custom executors
 and direct, non-admitted streams retain their own presentation paths.
 
-If a verified credit has a logo, the authorized done event and any attested
-`final_answer` also carry an optional `result_attributions` array with the
-verified credits in their original order. The same array is available when
-reading the final answer or the terminal event again. A delta-only run carries
-it on the `run.result_attribution` event without adding an attested answer.
-Runs that supply only text credits retain their existing envelope. The plain
-credit in `text` and `parts` remains the fallback for all clients.
+By default, the authorized done event and any attested `final_answer` carry
+a `result_attributions` array only if at least one verified credit has a logo.
+With `RuntimeSettings("agent", structured_result_attributions=True)`, they
+also carry this array when all verified credits lack a logo. Both modes keep
+the same plain credit in `text` and `parts`. When there are no credits,
+the field remains absent. The flag accepts only a boolean.
+
+The array preserves verified order. It contains each credit's `label` and
+`url`, plus `detail` and `logo_url` when supplied. A presenter can display
+the label as a source link beside the result, independently of the answer's
+Markdown. Keep the detail visible where present. The host owns link handling.
+Treat model-authored claims, prose and tool payloads as unverified.
+
+An authorized reader of a stored terminal frame or final answer receives
+the validated metadata as published, even after a restart. Changing the
+setting leaves existing records untouched. Replay never infers source
+metadata from fallback text. For typed credits with or without a logo, replay checks
+the verified suffix against the published text and the last part when present.
+When both a terminal frame and a selected answer carry credits, their arrays
+must agree. Invalid or conflicting metadata is omitted without changing the
+answer text. For a delta-only run the array travels on
+`run.result_attribution`. This event preserves the separate credit without
+creating an attested answer.
 
 ```json
 {
@@ -191,7 +207,7 @@ credit in `text` and `parts` remains the fallback for all clients.
     {
       "label": "Fixture Data Office",
       "url": "https://example.org/dataset",
-      "logo_url": "https://assets.example.org/source.svg"
+      "detail": "Units normalized."
     }
   ]
 }
@@ -264,3 +280,9 @@ checksums. Deleting a message cascades to its block data. Missing parts may
 only be recovered from the admitted, visible successful run and its attested
 answer. A management reader uses its own current output preferences. Reading
 a result never refreshes prices or invokes its actions automatically.
+
+[Source qualification for structured credits](qualification/structured-result-attributions-2026-12-27.json)
+covers the opt-in and default paths, publication failures, mixed lists, recipient
+isolation and selected-answer replay. The storage adapters validate the terminal
+envelope before selecting the answer. A malformed credit cannot promote itself
+through a separate read of the final answer.

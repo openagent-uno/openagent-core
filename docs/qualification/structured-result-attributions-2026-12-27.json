@@ -1,0 +1,32 @@
+{
+  "scope": "Source qualification for opt-in structured result attributions",
+  "base": "d04b86848ad619fe73bfaa050700c41e3aa80175",
+  "python": "3.11.6",
+  "modules_under_tests_public": [
+    "test_result_attribution",
+    "test_final_answer",
+    "test_final_answer_media_scope",
+    "test_document_dream",
+    "test_response_journal_replay",
+    "test_diagnostic_event_detail",
+    "test_run_model_attribution",
+    "test_runtime_contract",
+    "test_workspace_administration",
+    "test_session_journal_privacy",
+    "test_shared_journal_commits"
+  ],
+  "initial": {"passed": 131, "subtests_passed": 136, "skipped": 8},
+  "separate_postgresql": {
+    "version": "17.9",
+    "transport": "private Unix socket",
+    "rerun": "test_document_dream.py::PostgresDocumentDream",
+    "passed": 8
+  },
+  "supplemental_source_checks": {
+    "fixture": "24 valid or inconsistent envelopes with text, logo and mixed credits",
+    "sqlite": "persisted event and selected answer",
+    "postgresql": "persisted event and selected answer",
+    "mongodb": "reader method with a synthetic driver row only"
+  },
+  "excluded": ["MongoDB replica set", "live provider", "release", "host deployment"]
+}

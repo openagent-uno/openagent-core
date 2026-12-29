@@ -95,6 +95,29 @@ executing or a client is consuming a frame. Set
 or to zero to defer to the provider's timeout. A timeout cannot replay
 already-streamed output or completed tools.
 
+## Publish verified source links separately from answer text
+
+Set `RuntimeSettings("agent", structured_result_attributions=True)` if a
+presenter needs typed source links for every verified result credit, including
+sources without a logo. The default `False` preserves previous envelopes.
+The flag controls publication. It cannot grant a tool publication rights or
+recover typed metadata from a historical text-only message. See
+[credits from a tool result](final-answer.md#credits-from-a-tool-result).
+
+## Limit structured diagnostic content per runtime
+
+Set `RuntimeSettings("agent", diagnostic_event_detail="severity")` when the host
+needs severity counts without diagnostic content. In the bound runtime,
+`elog` emits `diagnostic.redacted` with the original severity and the logging
+timestamp. It discards the supplied event name, fields and exception before
+creating the record, including for console and host handlers. The default
+`"full"` preserves detailed diagnostics. Unknown values fail at construction.
+
+This setting covers new structured diagnostics in the active runtime context.
+Run events, durable history, third-party logging, calls outside the runtime
+context and previous log files have separate retention policies. Hosts must
+account for those copies independently before reporting erasure.
+
 ## Account-state evidence for lean event replies
 
 Set `OPENAGENT_REPLY_GUARD_ACCOUNT_STATE_TOOLS` in `RuntimeSettings.environment`
