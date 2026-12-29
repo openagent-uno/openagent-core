@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.0 beta 29](releases/v1.2.0-beta.29.md) handles stacked reminders and buffered corrections.
+
 [Core 1.2.0 beta 28](releases/v1.2.0-beta.28.md) reconciles admitted turns, interrupted tool groups and device observations.
 
 [Core 1.2.0 beta 27](releases/v1.2.0-beta.27.md) can publish
