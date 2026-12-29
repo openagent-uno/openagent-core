@@ -61,12 +61,11 @@ class EphemeralCollaborationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_handoff_discards_text_stops_turn_and_preserves_usage(self):
         self.provider.reply.side_effect = [batch(call()), batch(call("handoff", "peer-2", ident="b"))]
-        result = await self.turn.run(request(assess_response=True), context())
+        result = await self.turn.run(request(), context())
         self.assertEqual(result.handoff_target, "peer-2")
         self.assertEqual(result.text, "")
         self.assertEqual(result.total_tokens, 20)
         self.assertEqual(result.tool_calls, 2)
-        self.assertIsNone(result.assessment)
         self.assertEqual(self.provider.reply.await_count, 2)
         self.handoff.assert_awaited_once_with(context(), "peer-2", "Verify the facts", context().call_key(2))
 

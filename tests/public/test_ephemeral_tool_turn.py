@@ -16,7 +16,8 @@ from aiohttp.test_utils import TestServer
 from openagent_core.capabilities import ToolDefinition
 from openagent_core.contracts import PrincipalRef
 from openagent_core.ephemeral import (
-    EphemeralProviderReply, EphemeralToolTurn, EphemeralTurnContext, EphemeralTurnError, EphemeralTurnRequest,
+    AnthropicMessagesTurnProvider, EphemeralProviderReply, EphemeralToolTurn, EphemeralTransientProviderError,
+    EphemeralTurnContext, EphemeralTurnError, EphemeralTurnRequest, EphemeralTurnResult,
     OpenAIChatTurnProvider, ScopedMcpTurnTools,
 )
 from openagent_core.mcp.scoped_http import McpHttpGrant, ScopedHttpMcpSource
@@ -71,42 +72,44 @@ class Tools:
 
 
 class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
-    async def test_assessment_reads_the_actual_transcript_without_tools(self):
-        checked = []
+    def test_removed_request_option_and_positional_result_fields_fail_explicitly(self):
+        with self.assertRaisesRegex(TypeError, "assess_response"):
+            request(assess_response=True)
+        with self.assertRaises(TypeError):
+            EphemeralTurnResult("done", 0, 3, 1, 4, .9)
+        result = EphemeralTurnResult("", 1, 3, 1, 4, handoff_target="peer")
+        self.assertEqual(result.handoff_target, "peer")
+        self.assertEqual(result.usage, {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4})
 
-        class Reviewer(Script):
-            async def reply(self, principal, messages, tools):
-                if len(self.steps) == 1:
-                    checked.append((json.loads(messages[1]["content"]), tools))
-                reply = await super().reply(principal, messages, tools)
-                return EphemeralProviderReply(reply, usage={"total_tokens": 4})
+    async def test_transient_http_failure_is_public_and_never_replayed(self):
+        requests = []
 
-        verdict = {"role": "assistant", "content": json.dumps({
-            "fitness": {"score": 1, "reason": "complete"},
-            "grounding": {"score": 1, "reason": "supported"},
-            "compliance": {"score": .7, "reason": "minor_format", "instruction_line": 1},
-        })}
-        provider = Reviewer(answer(call()), answer(), verdict)
-        result = await EphemeralToolTurn(provider, Tools()).run(request(assess_response=True), context())
-        review, tools = checked[0]
-        self.assertEqual(tools, ())
-        self.assertEqual(review["candidate"], result.text)
-        self.assertEqual(json.loads(review["transcript"][-1]["content"]), {"value": "x"})
-        self.assertAlmostEqual(result.confidence, 0.9)
-        self.assertEqual(result.assessment.compliance.reason, "minor_format")
-        self.assertEqual(review["transcript"][0]["content"], "[L1] summarize")
-        self.assertEqual(result.assessment.as_dict()["compliance"]["instruction_line"], 1)
-        self.assertEqual(result.total_tokens, 12)
+        async def fail(request):
+            requests.append(request.path)
+            return web.Response(status=status, headers=headers, text=SECRET)
 
-    async def test_missing_or_invalid_assessment_preserves_answer(self):
-        for verdict in ([], [answer(call())], [{"role": "assistant", "content": "not a verdict"}]):
-            result = await EphemeralToolTurn(Script(answer(), *verdict), Tools()).run(request(assess_response=True), context())
-            self.assertIsNone(result.confidence)
-            self.assertEqual(result.text, "done")
-        from openagent_core.response_assessment import read_confidence
-        for value in ("true", "1.2", "NaN", "null", '"0.9"'):
-            self.assertIsNone(read_confidence({"role": "assistant", "content":
-                '{"fitness":1,"compliance":1,"grounding":' + value + '}'}))
+        app = web.Application()
+        app.router.add_post("/model", fail)
+        async with TestServer(app) as server:
+            endpoint = str(server.make_url("/model"))
+            for provider in (OpenAIChatTurnProvider(endpoint, "example"),
+                             AnthropicMessagesTurnProvider(endpoint, "example", api_key="fixture")):
+                turn = EphemeralToolTurn(provider, Tools())
+                for status, headers, expected in (
+                    (503, {}, EphemeralTransientProviderError),
+                    (503, {"Retry-After": "30"}, EphemeralTurnError),
+                    (503, {"X-Should-Retry": "false"}, EphemeralTurnError),
+                    (429, {}, EphemeralTurnError),
+                    (401, {}, EphemeralTurnError),
+                ):
+                    with self.subTest(provider=type(provider).__name__, status=status, headers=headers):
+                        requests.clear()
+                        with self.assertRaises(EphemeralTurnError) as caught:
+                            await turn.run(request(max_tool_calls=0), context())
+                        self.assertIs(type(caught.exception), expected)
+                        self.assertEqual(caught.exception.reason, "provider_request_failed")
+                        self.assertNotIn(SECRET, repr(caught.exception))
+                        self.assertEqual(requests, ["/model"])
 
     async def test_provider_and_scoped_mcp_exchange_without_persistent_state(self):
         operations, models, issued = [], [], []
@@ -277,5 +280,9 @@ class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
             async def discover(self, ctx):
                 raise AssertionError("unexpected discovery")
 
-        turn = EphemeralToolTurn(Script(answer()), NoTools())
-        self.assertEqual((await turn.run(request(max_tool_calls=0), context())).tool_calls, 0)
+        provider = Script(answer(), answer(call()))
+        turn = EphemeralToolTurn(provider, NoTools())
+        result = await turn.run(request(max_tool_calls=0), context())
+        self.assertEqual(result.text, "done")
+        self.assertEqual(result.tool_calls, 0)
+        self.assertEqual(provider.steps, [answer(call())])
