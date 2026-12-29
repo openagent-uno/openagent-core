@@ -125,3 +125,65 @@ class AssessmentRetry(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertEqual(self.provider.reply.await_count, 2)
+
+    async def test_unsubstantiated_omission_reuses_only_the_review_budget(self):
+        missing = reply(json.dumps({
+            "grounding": {"score": 1, "reason": "supported"},
+            "fitness": {"score": .95, "reason": "necessary_question"},
+            "compliance": {"score": .5, "reason": "missed_requirement", "instruction_line": 99},
+        }))
+        self.provider.reply.side_effect = [reply("answer"), missing, verdict()]
+        result = await self.run_turn(instructions="If a size is unknown, ask for it before choosing.")
+        self.assertEqual(self.provider.reply.await_count, 3)
+        self.assertEqual(result.total_tokens, 9)
+        self.assertEqual(result.assessment.status, "passed")
+        self.assertEqual(result.assessment.fitness.score, .95)
+        self.assertEqual(result.assessment.fitness.reason, "necessary_question")
+        first, retry = self.provider.reply.await_args_list[1:]
+        self.assertEqual(first.args[1][1], retry.args[1][1])
+        self.assertIn("transcript[0].content", first.args[1][0]["content"])
+        self.assertIn("lacked a valid line", retry.args[1][0]["content"])
+        self.assertEqual(retry.args[2], ())
+        self.tools.invoke.assert_not_awaited()
+
+    async def test_uncited_requirement_never_passes_on_retry_failure_or_uncertainty(self):
+        for retry in (reply(""), TimeoutError(), PermissionError(), verdict("minor_format"),
+                      verdict("missed_requirement"), verdict("rule_violation")):
+            with self.subTest(retry=type(retry).__name__):
+                self.provider.reply.reset_mock()
+                self.provider.reply.side_effect = [
+                    reply("answer"), verdict("missed_requirement"), retry,
+                ]
+                result = await self.run_turn(instructions="Check availability.")
+                self.assertEqual(self.provider.reply.await_count, 3)
+                expected = "blocked" if retry == verdict("rule_violation") else "review"
+                self.assertEqual(result.assessment.status, expected)
+                self.assertIsNone(result.assessment_unavailable_reason)
+
+    async def test_cited_omission_or_other_material_finding_stands(self):
+        for line, reason, status in ((1, "supported", "review"), (None, "false_claim", "blocked"),
+                                     (None, "missing_evidence", "review")):
+            with self.subTest(reason=reason):
+                self.provider.reply.reset_mock()
+                finding = reply(json.dumps({
+                    "grounding": {"score": 1, "reason": reason},
+                    "fitness": {"score": 1, "reason": "necessary_question"},
+                    "compliance": {"score": .5, "reason": "missed_requirement", "instruction_line": line},
+                }))
+                self.provider.reply.side_effect = [reply("answer"), finding, verdict()]
+                result = await self.run_turn(instructions="Check availability.")
+                self.assertEqual(self.provider.reply.await_count, 2)
+                self.assertEqual(result.assessment.status, status)
+                self.assertEqual(result.assessment.instruction_line, line)
+
+    async def test_confirmation_retains_the_omission_and_its_citation(self):
+        cited = reply(json.dumps({
+            "grounding": {"score": 1, "reason": "supported"},
+            "fitness": {"score": 1, "reason": "complete"},
+            "compliance": {"score": .8, "reason": "missed_requirement", "instruction_line": 2},
+        }))
+        self.provider.reply.side_effect = [reply("answer"), verdict("missed_requirement"), cited]
+        result = await self.run_turn(instructions="Scope\nCheck availability.")
+        self.assertEqual(result.assessment.instruction_line, 2)
+        self.assertEqual(result.assessment.status, "review")
+        self.assertEqual(result.confidence, .8)

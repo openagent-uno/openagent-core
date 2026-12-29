@@ -19,7 +19,7 @@ from ._ephemeral_collaboration import (
 from .capabilities import ToolDefinition
 from .contracts import PrincipalRef, canonical_json
 from .inference import InferenceRequest
-from .response_assessment import ASSESSMENT_INSTRUCTIONS, ResponseAssessment, read_assessment
+from .response_assessment import ASSESSMENT_INSTRUCTIONS, _CITATION_RECHECK, ResponseAssessment, read_assessment
 from .mcp.scoped_http import ScopedHttpMcpSource
 from .provider_catalog import AuthScheme, provider_headers, trusted_http_url
 
@@ -450,10 +450,13 @@ class EphemeralToolTurn:
             return replace(result, assessment_unavailable_reason="invalid_evidence")
 
         # Reserve one third of the original review budget for a single tool-free retry.
-        for deadline in (start + timeout * 2 / 3, start + timeout):
+        uncited = None
+        for attempt, deadline in enumerate((start + timeout * 2 / 3, start + timeout)):
             if asyncio.get_running_loop().time() >= deadline:
-                return replace(result, assessment_unavailable_reason="timeout")
-            review = [{"role": "system", "content": ASSESSMENT_INSTRUCTIONS},
+                reason = "timeout"
+                break
+            rubric = ASSESSMENT_INSTRUCTIONS + (_CITATION_RECHECK if uncited else "")
+            review = [{"role": "system", "content": rubric},
                       {"role": "user", "content": evidence}]
             try:
                 async with asyncio.timeout_at(deadline):
@@ -468,8 +471,23 @@ class EphemeralToolTurn:
             result = replace(result, **totals)
             assessment = read_assessment(verdict, instructions=instructions)
             if assessment is not None:
+                if attempt == 0 and instructions.strip() and assessment._needs_citation_check():
+                    uncited = assessment
+                    continue
+                if uncited and assessment.status not in ("blocked", "review"):
+                    # Only an explicit clean review resolves the disputed requirement.
+                    # Never use this retry to increase the other scores.
+                    if assessment.status != "passed":
+                        break
+                    assessment = replace(
+                        assessment,
+                        grounding=min(uncited.grounding, assessment.grounding, key=lambda x: x.score),
+                        fitness=min(uncited.fitness, assessment.fitness, key=lambda x: x.score),
+                    )
                 return replace(result, assessment=assessment, confidence=assessment.confidence)
             reason = "missing_verdict" if _missing_verdict(verdict) else "invalid_verdict"
+        if uncited is not None:
+            return replace(result, assessment=uncited, confidence=uncited.confidence)
         return replace(result, assessment_unavailable_reason=reason)
 
     async def _run(self, request, context, outstanding, messages):

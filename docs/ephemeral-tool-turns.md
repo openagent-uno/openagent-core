@@ -21,6 +21,17 @@ valid verdict stands, including a veto. Cancellation propagates to the caller.
 Credential, access and quota errors, provider backoff requests and oversized
 evidence skip the retry.
 
+An isolated `missed_requirement` needs a valid line citation from the numbered
+instructions in `transcript[0].content`. The reviewer distinguishes obligations
+at the current stage from downstream actions, examples and suggestions. If the
+first response omits that reference or it is invalid, and instructions exist
+and both other dimensions passed, Core uses the same single retry slot to
+check applicability against unchanged evidence. The response stays under
+review if the recheck fails or is ambiguous. A second assessment can block
+the answer. Only an explicit pass can clear the unsupported omission, keeping
+the lower factual and fitness scores. This adds no retry for a cited omission,
+another material failure, a blocking verdict or a completed retry.
+
 An unavailable verdict leaves the answer available for human review with
 `confidence=None` and `assessment=None`. Read `result.assessment_unavailable_reason`
 for the last failure. This field defaults to `None` on success and when no
