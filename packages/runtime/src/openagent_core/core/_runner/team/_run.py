@@ -61,6 +61,7 @@ from openagent_core.core._run_state.team import (
     TeamRunOutputEvent,
 )
 from openagent_core.memory.sessions import TeamSession
+from openagent_core.memory.sessions.interrupted import keep_interrupted_messages, store_stopped_run
 from openagent_core.mcp._runtime.function import Function
 from openagent_core.core._runner.utils.agent import (
     await_for_open_threads,
@@ -2241,7 +2242,7 @@ async def _arun_tasks(
         run_response.status = RunStatus.cancelled
         run_response.content = run_response.content or str(e)
         if team_session is not None:
-            await _acleanup_and_store(team, run_response=run_response, session=team_session)
+            await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
         return run_response
 
     except (InputCheckError, OutputCheckError) as e:
@@ -2261,7 +2262,13 @@ async def _arun_tasks(
             await _acleanup_and_store(team, run_response=run_response, session=team_session)
         return run_response
 
-    except (KeyboardInterrupt, asyncio.CancelledError):
+    except asyncio.CancelledError:
+        await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
+            team, run_response=run_response, session=team_session, run_context=run_context,
+        ))
+        raise
+
+    except KeyboardInterrupt:
         run_response = cast(TeamRunOutput, run_response)
         run_response.status = RunStatus.cancelled
         run_response.content = run_response.content or "Operation cancelled by user"
@@ -2735,7 +2742,7 @@ async def _arun_tasks_stream(
             store_events=team.store_events,
         )
         if team_session is not None:
-            await _acleanup_and_store(team, run_response=run_response, session=team_session)
+            await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
 
     except (InputCheckError, OutputCheckError) as e:
         run_response.status = RunStatus.error
@@ -2754,7 +2761,13 @@ async def _arun_tasks_stream(
             await _acleanup_and_store(team, run_response=run_response, session=team_session)
         yield run_error
 
-    except (KeyboardInterrupt, asyncio.CancelledError):
+    except (asyncio.CancelledError, GeneratorExit):
+        await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
+            team, run_response=run_response, session=team_session, run_context=run_context,
+        ))
+        raise
+
+    except KeyboardInterrupt:
         run_response = cast(TeamRunOutput, run_response)
         run_response.status = RunStatus.cancelled
         run_response.content = run_response.content or "Operation cancelled by user"
@@ -3108,7 +3121,7 @@ async def _arun(
                 run_response.status = RunStatus.cancelled
 
                 # Cleanup and store the run response and session
-                await _acleanup_and_store(team, run_response=run_response, session=team_session)
+                await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
 
                 return run_response
 
@@ -3131,7 +3144,13 @@ async def _arun(
 
                 return run_response
 
-            except (KeyboardInterrupt, asyncio.CancelledError):
+            except asyncio.CancelledError:
+                await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
+                    team, run_response=run_response, session=team_session, run_context=run_context,
+                ))
+                raise
+
+            except KeyboardInterrupt:
                 run_response = cast(TeamRunOutput, run_response)
                 run_response.status = RunStatus.cancelled
                 run_response.content = run_response.content or "Operation cancelled by user"
@@ -3811,7 +3830,7 @@ async def _arun_stream(
                 )
 
                 # Cleanup and store the run response and session
-                await _acleanup_and_store(team, run_response=run_response, session=team_session)
+                await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
                 break
 
             except (InputCheckError, OutputCheckError) as e:
@@ -3835,7 +3854,13 @@ async def _arun_stream(
 
                 break
 
-            except (KeyboardInterrupt, asyncio.CancelledError):
+            except (asyncio.CancelledError, GeneratorExit):
+                await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
+                    team, run_response=run_response, session=team_session, run_context=run_context,
+                ))
+                raise
+
+            except KeyboardInterrupt:
                 run_response = cast(TeamRunOutput, run_response)
                 try:
                     await _acleanup_and_store(team, run_response=run_response, session=team_session)
@@ -4145,6 +4170,8 @@ def _cleanup_and_store(
     from openagent_core.core._run_state.approval import update_approval_run_status
     from openagent_core.core._runner.team._session import update_session_metrics
 
+    keep_interrupted_messages(run_response, run_context)
+
     # Scrub a shallow copy for storage — the original run_response is never
     # mutated so the caller always sees generated media regardless of store_media.
     storage_copy = copy.copy(run_response)
@@ -4193,6 +4220,8 @@ async def _acleanup_and_store(
 
     from openagent_core.core._run_state.approval import aupdate_approval_run_status
     from openagent_core.core._runner.team._session import update_session_metrics
+
+    keep_interrupted_messages(run_response, run_context)
 
     # Scrub a shallow copy for storage — the original run_response is never
     # mutated so the caller always sees generated media regardless of store_media.
@@ -6737,7 +6766,7 @@ async def _acontinue_run(
                 run_response.content = run_response.content or str(e)
 
                 if team_session is not None:
-                    await _acleanup_and_store(team, run_response=run_response, session=team_session)
+                    await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
                 return run_response
 
             except (InputCheckError, OutputCheckError) as e:
@@ -6750,6 +6779,12 @@ async def _acontinue_run(
                 if team_session is not None:
                     await _acleanup_and_store(team, run_response=run_response, session=team_session)
                 return run_response
+
+            except asyncio.CancelledError:
+                await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
+                    team, run_response=run_response, session=team_session, run_context=run_context,
+                ))
+                raise
 
             except KeyboardInterrupt:
                 run_response = cast(TeamRunOutput, run_response)
@@ -7272,7 +7307,7 @@ async def _acontinue_run_stream(
                     store_events=team.store_events,
                 )
                 if team_session is not None:
-                    await _acleanup_and_store(team, run_response=run_response, session=team_session)
+                    await _acleanup_and_store(team, run_response=run_response, session=team_session, run_context=run_context)
                 break
 
             except (InputCheckError, OutputCheckError) as e:
@@ -7293,6 +7328,12 @@ async def _acontinue_run_stream(
                     await _acleanup_and_store(team, run_response=run_response, session=team_session)
                 yield run_error
                 break
+
+            except (asyncio.CancelledError, GeneratorExit):
+                await store_stopped_run(run_response, team_session, lambda: _acleanup_and_store(
+                    team, run_response=run_response, session=team_session, run_context=run_context,
+                ))
+                raise
 
             except KeyboardInterrupt:
                 if run_response is None:

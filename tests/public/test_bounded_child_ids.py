@@ -78,3 +78,59 @@ def test_real_delegate_handler_nested_three_levels_preserves_parent_model_and_ow
     # one level. This fixture still qualifies bounded IDs at the deeper limit.
     with patch('openagent_core.core.child_session._MAX_DEPTH', 3):
         asyncio.run(run())
+
+
+def test_a_delegation_that_failed_says_so_and_why():
+    from unittest.mock import AsyncMock
+
+    from openagent_core.core.child_session import ChildSessionResult
+
+    async def run(result):
+        tokens = handlers.install_context(session_id='ses_parent', pool=None, db=SimpleNamespace(), dispatcher=None,
+                                          agent=SimpleNamespace(name='QA', model=None), owner_handle='owner')
+        try:
+            with patch('openagent_core.core.child_session.run_child_session', AsyncMock(return_value=result)):
+                return await handlers.delegate_task('work', model_id='model')
+        finally:
+            handlers.reset_context(tokens)
+
+    failed = asyncio.run(run(ChildSessionResult('child', '', failed=True, error='failed: the account has no credit',
+                                                status='failed')))
+    assert failed == {'status': 'error', 'model_id': 'model', 'error': 'failed: the account has no credit',
+                      'child_session_id': 'child'}
+    partial = asyncio.run(run(ChildSessionResult('child', 'half', failed=True, error=None, status='cancelled')))
+    assert partial['status'] == 'error' and partial['error'] and partial['partial_answer'] == 'half'
+    assert asyncio.run(run(ChildSessionResult('child', 'done')))['answer'] == 'done'
+
+
+def test_an_admitted_child_run_reports_its_public_error():
+    from openagent_core import ExecutionContext, PrincipalRef, RunRecord
+    from openagent_core.core.child_session import run_child_session
+    from openagent_core.runtime import execution_scope
+
+    user = PrincipalRef('issuer', 'tenant', 'user')
+    context = ExecutionContext(user, user, user, 'ses_parent', 'agent', (user,))
+
+    class DB:
+        async def get_session(self, _sid): return {'client_id': 'owner'}
+        async def upsert_session(self, _sid, **_kwargs): pass
+
+    async def release(*_args, **_kwargs): pass
+
+    async def child(status, output):
+        async def spawn(request, _context, *, deferred):
+            return RunRecord(request.run_id, request.session_id, 'tenant', status, 'digest', output)
+        from pathlib import Path
+        from openagent_core import RuntimeSettings
+        runtime = SimpleNamespace(spawn=spawn, settings=RuntimeSettings('agent', Path('/unused/runtime.db')))
+        with execution_scope(runtime, context, 'parent-run'):
+            return await run_child_session(agent=SimpleNamespace(name='QA', model=None, release_session=release), db=DB(),
+                parent_session_id='ses_parent', origin='delegation', origin_ref={}, title='Child', prompt='work',
+                owner_client_id='owner')
+
+    failed = asyncio.run(child('failed', {'error_type': 'X', 'error_code': 'quota', 'error_public': 'No credit left.'}))
+    assert (failed.failed, failed.status, failed.error) == (True, 'failed', 'failed: No credit left.')
+    cancelled = asyncio.run(child('cancelled', None))
+    assert (cancelled.failed, cancelled.status, cancelled.error) == (True, 'cancelled', 'cancelled')
+    done = asyncio.run(child('success', 'answer'))
+    assert (done.failed, done.status, done.text) == (False, None, 'answer')

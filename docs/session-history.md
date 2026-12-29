@@ -148,8 +148,35 @@ are separate boundaries; history tools do not bypass them.
 
 The engine's in-place compaction is enabled by default. Its ordinary trigger is
 75% of the resolved model context or the configured history cost ceiling
-(150,000 tokens by default), whichever is smaller. It preserves the latest four
-runs verbatim and summarizes the older span. The background end-of-turn pass and
+(150,000 tokens by default), whichever is smaller. The trigger and the context
+report measure what the next call re-sends: whole tool results, tool arguments
+and a fixed estimate per image. It preserves the latest four runs and summarizes
+the older span. When the preserved runs alone are over budget, tool results above
+4,000 characters are replaced by a pointer in all of them but the most recent;
+`OPENAGENT_COMPACTION_HISTORY_TOOL_RESULT_CHARS` sets that ceiling for every
+compaction instead, and `0` disables it.
+
+The request to the summarizing model has its own ceiling (16,000 tokens by
+default, `OPENAGENT_COMPACTION_SUMMARY_MAX_INPUT_TOKENS`), usually smaller than the
+span. The beginning is kept first: the previous recap, up to half of the ceiling,
+or otherwise the opening turn, up to an eighth. The newest turns fill the rest. If
+turns between them are left out, the recap itself says how many, so that the agent
+looks them up or asks instead of assuming that nothing happened.
+
+A stored conversation that cannot be read is not an empty one. The turn fails with
+a message that it did not start and nothing is written; earlier versions started an
+empty conversation, whose save replaced the stored one. A store that is only busy
+is asked again first. A turn that still cannot be saved is reported as
+`runtime.session.write_failed`.
+
+Images returned by tools are sent back to the model only for the latest four to
+seven tool steps. Earlier ones become a short text note; the user's own images
+are never removed.
+
+A run stopped from outside (stop, correction, deadline, end of the parent run) is
+stored before its cancellation continues, with the tool results it already has
+and the text already streamed. The next turn reads that text followed by a note
+that the answer was stopped. The background end-of-turn pass and
 start-of-turn safety check share the per-session lock. These defaults are
 configurable through `OPENAGENT_COMPACTION_ENABLED`,
 `OPENAGENT_COMPACTION_THRESHOLD`, `OPENAGENT_COMPACTION_MAX_HISTORY_TOKENS` and
@@ -207,6 +234,14 @@ count toward its journal limit. Tool inputs and results stay out of the segments
 
 
 ## Optional summary latency
+
+By default every turn replays the whole stored transcript, which compaction
+shortens when it nears the context limit. No rolling summary is made then: it
+would repeat the transcript, bill one more call over the whole conversation after
+each answer and hold the turn open until that call ends. A provider built with a
+smaller `history_runs` leaves older turns out, so it still keeps a summary of
+them. The rest of this section applies to that case and to hosts that configure
+their own manager.
 
 `SessionSummaryManager.acreate_session_summary` has a ten-second default
 `async_timeout_seconds` budget for the provider call, including retries. On expiry
@@ -308,6 +343,20 @@ A turn rebuilt from the run journal carries that model too, falling back to
 the provider run envelope for runs stored before the column was filled.
 `SessionInspection.live_runs` returns the same `model` (and `model_provider`)
 on each run of the live view.
+
+`live_runs` joins the text of adjacent streamed fragments into one event with the
+time of the first and the cursor of the last. It returns the newest 2,000 events
+of each run, from at most its newest 20,000 journal rows; `truncated` is true when
+earlier ones were left out. Before this it returned the first 2,000 rows, so a
+long turn stopped changing on screen until it finished.
+
+A host that keeps a live view open can call
+`SessionInspection.live_state(context, session_id)` first. It returns an opaque
+value that changes whenever `live_runs` has something new, at the cost of one
+indexed query. It carries no content and makes no access decision: compare it
+with the previous value, and call `live_runs`, which authorizes the reader, only
+when it differs. Read it before `live_runs`, so that a change made in between
+is found at the next look.
 
 The envelope names the model the run started with. When that model failed and
 a backup answered, the recorded model is the backup: the one that wrote the

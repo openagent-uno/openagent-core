@@ -71,6 +71,7 @@ from openagent_core.core._run_state.cancel import (
 from openagent_core.core._run_state.messages import RunMessages
 from openagent_core.core._run_state.requirement import RunRequirement
 from openagent_core.memory.sessions import AgentSession
+from openagent_core.memory.sessions.interrupted import keep_interrupted_messages, store_stopped_run
 from openagent_core.mcp._runtime.function import Function
 from openagent_core.core._runner.utils.agent import (
     await_for_open_threads,
@@ -1756,6 +1757,11 @@ async def _arun(
 
                 return run_response
 
+            except asyncio.CancelledError:
+                await store_stopped_run(run_response, agent_session, lambda: acleanup_and_store(
+                    agent, run_response=run_response, session=agent_session, run_context=run_context, user_id=user_id,
+                ))
+                raise
             except KeyboardInterrupt:
                 run_response = cast(RunOutput, run_response)
                 run_response.status = RunStatus.cancelled
@@ -2520,6 +2526,11 @@ async def _arun_stream(
                 yield run_error
                 break
 
+            except (asyncio.CancelledError, GeneratorExit):
+                await store_stopped_run(run_response, agent_session, lambda: acleanup_and_store(
+                    agent, run_response=run_response, session=agent_session, run_context=run_context, user_id=user_id,
+                ))
+                raise
             except KeyboardInterrupt:
                 run_response = cast(RunOutput, run_response)
                 yield handle_event(  # type: ignore
@@ -4199,6 +4210,11 @@ async def _acontinue_run(
 
                 return run_response
 
+            except asyncio.CancelledError:
+                await store_stopped_run(run_response, agent_session, lambda: acleanup_and_store(
+                    agent, run_response=run_response, session=agent_session, run_context=run_context, user_id=user_id,
+                ))
+                raise
             except KeyboardInterrupt:
                 run_response = cast(RunOutput, run_response)
                 run_response.status = RunStatus.cancelled
@@ -4678,6 +4694,11 @@ async def _acontinue_run_stream(
                 # Yield the error event
                 yield run_error
                 break
+            except (asyncio.CancelledError, GeneratorExit):
+                await store_stopped_run(run_response, agent_session, lambda: acleanup_and_store(
+                    agent, run_response=run_response, session=agent_session, run_context=run_context, user_id=user_id,
+                ))
+                raise
             except KeyboardInterrupt:
                 if run_response is None:
                     run_response = RunOutput(run_id=run_id)
@@ -4801,22 +4822,6 @@ def scrub_run_output_for_storage(agent: Agent, run_response: RunOutput) -> None:
         scrub_history_messages_from_run_output(run_response)
 
 
-def _keep_interrupted_messages(run_response: RunOutput, run_context: Optional[RunContext]) -> None:
-    """Persist the consistent part of a failed or cancelled run's messages.
-
-    ``run_response.messages`` is normally filled only after the model stream
-    completes, so a run that fails while generating its final answer would be
-    stored without the tool calls it already executed.
-    """
-    if run_response.status not in (RunStatus.error, RunStatus.cancelled):
-        return
-    if run_response.messages or run_context is None or not run_context.messages:
-        return
-    from openagent_core.memory.sessions.interrupted import recover_interrupted_messages
-
-    run_response.messages = recover_interrupted_messages(run_context.messages)
-
-
 def cleanup_and_store(
     agent: Agent,
     run_response: RunOutput,
@@ -4829,7 +4834,7 @@ def cleanup_and_store(
     from openagent_core.core._runner.agent import _session
     from openagent_core.core._run_state.approval import update_approval_run_status
 
-    _keep_interrupted_messages(run_response, run_context)
+    keep_interrupted_messages(run_response, run_context)
 
     # Scrub a shallow copy for storage — the original run_response is never
     # mutated so the caller always sees generated media regardless of store_media.
@@ -4892,7 +4897,7 @@ async def acleanup_and_store(
     from openagent_core.core._runner.agent import _session
     from openagent_core.core._run_state.approval import aupdate_approval_run_status
 
-    _keep_interrupted_messages(run_response, run_context)
+    keep_interrupted_messages(run_response, run_context)
 
     # Scrub a shallow copy for storage — the original run_response is never
     # mutated so the caller always sees generated media regardless of store_media.

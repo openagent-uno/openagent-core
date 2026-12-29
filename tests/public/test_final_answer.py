@@ -350,6 +350,9 @@ class AgentBoundary(unittest.IsolatedAsyncioTestCase):
         def effective_model_id(self, _sid=None):return self.model
         async def close_session(self, _sid):pass
         async def stream(self, messages, system=None, session_id=None, on_status=None, on_final_answer=None):
+            if self.mode=="tool-only":
+                await on_status('{"tool_name": "send_message", "tool_call_id": "1", "result": "sent"}')
+                return
             if self.mode=="empty":return
             yield "Checking."
             await asyncio.sleep(0)
@@ -359,7 +362,7 @@ class AgentBoundary(unittest.IsolatedAsyncioTestCase):
             yield session_id
         async def generate(self,*args,**kwargs):
             from openagent_core.models.base import ModelResponse
-            self.generate_calls+=1
+            self.generate_calls+=1;self.generated=args[0]
             return ModelResponse(content="fallback",final_answer={"text":"fallback"})
 
     async def make_agent(self, mode="stream"):
@@ -382,6 +385,17 @@ class AgentBoundary(unittest.IsolatedAsyncioTestCase):
         events=[e async for e in agent.run_stream("question",session_id="s")]
         self.assertEqual({"text":"fallback"},events[-1]["final_answer"])
         self.assertEqual(1,agent.model.generate_calls)
+
+        self.assertEqual("question",agent.model.generated[0]["content"])
+
+    async def test_tool_only_turn_is_asked_for_its_answer_and_never_repeated(self):
+        agent=await self.make_agent("tool-only")
+        events=[e async for e in agent.run_stream("send it to everyone",session_id="s")]
+        self.assertEqual("fallback",events[-1]["text"])
+        self.assertEqual(1,agent.model.generate_calls)
+        asked=agent.model.generated[0]["content"]
+        self.assertNotIn("send it to everyone",asked)
+        self.assertIn("Do not repeat actions",asked)
 
     async def test_cancel_has_no_done_and_never_falls_back(self):
         agent=await self.make_agent("cancel");events=[]

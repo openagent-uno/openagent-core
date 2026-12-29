@@ -193,25 +193,31 @@ async def t_agno_generate(ctx: TestContext) -> None:
 
 @test("runtime", "compaction flags enabled on constructed agent")
 async def t_agno_compaction_flags(ctx: TestContext) -> None:
-    """Session summaries must be ON by default so the agent gets
-    long-horizon recall without blowing token budget. Agentic memory is
-    DELIBERATELY OFF (see src/models/native_provider.py): OpenAgent uses the vault
-    for user-scoped persistence and we don't want the ``runtime_memories``
-    table created. Bumped ``num_history_runs`` default to 20."""
+    """The whole transcript is replayed by default, so no rolling summary is
+    made. A provider that replays only the last turns keeps one. Agentic memory
+    is DELIBERATELY OFF (see src/models/native_provider.py): OpenAgent uses the
+    vault for user-scoped persistence and we don't want the
+    ``runtime_memories`` table created."""
     from openagent_core.models.native_provider import NativeProvider
     pool = ctx.extras["pool"]
-    provider = NativeProvider(
-        model="openai:gpt-4o-mini",
-        api_key=ctx.config.get("providers", {}).get("openai", {}).get("api_key", "x"),
-        providers_config=ctx.config["providers"],
-        db_path=str(ctx.db_path),
-    )
-    provider.set_mcp_toolkits(pool.runtime_toolkits)
-    agent = provider._ensure_agent(system="test")
-    assert getattr(agent, "enable_session_summaries", False), \
-        "enable_session_summaries must be True"
-    assert getattr(agent, "add_session_summary_to_context", False), \
-        "add_session_summary_to_context must be True"
+
+    def build(**options):
+        provider = NativeProvider(
+            model="openai:gpt-4o-mini",
+            api_key=ctx.config.get("providers", {}).get("openai", {}).get("api_key", "x"),
+            providers_config=ctx.config["providers"],
+            db_path=str(ctx.db_path),
+            **options,
+        )
+        provider.set_mcp_toolkits(pool.runtime_toolkits)
+        return provider._ensure_agent(system="test")
+
+    agent = build(history_runs=20)
+    assert agent.enable_session_summaries and agent.add_session_summary_to_context, \
+        "a bounded replay must keep a summary of the older turns"
+    agent = build()
+    assert not agent.enable_session_summaries and not agent.add_session_summary_to_context, \
+        "a full replay must not pay for a summary of itself"
     assert getattr(agent, "enable_agentic_memory", True) is False, \
         "enable_agentic_memory must be False (vault handles user-scoped state)"
     assert getattr(agent, "num_history_runs", 0) >= 20, \

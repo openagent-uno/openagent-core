@@ -1,6 +1,7 @@
 """Run synchronous database operations without blocking their async writers."""
 from __future__ import annotations
 import asyncio
+from contextlib import asynccontextmanager
 from functools import partial
 
 
@@ -31,3 +32,19 @@ async def complete_before_cancelling(operation):
         if not task.cancelled():
             task.exception()
         raise
+
+
+@asynccontextmanager
+async def closing_stream(stream):
+    """Close an async stream in the task that read it, whatever ended the read.
+
+    A reader cancelled between two items leaves the generators below it
+    suspended. Left to the garbage collector they finish later, in another
+    task: an interrupted run would be recorded after its successor started.
+    """
+    try:
+        yield stream
+    finally:
+        close = getattr(stream, "aclose", None)
+        if close is not None:
+            await close()

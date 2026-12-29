@@ -27,6 +27,7 @@ from openagent_core.core.prompts import (
 from openagent_core.models.runtime import wire_model_runtime
 
 from openagent_core.core.logging import elog
+from openagent_core.persistence import closing_stream
 
 
 def _now_local():
@@ -188,6 +189,16 @@ def _format_shell_reminder(events) -> str:
         "Do not claim an earlier answer was sent, posted or seen unless a tool confirmed actual delivery.")
     return "<system-reminder>\n" + "\n".join(lines) + "\n</system-reminder>"
 
+
+# The model stopped after its tools without writing anything. Their results are
+# in the session, so it only has to be asked for the answer.
+_ANSWER_FROM_RESULTS = (
+    "<system-reminder>\n"
+    "The previous step ended after its tool calls without an answer. This is not a new human message. "
+    "Use the results already in this session and write the final answer to the user's request, in the user's "
+    "language. Do not repeat actions that already ran; if something is still missing, say what.\n"
+    "</system-reminder>"
+)
 
 _AGNO_IMAGE_MIMES = frozenset({
     "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp",
@@ -1107,6 +1118,10 @@ async def _with_recall(agent: Any, session_id: str | None, query: str,
 
 # Status callback type: async def on_status(status: str) -> None
 StatusCallback = Callable[[str], Awaitable[None]]
+
+
+# Fields of the execution context that identify one run, not the conversation.
+_PER_RUN_CONTEXT = frozenset({"ingress_id", "parent_run_id"})
 
 
 class Agent:
@@ -2092,52 +2107,53 @@ class Agent:
         )
 
         try:
-            async for event in self._run_inner_stream(
+            async with closing_stream(self._run_inner_stream(
                 message, attachments, _status,
                 session_id=session_id, model_override=model_override,
                 author=author,
-            ):
-                if event.get("kind") in {"delta", "done"}:
-                    from openagent_core.stream.presentation import assistant_text
-                    visible = assistant_text(event.get("text") or "")
-                    if event["kind"] == "delta" and not visible:
-                        continue
-                    event = {**event, "text": visible}
-                    answer = event.get("final_answer")
-                    if isinstance(answer, dict) and isinstance(answer.get("text"), str):
-                        event = {**event, "final_answer": {"text": assistant_text(answer["text"])}}
-                if event.get("kind") == "done":
-                    # Streaming turns need the same pre-send integrity guard as
-                    # run().  The terminal text is authoritative for persistence
-                    # and batched bridges; StreamSession replaces its local
-                    # accumulation when this differs from emitted deltas.
-                    if not event.get("errored"):
+            )) as events:
+                async for event in events:
+                    if event.get("kind") in {"delta", "done"}:
+                        from openagent_core.stream.presentation import assistant_text
+                        visible = assistant_text(event.get("text") or "")
+                        if event["kind"] == "delta" and not visible:
+                            continue
+                        event = {**event, "text": visible}
+                        answer = event.get("final_answer")
+                        if isinstance(answer, dict) and isinstance(answer.get("text"), str):
+                            event = {**event, "final_answer": {"text": assistant_text(answer["text"])}}
+                    if event.get("kind") == "done":
+                        # Streaming turns need the same pre-send integrity guard as
+                        # run().  The terminal text is authoritative for persistence
+                        # and batched bridges; StreamSession replaces its local
+                        # accumulation when this differs from emitted deltas.
+                        if not event.get("errored"):
+                            try:
+                                from openagent_core.core import reply_guard
+                                guarded = await reply_guard.guard_reply(
+                                    self, session_id, message, event.get("text", ""),
+                                    model_override=model_override,
+                                )
+                                if guarded != event.get("text", ""):
+                                    event = {**event, "final_answer": None}
+                                event = {**event, "text": guarded}
+                            except Exception:  # noqa: BLE001 — guard never breaks a turn
+                                pass
+                        # Quality monitor (opt-in, sampled): grade this completed
+                        # STREAMING turn off the reply path. Scheduled here on the
+                        # 'done' event (not after the loop) because the consumer
+                        # typically breaks on 'done' → GeneratorExit, which would
+                        # skip any post-loop code. spawn_scoring is fire-and-forget,
+                        # so the judge's latency/cost never touch the response.
+                        # (run() has the same hook; events go through run_stream, so
+                        # without this the monitor never fires on real traffic.)
                         try:
-                            from openagent_core.core import reply_guard
-                            guarded = await reply_guard.guard_reply(
-                                self, session_id, message, event.get("text", ""),
-                                model_override=model_override,
-                            )
-                            if guarded != event.get("text", ""):
-                                event = {**event, "final_answer": None}
-                            event = {**event, "text": guarded}
-                        except Exception:  # noqa: BLE001 — guard never breaks a turn
+                            from openagent_core.core import quality_monitor
+                            quality_monitor.spawn_scoring(
+                                self, session_id, message, event.get("text", ""))
+                        except Exception:  # noqa: BLE001 — monitoring must never affect the turn
                             pass
-                    # Quality monitor (opt-in, sampled): grade this completed
-                    # STREAMING turn off the reply path. Scheduled here on the
-                    # 'done' event (not after the loop) because the consumer
-                    # typically breaks on 'done' → GeneratorExit, which would
-                    # skip any post-loop code. spawn_scoring is fire-and-forget,
-                    # so the judge's latency/cost never touch the response.
-                    # (run() has the same hook; events go through run_stream, so
-                    # without this the monitor never fires on real traffic.)
-                    try:
-                        from openagent_core.core import quality_monitor
-                        quality_monitor.spawn_scoring(
-                            self, session_id, message, event.get("text", ""))
-                    except Exception:  # noqa: BLE001 — monitoring must never affect the turn
-                        pass
-                yield event
+                    yield event
         except asyncio.CancelledError:
             elog(
                 "agent.run_stream.cancelled",
@@ -2237,6 +2253,13 @@ class Agent:
         current_input = await _with_recall(self, session_id, message, current_input)
         accumulated: list[str] = []
         final_answer: dict[str, str] | None = None
+        tools_ran = False
+
+        async def model_status(status: str) -> None:
+            nonlocal tools_ran
+            from openagent_core.models._tool_status import is_tool_status
+            tools_ran = tools_ran or is_tool_status(status)
+            await _status(status)
 
         async def capture_final(value):
             nonlocal final_answer
@@ -2345,7 +2368,7 @@ class Agent:
                     if "session_id" in sig_params:
                         stream_kwargs["session_id"] = session_id
                     if "on_status" in sig_params:
-                        stream_kwargs["on_status"] = _status
+                        stream_kwargs["on_status"] = model_status
                     if "on_final_answer" in sig_params:
                         stream_kwargs["on_final_answer"] = capture_final
                     # Only attach media on iteration 1: shell-reminder
@@ -2360,13 +2383,12 @@ class Agent:
                             stream_kwargs["audio"] = media_audios
                         if "videos" in sig_params and media_videos:
                             stream_kwargs["videos"] = media_videos
-                    async for delta in active_model.stream(
-                        messages, **stream_kwargs,
-                    ):
-                        if not delta:
-                            continue
-                        accumulated.append(delta)
-                        yield {"kind": "delta", "text": delta}
+                    async with closing_stream(active_model.stream(messages, **stream_kwargs)) as deltas:
+                        async for delta in deltas:
+                            if not delta:
+                                continue
+                            accumulated.append(delta)
+                            yield {"kind": "delta", "text": delta}
                 finally:
                     reset_delegation_context(delegation_tokens)
                     reset_author_context(author_token)
@@ -2460,11 +2482,14 @@ class Agent:
 
                 # Genuine empty stream (tool-only / empty completion, no
                 # cancel pending): fall back to a one-shot ``generate()`` so
-                # the caller doesn't surface a confusing "(no output)".
+                # the caller doesn't surface a confusing "(no output)". Once a
+                # tool ran, the original message must not be sent again: the
+                # model would repeat actions that already took effect.
                 elog(
                     "agent.run_stream.fallback_to_generate",
                     session_id=session_id,
                     reason="no_deltas_yielded",
+                    tools_ran=tools_ran,
                 )
                 try:
                     generate_kwargs: dict[str, Any] = {
@@ -2484,7 +2509,7 @@ class Agent:
 
                     fallback_task = asyncio.create_task(
                         active_model.generate(
-                            [{"role": "user", "content": message}],
+                            [{"role": "user", "content": _ANSWER_FROM_RESULTS if tools_ran else message}],
                             **generate_kwargs,
                         ),
                         name=f"generate-fallback:{session_id or 'default'}",
@@ -2693,7 +2718,7 @@ class Agent:
         host = []
         for raw in config.get("_host_prompt_blocks", ()):
             host.append(raw if isinstance(raw, PromptBlock) else PromptBlock(**raw))
-        from openagent_core.runtime import current_execution_context, current_run_id, current_runtime
+        from openagent_core.runtime import current_execution_context, current_runtime
 
         context = current_execution_context()
         runtime = current_runtime()
@@ -2728,8 +2753,12 @@ class Agent:
         if host_context is not None:
             dynamic["host_context"] = dict(host_context.prompt_context(context))
         if context is not None:
-            dynamic["execution_context"] = context.snapshot()
-            dynamic["run_id"] = current_run_id()
+            # The system prompt precedes the transcript. A value that is new in
+            # every run would keep providers from reading the transcript from
+            # their cache on the next turn. Tools get the run from its scope.
+            dynamic["execution_context"] = {
+                key: value for key, value in context.snapshot().items()
+                if key not in _PER_RUN_CONTEXT}
         origin = current_execution_origin()
         if origin is not None:
             dynamic["origin_capability_lease"] = {

@@ -274,6 +274,52 @@ class WorkspaceAdministration(unittest.IsolatedAsyncioTestCase):
         self.policy.denied.add("parent")
         with self.assertRaises(PermissionError):await self.inspection.transcript(self.management,"parent")
 
+    async def test_a_long_turn_keeps_moving_in_the_live_snapshot(self):
+        await self.store.accept(RunRequest("long-run","parent","long","Write a long report"),self.ctx)
+        await self.db.upsert_session("parent",title="Long")
+        conn=await self.db._ensure_connected()
+        async def journal(prefix,payloads):
+            await conn.executemany("INSERT INTO domain_events(event_id,tenant_id,actor_principal_type,actor_principal_id,resource_type,resource_id,session_id,run_id,event_type,occurred_at_ms,schema_version,metadata_json) VALUES (?,'tenant','user','{}','run','long-run','parent','long-run','run.stream',?,1,?)",
+                [(f"{prefix}-{i}",i+1,json.dumps(payload)) for i,payload in enumerate(payloads)])
+            await conn.commit()
+        async def stream():
+            run=(await self.inspection.live_runs(self.management,"parent"))["runs"][-1]
+            return run["truncated"],[e for e in run["events"] if e["kind"]=="run.stream"]
+        await journal("a",[{"kind":"delta","text":f"{i} "} for i in range(2500)]+[{"kind":"status","text":"read"}])
+        await journal("b",[{"kind":"delta","text":"last"},{"kind":"delta","text":" words"}])
+        truncated,events=await stream()
+        self.assertFalse(truncated)
+        self.assertEqual(["delta","status","delta"],[e["payload"]["kind"] for e in events])
+        self.assertEqual("".join(f"{i} " for i in range(2500)),events[0]["payload"]["text"])
+        self.assertEqual(("last words",1),(events[2]["payload"]["text"],events[2]["timestamp_ms"]))
+        self.assertEqual(sorted(e["cursor"] for e in events),[e["cursor"] for e in events])
+        # Beyond the bound the end stays visible, not the beginning.
+        await journal("c",[{"kind":"status","text":f"tool {i}"} for i in range(2100)])
+        truncated,events=await stream()
+        self.assertTrue(truncated)
+        self.assertEqual("tool 2099",events[-1]["payload"]["text"])
+
+    async def test_live_state_changes_with_everything_a_live_view_shows(self):
+        conn=await self.db._ensure_connected()
+        state=lambda session="parent":self.inspection.live_state(self.management,session)
+        seen=[await state()]
+        await self.store.accept(RunRequest("live-1","parent","live","Question"),self.ctx)
+        seen.append(await state())
+        await self.store.append_event("live-1","run.stream",{"kind":"delta","text":"First"})
+        seen.append(await state())
+        await self.store.append_event("live-1","run.stream",{"kind":"delta","text":" piece"})
+        seen.append(await state())
+        for column,value in (("status","success"),("output_json",'"First piece"'),("finished_at_ms",2**52),("model","fixture:model")):
+            await conn.execute(f"UPDATE session_runs SET {column}=? WHERE id='live-1'",(value,))
+            seen.append(await state())
+        await conn.commit()
+        self.assertEqual(len(seen),len(set(seen)))
+        self.assertEqual(seen[-1],await state())
+        # Another session's work is not news here.
+        await self.store.accept(RunRequest("live-2","other","other","Elsewhere"),replace(self.ctx,session_id="other"))
+        self.assertEqual(seen[-1],await state())
+        self.assertNotIn("Question",seen[1])
+
     def test_transcript_file_refs_are_path_free_for_both_roles(self):
         from openagent_core.session_transcript import expand_run_messages
         source={"run_id":"media","messages":[{"role":"user","content":"prepared"},
@@ -367,7 +413,8 @@ class WorkspaceAdministration(unittest.IsolatedAsyncioTestCase):
             result=await executor.execute(request,self.ctx,runtime)
         self.assertEqual("Generated.  End.",result)
         live=await self.inspection.live_runs(self.management,"parent")
-        self.assertTrue(live["runs"][0]["truncated"])
+        self.assertFalse(live["runs"][0]["truncated"])
+        self.assertEqual(["delta","done"],[e["payload"].get("kind") for e in live["runs"][0]["events"] if e["kind"]=="run.stream"])
         frame=next(e["payload"] for e in live["runs"][0]["events"] if e["payload"].get("kind")=="done")
         self.assertEqual(["text","attachment","text"],[p["kind"] for p in frame["parts"]])
         ref=frame["attachments"][0]

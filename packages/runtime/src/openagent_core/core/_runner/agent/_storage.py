@@ -5,6 +5,7 @@ from openagent_core.content_privacy import PrivacyFence, PrivacyConflict
 
 from openagent_core.persistence import run_sync
 
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,6 +27,7 @@ from openagent_core.memory.store.utils import resolve_db_from_config
 from openagent_core.core.metrics import RunMetrics, SessionMetrics
 from openagent_core.models.providers.base import Model
 from openagent_core.models.providers.message import Message
+from openagent_core.core._runner import _session_io
 from openagent_core.core._runner._stubs import Registry
 from openagent_core.core._run_state.agent import RunOutput
 from openagent_core.memory.sessions import AgentSession, TeamSession, WorkflowSession
@@ -131,9 +133,17 @@ async def aget_last_run_output(agent: Agent, session_id: Optional[str] = None) -
 
 
 def read_session(
-    agent: Agent, session_id: str, session_type: SessionType = SessionType.AGENT, user_id: Optional[str] = None
+    agent: Agent,
+    session_id: str,
+    session_type: SessionType = SessionType.AGENT,
+    user_id: Optional[str] = None,
+    required: bool = False,
 ) -> Optional[Union[AgentSession, TeamSession, WorkflowSession]]:
-    """Get a Session from the database."""
+    """Get a Session from the database.
+
+    With *required* a failed read raises ``SessionUnavailable``; ``None`` then
+    means only that the session does not exist.
+    """
     try:
         if not agent.db:
             raise ValueError("Db not initialized")
@@ -141,33 +151,35 @@ def read_session(
     except (PrivacyFence, PrivacyConflict):
         raise
     except Exception as e:
-        import traceback
-
-        traceback.print_exc(limit=3)
-        log_warning(f"Error getting session from db: {str(e)}")
+        _session_io.report("read", session_id, e)
+        if required:
+            raise _session_io.SessionUnavailable() from e
         return None
 
 
 async def aread_session(
-    agent: Agent, session_id: str, session_type: SessionType = SessionType.AGENT, user_id: Optional[str] = None
+    agent: Agent,
+    session_id: str,
+    session_type: SessionType = SessionType.AGENT,
+    user_id: Optional[str] = None,
+    required: bool = False,
 ) -> Optional[Union[AgentSession, TeamSession, WorkflowSession]]:
-    """Get a Session from the database."""
+    """Get a Session from the database. See :func:`read_session`."""
     from openagent_core.core._runner.agent import _init
 
     try:
         if not agent.db:
             raise ValueError("Db not initialized")
-        if _init.has_async_db(agent):
-            return await agent.db.get_session(session_id=session_id, session_type=session_type, user_id=user_id)  # type: ignore
-        else:
-            return await run_sync(agent.db.get_session, session_id=session_id, session_type=session_type, user_id=user_id)  # type: ignore
+        read = agent.db.get_session if _init.has_async_db(agent) else partial(run_sync, agent.db.get_session)
+        return await _session_io.attempt(
+            partial(read, session_id=session_id, session_type=session_type, user_id=user_id)  # type: ignore
+        )
     except (PrivacyFence, PrivacyConflict):
         raise
     except Exception as e:
-        import traceback
-
-        traceback.print_exc(limit=3)
-        log_warning(f"Error getting session from db: {str(e)}")
+        _session_io.report("read", session_id, e)
+        if required:
+            raise _session_io.SessionUnavailable() from e
         return None
 
 
@@ -183,10 +195,7 @@ def upsert_session(
     except (PrivacyFence, PrivacyConflict):
         raise
     except Exception as e:
-        import traceback
-
-        traceback.print_exc(limit=3)
-        log_warning(f"Error upserting session into db: {str(e)}")
+        _session_io.report("write", getattr(session, "session_id", None), e)
         return None
 
 
@@ -199,17 +208,12 @@ async def aupsert_session(
     try:
         if not agent.db:
             raise ValueError("Db not initialized")
-        if _init.has_async_db(agent):
-            return await agent.db.upsert_session(session=session)  # type: ignore
-        else:
-            return await run_sync(agent.db.upsert_session, session=session)  # type: ignore
+        write = agent.db.upsert_session if _init.has_async_db(agent) else partial(run_sync, agent.db.upsert_session)
+        return await _session_io.attempt(partial(write, session=session))  # type: ignore
     except (PrivacyFence, PrivacyConflict):
         raise
     except Exception as e:
-        import traceback
-
-        traceback.print_exc(limit=3)
-        log_warning(f"Error upserting session into db: {str(e)}")
+        _session_io.report("write", getattr(session, "session_id", None), e)
         return None
 
 
@@ -317,7 +321,7 @@ def read_or_create_session(
     if agent.db is not None and agent.team_id is None and agent.workflow_id is None:
         log_debug(f"Reading AgentSession: {session_id}")
 
-        agent_session = cast(AgentSession, read_session(agent, session_id=session_id, user_id=user_id))
+        agent_session = cast(AgentSession, read_session(agent, session_id=session_id, user_id=user_id, required=True))
 
     # Claim unowned rows — see ``aread_or_create_session`` below for
     # the long version of why.
@@ -370,8 +374,6 @@ async def aread_or_create_session(
     from time import time
     from uuid import uuid4
 
-    from openagent_core.core._runner.agent import _init
-
     # Returning cached session if we have one
     if (
         agent._cached_session is not None
@@ -384,10 +386,7 @@ async def aread_or_create_session(
     agent_session = None
     if agent.db is not None and agent.team_id is None and agent.workflow_id is None:
         log_debug(f"Reading AgentSession: {session_id}")
-        if _init.has_async_db(agent):
-            agent_session = cast(AgentSession, await aread_session(agent, session_id=session_id, user_id=user_id))
-        else:
-            agent_session = cast(AgentSession, read_session(agent, session_id=session_id, user_id=user_id))
+        agent_session = cast(AgentSession, await aread_session(agent, session_id=session_id, user_id=user_id, required=True))
 
     # Claim unowned rows on first authenticated read — see the long
     # comment in ``team/_storage.py::_aread_or_create_session`` for the

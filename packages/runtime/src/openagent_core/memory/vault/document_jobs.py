@@ -9,6 +9,7 @@ import logging
 import math
 from typing import Protocol
 
+from ...capabilities import TransientToolTransportError
 from ...contracts import ExecutionContext, ResourceRef, RunRequest, canonical_json
 from ...dream_evidence import DREAM_SCOPE_PREFIX, REVIEW_TOOL
 
@@ -214,6 +215,11 @@ class DocumentDreamWorker:
                 record = await runtime.get_run(claim.run_id, context)
             except LookupError:
                 tools = await runtime.capabilities.discover(context)
+                for source_id in getattr(tools, "failed_sources", ()):
+                    # An incomplete listing cannot prove a vault-only grant.
+                    # The source's own error tells a refusal from an outage.
+                    await runtime.capabilities.discover(context, source_id=source_id)
+                    raise TransientToolTransportError()
                 if not tools or any(tool.source_id != "vault" for tool in tools):
                     raise PermissionError(
                         "Document maintenance requires a vault-only grant"

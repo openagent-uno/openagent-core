@@ -2215,177 +2215,192 @@ class StreamTurnRunner:
             from openagent_core.responses import ResponsePolicy
             response_policy = ResponsePolicy.for_turn(response_context, turn_context)
             allow_inline_ui = response_policy.permits("ui_view")
-            if canonical_output is not None and stream_error is None and not cancelled:
-                from openagent_core.contracts import ResourceRef, require_authorized
-                from openagent_core.workspace_administration import SessionInspection
-                runtime, context = canonical_context
-                async def can_publish_canonical():
-                    await require_authorized(runtime.services.authorizer, context, "run.publish",
-                        ResourceRef("session", context.tenant_id, session_id), audience=context.audience)
-                await can_publish_canonical()
-                # The engine already consumed path markers and selected the
-                # authored final boundary. Re-resolve only its current-session
-                # refs; reparsing clean text here would erase every attachment.
-                frame = await SessionInspection(artifact_db, runtime.services.authorizer, runtime=runtime)._public_output_frame(
-                    context, session_id, canonical_output, response_policy=response_policy,
-                    include_view_candidates=allow_inline_ui)
-                await can_publish_canonical()
-                clean = frame["text"]
-                att_list = frame["attachments"]
-                content_parts = frame["parts"]
-                final_answer = frame["final_answer"]
-                attachment_bindings = []
-            else:
-                parsed_content = parse_response_content(
-                    full_text,
-                    allow_inline_ui=allow_inline_ui,
-                    allow_blocks=True, policy=response_policy,
-                )
-                clean = parsed_content.text
-                sources = [a for a in parsed_content.attachments if response_policy.permits(a["type"])]
-                att_list = [dict(a) for a in sources]
-                content_parts = [dict(part) for part in parsed_content.parts
-                                 if part["kind"] != "attachment" or part["attachment"] in sources]
-                attachment_bindings = []
-                if att_list:
-                    from openagent_core.memory.artifacts import ArtifactError, persist_output_attachments
+            attachment_bindings = []
+            try:
+                if canonical_output is not None and stream_error is None and not cancelled:
+                    from openagent_core.contracts import ResourceRef, require_authorized
+                    from openagent_core.workspace_administration import SessionInspection
+                    runtime, context = canonical_context
+                    async def can_publish_canonical():
+                        await require_authorized(runtime.services.authorizer, context, "run.publish",
+                            ResourceRef("session", context.tenant_id, session_id), audience=context.audience)
+                    await can_publish_canonical()
+                    # The engine already consumed path markers and selected the
+                    # authored final boundary. Re-resolve only its current-session
+                    # refs; reparsing clean text here would erase every attachment.
+                    frame = await SessionInspection(artifact_db, runtime.services.authorizer, runtime=runtime)._public_output_frame(
+                        context, session_id, canonical_output, response_policy=response_policy,
+                        include_view_candidates=allow_inline_ui)
+                    await can_publish_canonical()
+                    clean = frame["text"]
+                    att_list = frame["attachments"]
+                    content_parts = frame["parts"]
+                    final_answer = frame["final_answer"]
+                    attachment_bindings = []
+                else:
+                    parsed_content = parse_response_content(
+                        full_text,
+                        allow_inline_ui=allow_inline_ui,
+                        allow_blocks=True, policy=response_policy,
+                    )
+                    clean = parsed_content.text
+                    sources = [a for a in parsed_content.attachments if response_policy.permits(a["type"])]
+                    att_list = [dict(a) for a in sources]
+                    content_parts = [dict(part) for part in parsed_content.parts
+                                     if part["kind"] != "attachment" or part["attachment"] in sources]
+                    attachment_bindings = []
+                    if att_list:
+                        from openagent_core.memory.artifacts import ArtifactError, persist_output_attachments
 
+                        try:
+                            persisted = await persist_output_attachments(
+                                artifact_db,
+                                session_id,
+                                att_list,
+                                principal=artifact_principal,
+                            )
+                            att_list = [dict(item) for item in persisted]
+                            if len(att_list) == len(sources):
+                                attachment_bindings = list(zip(sources, att_list))
+                            attachment_iter = iter(att_list)
+                            for part in content_parts:
+                                if part.get("kind") == "attachment":
+                                    try:
+                                        part["attachment"] = next(attachment_iter)
+                                    except StopIteration:
+                                        part["attachment"] = None
+                            content_parts = [
+                                part for part in content_parts
+                                if part.get("kind") != "attachment" or part.get("attachment")
+                            ]
+                        except (ArtifactError, OSError) as exc:
+                            if isinstance(exc, PermissionError) and exc.errno is None:
+                                raise  # The turn was refused, not its file.
+                            # Never expose a stale arbitrary path if persistence failed.
+                            logger.warning(
+                                "output attachment persistence failed (%s)",
+                                type(exc).__name__,
+                            )
+                            att_list = []
+                            content_parts = [
+                                part for part in content_parts
+                                if part.get("kind") != "attachment"
+                            ]
+                            suffix = "An attachment could not be saved."
+                            clean = f"{clean}\n\n({suffix})" if clean else f"({suffix})"
+                            content_parts.append({"kind": "text", "text": f"\n\n({suffix})"})
+
+                # Syntactic markers are only carriers.  Recheck the referenced
+                # immutable inline revision against the authenticated turn and
+                # current session before it reaches the wire, then persist the
+                # message-level link used by transcript rehydration. A guessed or
+                # cross-session id is simply omitted; the surrounding text remains
+                # the backwards-compatible fallback.
+                if any(part.get("kind") == "ui_view" for part in content_parts):
+                    validated_parts: list[dict[str, Any]] = []
+                    validator = getattr(getattr(self._agent, "extensions", None), "content_validator", None)
+                    for part in content_parts:
+                        if part.get("kind") != "ui_view":
+                            validated_parts.append(part)
+                        elif validator is not None:
+                            validated = await validator(part=part, session_id=session_id,
+                                principal=artifact_principal, db=artifact_db, ingress=ingress_identity)
+                            if validated is not None:
+                                validated_parts.append(dict(validated))
+                    content_parts = validated_parts
+
+                # Without a verified terminal frame the latest visible row may
+                # belong to a newer turn. Never project a stopped observer's
+                # input, partial output or artifact links by sequence alone.
+                project_turn = (
+                    artifact_db is not None
+                    and not cancelled and stream_error is None
+                    and (admitted_run is not None or not getattr(turn_context, "request_id", None))
+                )
+                # Upgrade coarse session links to precise normalized-message links
+                # after the provider run has been persisted/projected. New history
+                # responses can now hydrate path-free AttachmentRefs in their
+                # original message rather than reparsing temporary paths.
+                if project_turn and (attachments or att_list):
                     try:
-                        persisted = await persist_output_attachments(
+                        from openagent_core.memory.artifacts import link_attachments_to_latest_message
+
+                        await link_attachments_to_latest_message(
+                            artifact_db,
+                            session_id,
+                            attachments,
+                            role="user",
+                            principal=artifact_principal,
+                            after_sequence=sequence_floor["user"],
+                            admitted_run=admitted_run,
+                        )
+                        await link_attachments_to_latest_message(
                             artifact_db,
                             session_id,
                             att_list,
+                            role="assistant",
                             principal=artifact_principal,
+                            after_sequence=sequence_floor["assistant"],
+                            admitted_run=admitted_run,
                         )
-                        att_list = [dict(item) for item in persisted]
-                        if len(att_list) == len(sources):
-                            attachment_bindings = list(zip(sources, att_list))
-                        attachment_iter = iter(att_list)
-                        for part in content_parts:
-                            if part.get("kind") == "attachment":
-                                try:
-                                    part["attachment"] = next(attachment_iter)
-                                except StopIteration:
-                                    part["attachment"] = None
-                        content_parts = [
-                            part for part in content_parts
-                            if part.get("kind") != "attachment" or part.get("attachment")
-                        ]
-                    except ArtifactError as exc:
-                        # Never expose a stale arbitrary path if persistence failed.
+                    except Exception as exc:  # noqa: BLE001
                         logger.warning(
-                            "output attachment persistence failed (%s)",
+                            "message attachment linking failed (%s)",
                             type(exc).__name__,
                         )
-                        att_list = []
-                        content_parts = [
-                            part for part in content_parts
-                            if part.get("kind") != "attachment"
-                        ]
-                        suffix = "An attachment could not be saved."
-                        clean = f"{clean}\n\n({suffix})" if clean else f"({suffix})"
-                        content_parts.append({"kind": "text", "text": f"\n\n({suffix})"})
 
-            # Syntactic markers are only carriers.  Recheck the referenced
-            # immutable inline revision against the authenticated turn and
-            # current session before it reaches the wire, then persist the
-            # message-level link used by transcript rehydration. A guessed or
-            # cross-session id is simply omitted; the surrounding text remains
-            # the backwards-compatible fallback.
-            if any(part.get("kind") == "ui_view" for part in content_parts):
-                validated_parts: list[dict[str, Any]] = []
-                validator = getattr(getattr(self._agent, "extensions", None), "content_validator", None)
-                for part in content_parts:
-                    if part.get("kind") != "ui_view":
-                        validated_parts.append(part)
-                    elif validator is not None:
-                        validated = await validator(part=part, session_id=session_id,
-                            principal=artifact_principal, db=artifact_db, ingress=ingress_identity)
-                        if validated is not None:
-                            validated_parts.append(dict(validated))
-                content_parts = validated_parts
+                # Persist the exact mixed-content order independently of provider
+                # JSON and carrier markers.  The helper waits for normalized v2
+                # projection beyond the captured sequence boundary, so a slow
+                # projection cannot attach these parts to the preceding turn.
+                if project_turn:
+                    try:
+                        from openagent_core.memory.message_parts import persist_parts_for_latest_message
 
-            # Without a verified terminal frame the latest visible row may
-            # belong to a newer turn. Never project a stopped observer's
-            # input, partial output or artifact links by sequence alone.
-            project_turn = (
-                artifact_db is not None
-                and not cancelled and stream_error is None
-                and (admitted_run is not None or not getattr(turn_context, "request_id", None))
-            )
-            # Upgrade coarse session links to precise normalized-message links
-            # after the provider run has been persisted/projected. New history
-            # responses can now hydrate path-free AttachmentRefs in their
-            # original message rather than reparsing temporary paths.
-            if project_turn and (attachments or att_list):
-                try:
-                    from openagent_core.memory.artifacts import link_attachments_to_latest_message
-
-                    await link_attachments_to_latest_message(
-                        artifact_db,
-                        session_id,
-                        attachments,
-                        role="user",
-                        principal=artifact_principal,
-                        after_sequence=sequence_floor["user"],
-                        admitted_run=admitted_run,
-                    )
-                    await link_attachments_to_latest_message(
-                        artifact_db,
-                        session_id,
-                        att_list,
-                        role="assistant",
-                        principal=artifact_principal,
-                        after_sequence=sequence_floor["assistant"],
-                        admitted_run=admitted_run,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "message attachment linking failed (%s)",
-                        type(exc).__name__,
-                    )
-
-            # Persist the exact mixed-content order independently of provider
-            # JSON and carrier markers.  The helper waits for normalized v2
-            # projection beyond the captured sequence boundary, so a slow
-            # projection cannot attach these parts to the preceding turn.
-            if project_turn:
-                try:
-                    from openagent_core.memory.message_parts import persist_parts_for_latest_message
-
-                    user_parts: list[dict[str, Any]] = []
-                    if text:
-                        user_parts.append({"kind": "text", "text": text})
-                    user_parts.extend(
-                        {"kind": "attachment", "attachment": dict(item)}
-                        for item in (attachments or ())
-                        if isinstance(item, dict)
-                    )
-                    await persist_parts_for_latest_message(
-                        artifact_db,
-                        session_id,
-                        role="user",
-                        parts=user_parts,
-                        principal=artifact_principal,
-                        after_sequence=sequence_floor["user"],
-                        admitted_run=admitted_run,
-                    )
-                    await persist_parts_for_latest_message(
-                        artifact_db,
-                        session_id,
-                        role="assistant",
-                        parts=content_parts,
-                        principal=artifact_principal,
-                        after_sequence=sequence_floor["assistant"],
-                        admitted_run=admitted_run,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    # The live answer remains usable and legacy rows remain
-                    # readable, but make projection failures diagnosable.
-                    logger.warning(
-                        "canonical message part persistence failed (%s)",
-                        type(exc).__name__,
-                    )
+                        user_parts: list[dict[str, Any]] = []
+                        if text:
+                            user_parts.append({"kind": "text", "text": text})
+                        user_parts.extend(
+                            {"kind": "attachment", "attachment": dict(item)}
+                            for item in (attachments or ())
+                            if isinstance(item, dict)
+                        )
+                        await persist_parts_for_latest_message(
+                            artifact_db,
+                            session_id,
+                            role="user",
+                            parts=user_parts,
+                            principal=artifact_principal,
+                            after_sequence=sequence_floor["user"],
+                            admitted_run=admitted_run,
+                        )
+                        await persist_parts_for_latest_message(
+                            artifact_db,
+                            session_id,
+                            role="assistant",
+                            parts=content_parts,
+                            principal=artifact_principal,
+                            after_sequence=sequence_floor["assistant"],
+                            admitted_run=admitted_run,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        # The live answer remains usable and legacy rows remain
+                        # readable, but make projection failures diagnosable.
+                        logger.warning(
+                            "canonical message part persistence failed (%s)",
+                            type(exc).__name__,
+                        )
+            except Exception as exc:  # noqa: BLE001
+                # The model has finished. Whatever fails while its output is
+                # checked and stored, the turn still ends for its readers, and
+                # output that could not be checked is not shown.
+                from openagent_core.core.public_errors import RunTurnError
+                elog("stream.turn.output_failed", level="error", session_id=session_id,
+                     error_type=type(exc).__name__, exc_info=True)
+                stream_error = stream_error or RunTurnError(
+                    "The answer could not be saved or delivered. Please retry.", code="generic")
+                clean, att_list, content_parts, attachment_bindings = "", [], [], []
+                canonical_output = final_answer = None
             meta_fn = getattr(self._agent, "last_response_meta", None)
             meta: dict = {}
             try:

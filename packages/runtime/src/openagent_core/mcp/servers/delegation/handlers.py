@@ -260,6 +260,25 @@ async def delegate_task(
             "error": f"{type(e).__name__}: {e}",
         }
 
+    if result.failed:
+        # The child ended without an answer. Saying "ok" with an empty text makes
+        # the parent delegate the same work again or answer without it.
+        elog(
+            "subagent.failed",
+            level="warning",
+            session_id=parent_session_id,
+            delegated_to=model_id,
+            child_session_id=result.session_id,
+            status=result.status,
+        )
+        return {
+            "status": "error",
+            "model_id": model_id,
+            "error": result.error or "The sub-agent ended without an answer",
+            **({"partial_answer": result.text} if result.text else {}),
+            "child_session_id": result.session_id,
+        }
+
     elog(
         "subagent.complete",
         session_id=parent_session_id,

@@ -16,6 +16,9 @@ from typing import Any
 from openagent_core.core._run_state.base import RunStatus
 from openagent_core.models.providers.message import Message
 
+# Run metadata: the turn was stopped, whatever its stored status says.
+INTERRUPTED = "interrupted"
+
 
 def completed_history_messages(run: Any) -> list[Message]:
     """Read older user-only fallback envelopes without losing their answer.
@@ -57,18 +60,22 @@ def synth_interrupted_messages(run: Any) -> list[Message] | None:
     if not user_text:
         return None
     out = [Message(role="user", content=user_text)]
-    content = getattr(run, "content", None)
-    if isinstance(content, str):
-        content = content.strip()
-        run_id = getattr(run, "run_id", None)
-        # Sentinels the runner writes when nothing was generated before the
-        # stop — not a real reply, so don't feed them back to the model.
-        sentinels = {"Operation cancelled by user"}
-        if run_id:
-            sentinels.add(f"Run {run_id} was cancelled")
-        if content and content not in sentinels:
-            out.append(Message(role="assistant", content=content))
+    content = streamed_text(run)
+    if content:
+        out.append(Message(role="assistant", content=content))
     return out
+
+
+def streamed_text(run: Any) -> str:
+    """What the model had written before the stop, or ``""``."""
+    content = getattr(run, "content", None)
+    if not isinstance(content, str):
+        return ""
+    content = content.strip()
+    # Sentinels the runner writes when nothing was generated before the
+    # stop — not a real reply, so don't feed them back to the model.
+    sentinels = {"Operation cancelled by user", f"Run {getattr(run, 'run_id', None)} was cancelled"}
+    return "" if content in sentinels else content
 
 
 def promote_interrupted_run(run: Any) -> None:
@@ -86,4 +93,6 @@ def promote_interrupted_run(run: Any) -> None:
     if not run.messages:
         run.messages = synth_interrupted_messages(run)
     if run.messages:
+        # Readers still tell the model that this turn did not finish.
+        run.metadata = {**(getattr(run, "metadata", None) or {}), INTERRUPTED: True}
         run.status = RunStatus.completed

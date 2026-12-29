@@ -328,6 +328,15 @@ class ChildSessionResult:
     # Default False: ogni chiamante esistente continua a costruirlo com'era.
     failed: bool = False
     error: str | None = None
+    # The canonical outcome of a run admitted by the host runtime ("failed",
+    # "cancelled", "timed_out"…); None when no such run exists or it succeeded.
+    status: str | None = None
+
+
+def public_failure(record: Any) -> str:
+    """Why an admitted child ended without an answer, in publishable words."""
+    detail = record.output.get("error_public") if isinstance(record.output, dict) else None
+    return f"{record.status}: {detail}" if isinstance(detail, str) and detail else record.status
 
 
 def mint_child_session_id(origin: str, origin_ref: dict[str, Any]) -> str:
@@ -633,6 +642,8 @@ async def run_child_session(
                 reset_child_stream_emitter(emit_tok)
         return "".join(parts)
 
+    outcome: Optional[str] = None
+
     async def _run() -> str:
         try:
             if public_runtime is not None and public_context is not None:
@@ -643,7 +654,9 @@ async def run_child_session(
                     public_context, deferred=not (inherit_execution_origin if inherit_execution_origin is not None else origin == "delegation"))
                 if record.status != "success":
                     from openagent_core.core.agent import mark_run_failure
-                    mark_run_failure(record.status)
+                    mark_run_failure(public_failure(record))
+                    nonlocal outcome
+                    outcome = record.status
                 return record.output if isinstance(record.output,str) else ""
             # Streaming needs ``run_stream`` (every real Agent has it); a
             # minimal stub without it degrades to a single ``run`` — the
@@ -703,7 +716,9 @@ async def run_child_session(
     try:
         if chain_sem is None:
             async with global_sem:
+                clear_run_failure()
                 text = await _run()
+                run_failure = take_run_failure()
         else:
             # Chain slot BEFORE global slot — never the reverse, for two
             # reasons. (1) Starvation: a child queueing for its own chain's cap
@@ -754,6 +769,7 @@ async def run_child_session(
         text=text or "",
         failed=run_failure is not None,
         error=run_failure,
+        status=outcome,
     )
 
 

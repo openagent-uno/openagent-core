@@ -21,6 +21,8 @@ class GuestRejected(CapabilityUnavailable):
 class GuestChannel:
     """A single controller owns the capability-host socket for a running task VM."""
 
+    answer_seconds = 120.0
+
     def __init__(self, proc, lock, identity, ttl, remove, limit):
         self.proc = proc
         self.lock = lock
@@ -94,7 +96,7 @@ class GuestChannel:
         future = asyncio.get_running_loop().create_future()
         self.pending[rid] = future
         try:
-            async with asyncio.timeout(120):
+            async with asyncio.timeout(self.answer_seconds):
                 self.proc.stdin.write(raw)
                 await self.proc.stdin.drain()
                 frame = await future
@@ -105,9 +107,10 @@ class GuestChannel:
             return frame["result"]
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise CapabilityUnavailable("The device connection is unavailable") from exc
-        except asyncio.CancelledError:
-            # The caller stopped waiting, for example after a revocation. The
-            # guest stops the same request rather than finishing it unseen.
+        except (asyncio.CancelledError, TimeoutError):
+            # The caller stopped waiting, for example after a revocation or a
+            # deadline. The guest stops the same request rather than finishing
+            # it unseen, with the computer still reserved for it.
             if not self.proc.stdin.is_closing():
                 try:
                     self.proc.stdin.write((canonical_json({"id": uuid4().hex, "type": "cancel", "target": rid}) + "\n").encode())

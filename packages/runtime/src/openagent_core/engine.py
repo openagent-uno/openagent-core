@@ -9,6 +9,7 @@ from typing import Any
 from .contracts import ExecutionContext, RunRequest, ResourceRef, ModelCatalog, require_authorized
 from .runtime import Runtime, check_current_publication, current_execution_context, current_runtime, has_current_publication_guard
 from .dream_evidence import is_document_dream
+from .persistence import closing_stream
 
 
 def __getattr__(name: str):
@@ -180,230 +181,231 @@ class AgentExecutor:
             from .steering import continuation_input
             message = continuation_input(await runtime.steering_inputs(request, context), message)
         with application_context_scope(application_context), delivered_message_scope(delivered):
-            async for event in self.agent.run_stream(message,session_id=request.session_id,
+            async with closing_stream(self.agent.run_stream(message,session_id=request.session_id,
                     attachments=list(request.attachments),on_status=status,model_override=model,
-                    author={"kind":context.author.kind,"handle":context.author.key}):
-                if RESULT_ATTRIBUTIONS_FIELD in event:
-                    event = dict(event)
-                    event.pop(RESULT_ATTRIBUTIONS_FIELD)
-                kind = event.get("kind")
-                if final_only() and kind not in {"done", "error"}:
-                    # Background proposals publish one authorized conclusion.
-                    # Keep the normal fallback for models that only emit deltas.
+                    author={"kind":context.author.kind,"handle":context.author.key})) as events:
+                async for event in events:
+                    if RESULT_ATTRIBUTIONS_FIELD in event:
+                        event = dict(event)
+                        event.pop(RESULT_ATTRIBUTIONS_FIELD)
+                    kind = event.get("kind")
+                    if final_only() and kind not in {"done", "error"}:
+                        # Background proposals publish one authorized conclusion.
+                        # Keep the normal fallback for models that only emit deltas.
+                        if kind == "delta":
+                            chunks.append(event.get("text") or "")
+                        continue
+                    await can_publish()
+                    if kind == "done" and event.get("errored"):
+                        # Agent.run_stream reports provider failures as a terminal
+                        # frame so channel clients can display them. A durable run
+                        # must fail instead of recording that frame as an answer.
+                        from .core.public_errors import RunTurnError, RunErrorClass
+                        failure = RunErrorClass(event.get("error_code"))
+                        raise RunTurnError(failure.public_message, code=failure.code)
                     if kind == "delta":
                         chunks.append(event.get("text") or "")
-                    continue
-                await can_publish()
-                if kind == "done" and event.get("errored"):
-                    # Agent.run_stream reports provider failures as a terminal
-                    # frame so channel clients can display them. A durable run
-                    # must fail instead of recording that frame as an answer.
-                    from .core.public_errors import RunTurnError, RunErrorClass
-                    failure = RunErrorClass(event.get("error_code"))
-                    raise RunTurnError(failure.public_message, code=failure.code)
-                if kind == "delta":
-                    chunks.append(event.get("text") or "")
-                    event = {**event, "text": marker_filter.feed(event.get("text") or "")}
-                elif kind == "done":
-                    credit_text = None
-                    final_text = event.get("text") or ""
-                    attachment_bindings = []
-                    from .stream.content_parts import parse_response_content
-                    from .responses import ResponsePolicy
-                    from .core.execution_origin import current_ingress_identity
-                    ingress = current_ingress_identity()
-                    turn = getattr(ingress, "turn_context", None)
-                    policy = ResponsePolicy.for_turn(context, turn)
-                    parsed = parse_response_content(final_text, allow_inline_ui=policy.permits("ui_view"),
-                                                    allow_blocks=True, policy=policy)
-                    if is_document_dream(context):
-                        from .stream.final_answer import canonical_final_answer
-                        attributions = await run_result_attributions(runtime, context, request.run_id)
-                        if attributions:
-                            await can_publish()
-                        # Maintenance produces a report. A model-authored media
-                        # marker cannot publish a file into another surface.
-                        final_text = parsed.text
-                        attested = event.get("final_answer")
-                        final_answer = canonical_final_answer(attested["text"], attributions=attributions) if (
-                            isinstance(attested, dict) and isinstance(attested.get("text"), str)
-                        ) else None
-                        canonical = canonical_final_answer(final_text, attributions=attributions)
-                        if attributions:
-                            final_text = canonical["text"]
-                        await runtime.services.store.append_event(request.run_id, "run.stream", {
-                            "kind": "done", "content_format": "openagent.canonical-content/v1",
-                            **canonical, "final_answer": final_answer,
-                        })
-                        continue
-                    verified_views = []
-                    if parsed.attachments or parsed.ui_refs or parsed.text != final_text.strip() or any(
-                            part["kind"] == "ui_block" for part in parsed.parts):
-                        from .artifacts import (
-                            SESSION_ARTIFACT_PREFIX, canonical_artifact_id, document_turn_originals,
-                            _resolve_document_output,
-                            is_native_output, session_output_reference,
-                        )
-                        from .memory.document_exposure import has_document_exposure
-                        from .memory.vault.privacy import (
-                            require_unprotected_connector_execution, require_unprotected_execution,
-                        )
-                        db = getattr(self.agent, "memory_db", None)
-                        parts, attachments = [], []
-                        unavailable = False
-                        for part in parsed.parts:
-                            if part["kind"] == "ui_view":
-                                validator = getattr(getattr(self.agent, "extensions", None), "content_validator", None)
-                                if validator and turn:
-                                    view = await validator(part=part, session_id=request.session_id,
-                                        principal=turn.on_behalf_identity, db=db, ingress=ingress)
-                                    if view is not None:
-                                        verified_views.append(dict(view))
-                                        parts.append(dict(view))
-                                continue
-                            if part["kind"] != "attachment":
-                                parts.append(part)
-                                continue
-                            value = part["attachment"]
-                            if not policy.permits(value["type"]):
-                                continue
-                            artifact_marker = value["path"].startswith(SESSION_ARTIFACT_PREFIX)
-                            original = None
-                            try:
-                                if artifact_marker:
-                                    artifact_id = value["path"].removeprefix(SESSION_ARTIFACT_PREFIX)
-                                    await require_unprotected_connector_execution("Session attachment delivery")
-                                    if has_document_exposure():
-                                        original = await _resolve_document_output(runtime, context, request.run_id, artifact_id)
-                                    if original is None and not is_native_output(request.run_id,artifact_id):
-                                        await runtime.authorize(context, "tool.call",
-                                            ResourceRef("tool", context.tenant_id, "attachments/resend_session_attachment"),
-                                            audience=context.audience)
-                                    await runtime.authorize(context, "session.read",
-                                        ResourceRef("session", context.tenant_id, context.session_id),
-                                        audience=context.audience)
-                                    if original is None and has_document_exposure():
-                                        matches = await document_turn_originals(db, runtime, context, artifact_id=artifact_id)
-                                        if not matches:
-                                            unavailable = True
-                                            continue
-                                        original = matches[0]
-                                    value = {"artifact_id": artifact_id}
-                                else:
-                                    # Direct filesystem markers use the same pre-I/O
-                                    # publication fence as send_file_to_user.
-                                    await require_unprotected_execution("Attachment delivery")
-                            except PermissionError:
-                                unavailable = True
-                                continue
-                            ref = original
-                            if ref is None and db is not None:
-                                ref = await session_output_reference(db, tenant_id=context.tenant_id,
-                                    session_id=context.session_id, value=value, link=True)
-                            publisher = runtime.service("attachments.publisher") if hasattr(runtime, "service") else None
-                            if (
-                                ref is None
-                                and artifact_marker
-                                and db is None
-                                and canonical_artifact_id(artifact_id)
-                            ):
-                                resolve = getattr(publisher, "resolve_session_output", None)
-                                if callable(resolve):
-                                    from .memory.artifacts import public_attachment_ref
-
-                                    try:
-                                        resource = ResourceRef(
-                                            "session", context.tenant_id, context.session_id
-                                        )
-                                        await runtime.authorize(
-                                            context,
-                                            "artifact.read",
-                                            resource,
-                                            audience=context.audience,
-                                        )
-                                        verified = await resolve(
-                                            context, request.run_id, artifact_id
-                                        )
-                                        await runtime.authorize(
-                                            context,
-                                            "artifact.read",
-                                            resource,
-                                            audience=context.audience,
-                                        )
-                                        if (
-                                            isinstance(verified, dict)
-                                            and verified.get("artifact_id") == artifact_id
-                                        ):
-                                            ref = public_attachment_ref(verified)
-                                    except (LookupError, PermissionError, ValueError, OSError):
-                                        ref = None
-                            if ref is None and not artifact_marker and db is None and callable(lookup):
-                                from .artifacts import publish_opaque_output
-                                try:
-                                    ref = await publish_opaque_output(runtime, context, request.run_id, value["path"])
-                                except (LookupError, OSError, PermissionError, ValueError):
-                                    ref = None
+                        event = {**event, "text": marker_filter.feed(event.get("text") or "")}
+                    elif kind == "done":
+                        credit_text = None
+                        final_text = event.get("text") or ""
+                        attachment_bindings = []
+                        from .stream.content_parts import parse_response_content
+                        from .responses import ResponsePolicy
+                        from .core.execution_origin import current_ingress_identity
+                        ingress = current_ingress_identity()
+                        turn = getattr(ingress, "turn_context", None)
+                        policy = ResponsePolicy.for_turn(context, turn)
+                        parsed = parse_response_content(final_text, allow_inline_ui=policy.permits("ui_view"),
+                                                        allow_blocks=True, policy=policy)
+                        if is_document_dream(context):
+                            from .stream.final_answer import canonical_final_answer
+                            attributions = await run_result_attributions(runtime, context, request.run_id)
+                            if attributions:
                                 await can_publish()
-                            if ref is None and not artifact_marker and publisher is not None and db is not None:
-                                try:
-                                    value = await publisher.publish(context, value["path"])
-                                except (LookupError, OSError, PermissionError, ValueError):
-                                    # An unavailable file must not erase a valid
-                                    # answer. Session revocation still fails closed
-                                    # at the fresh publication check below.
-                                    value = None
-                                await can_publish()
-                                ref = await session_output_reference(db, tenant_id=context.tenant_id,
-                                    session_id=context.session_id, value=value, link=True)
-                            if ref is None:
-                                # Tool previews can be present in the aggregate
-                                # stream without being selected for delivery.
-                                # Their absence must not taint the final answer.
-                                answer = event.get("final_answer")
-                                selected = (parse_response_content(answer.get("text", ""),
-                                    allow_inline_ui=False).attachments if isinstance(answer, dict) else None)
-                                unavailable = unavailable or selected is None or part["attachment"] in selected
-                            else:
-                                attachments.append(ref)
-                                parts.append({"kind": "attachment", "attachment": ref})
-                                attachment_bindings.append((part["attachment"], ref))
-                        final_text = parsed.text
-                        if unavailable:
-                            note = "An attachment is unavailable: no authorized file publisher could deliver it."
-                            final_text += ("\n\n" if final_text else "") + note
-                            parts.append({"kind": "text", "text": "\n\n" + note})
-                        await can_publish()
-                        event = {**event, "text": final_text, "parts": parts, "attachments": attachments}
-                    attributions = await run_result_attributions(runtime, context, request.run_id)
-                    if attributions and (parsed.text or event.get("attachments")):
-                        await can_publish()
-                        parts = event.get("parts", list(parsed.parts)) if parsed.attachments or parsed.ui_refs else list(parsed.parts)
-                        if not parsed.attachments:
+                            # Maintenance produces a report. A model-authored media
+                            # marker cannot publish a file into another surface.
                             final_text = parsed.text
-                        credit_text = attribution_suffix(attributions, after_text=False)
-                        suffix = ("\n\n" if final_text else "") + credit_text
-                        final_text += suffix
-                        event = {**event, "text": final_text,
-                                 "parts": [*parts, {"kind": "text", "text": suffix}]}
-                    from .stream.final_answer import project_final_answer
-                    final_answer = project_final_answer(
-                        event.get("final_answer"), attachment_bindings=attachment_bindings,
-                        policy=policy, verified_views=verified_views,
-                        attributions=attributions,
-                    )
-                    event = {**event, "content_format": "openagent.canonical-content/v1", "final_answer": final_answer}
-                    # Let journal readers recover the verified suffix without
-                    # replaying the done text over the original model deltas.
-                    if credit_text:
-                        event["result_attribution"] = credit_text
-                        event.update(attribution_metadata(attributions))
-                    else:
-                        event.pop("result_attribution", None)
-                elif kind == "error":
-                    from .core.public_errors import RunTurnError, RunErrorClass
-                    failure = RunErrorClass(event.get("error_code"))
-                    raise RunTurnError(failure.public_message, code=failure.code)
-                await runtime.services.store.append_event(request.run_id,"run.stream",event)
+                            attested = event.get("final_answer")
+                            final_answer = canonical_final_answer(attested["text"], attributions=attributions) if (
+                                isinstance(attested, dict) and isinstance(attested.get("text"), str)
+                            ) else None
+                            canonical = canonical_final_answer(final_text, attributions=attributions)
+                            if attributions:
+                                final_text = canonical["text"]
+                            await runtime.services.store.append_event(request.run_id, "run.stream", {
+                                "kind": "done", "content_format": "openagent.canonical-content/v1",
+                                **canonical, "final_answer": final_answer,
+                            })
+                            continue
+                        verified_views = []
+                        if parsed.attachments or parsed.ui_refs or parsed.text != final_text.strip() or any(
+                                part["kind"] == "ui_block" for part in parsed.parts):
+                            from .artifacts import (
+                                SESSION_ARTIFACT_PREFIX, canonical_artifact_id, document_turn_originals,
+                                _resolve_document_output,
+                                is_native_output, session_output_reference,
+                            )
+                            from .memory.document_exposure import has_document_exposure
+                            from .memory.vault.privacy import (
+                                require_unprotected_connector_execution, require_unprotected_execution,
+                            )
+                            db = getattr(self.agent, "memory_db", None)
+                            parts, attachments = [], []
+                            unavailable = False
+                            for part in parsed.parts:
+                                if part["kind"] == "ui_view":
+                                    validator = getattr(getattr(self.agent, "extensions", None), "content_validator", None)
+                                    if validator and turn:
+                                        view = await validator(part=part, session_id=request.session_id,
+                                            principal=turn.on_behalf_identity, db=db, ingress=ingress)
+                                        if view is not None:
+                                            verified_views.append(dict(view))
+                                            parts.append(dict(view))
+                                    continue
+                                if part["kind"] != "attachment":
+                                    parts.append(part)
+                                    continue
+                                value = part["attachment"]
+                                if not policy.permits(value["type"]):
+                                    continue
+                                artifact_marker = value["path"].startswith(SESSION_ARTIFACT_PREFIX)
+                                original = None
+                                try:
+                                    if artifact_marker:
+                                        artifact_id = value["path"].removeprefix(SESSION_ARTIFACT_PREFIX)
+                                        await require_unprotected_connector_execution("Session attachment delivery")
+                                        if has_document_exposure():
+                                            original = await _resolve_document_output(runtime, context, request.run_id, artifact_id)
+                                        if original is None and not is_native_output(request.run_id,artifact_id):
+                                            await runtime.authorize(context, "tool.call",
+                                                ResourceRef("tool", context.tenant_id, "attachments/resend_session_attachment"),
+                                                audience=context.audience)
+                                        await runtime.authorize(context, "session.read",
+                                            ResourceRef("session", context.tenant_id, context.session_id),
+                                            audience=context.audience)
+                                        if original is None and has_document_exposure():
+                                            matches = await document_turn_originals(db, runtime, context, artifact_id=artifact_id)
+                                            if not matches:
+                                                unavailable = True
+                                                continue
+                                            original = matches[0]
+                                        value = {"artifact_id": artifact_id}
+                                    else:
+                                        # Direct filesystem markers use the same pre-I/O
+                                        # publication fence as send_file_to_user.
+                                        await require_unprotected_execution("Attachment delivery")
+                                except PermissionError:
+                                    unavailable = True
+                                    continue
+                                ref = original
+                                if ref is None and db is not None:
+                                    ref = await session_output_reference(db, tenant_id=context.tenant_id,
+                                        session_id=context.session_id, value=value, link=True)
+                                publisher = runtime.service("attachments.publisher") if hasattr(runtime, "service") else None
+                                if (
+                                    ref is None
+                                    and artifact_marker
+                                    and db is None
+                                    and canonical_artifact_id(artifact_id)
+                                ):
+                                    resolve = getattr(publisher, "resolve_session_output", None)
+                                    if callable(resolve):
+                                        from .memory.artifacts import public_attachment_ref
+
+                                        try:
+                                            resource = ResourceRef(
+                                                "session", context.tenant_id, context.session_id
+                                            )
+                                            await runtime.authorize(
+                                                context,
+                                                "artifact.read",
+                                                resource,
+                                                audience=context.audience,
+                                            )
+                                            verified = await resolve(
+                                                context, request.run_id, artifact_id
+                                            )
+                                            await runtime.authorize(
+                                                context,
+                                                "artifact.read",
+                                                resource,
+                                                audience=context.audience,
+                                            )
+                                            if (
+                                                isinstance(verified, dict)
+                                                and verified.get("artifact_id") == artifact_id
+                                            ):
+                                                ref = public_attachment_ref(verified)
+                                        except (LookupError, PermissionError, ValueError, OSError):
+                                            ref = None
+                                if ref is None and not artifact_marker and db is None and callable(lookup):
+                                    from .artifacts import publish_opaque_output
+                                    try:
+                                        ref = await publish_opaque_output(runtime, context, request.run_id, value["path"])
+                                    except (LookupError, OSError, PermissionError, ValueError):
+                                        ref = None
+                                    await can_publish()
+                                if ref is None and not artifact_marker and publisher is not None and db is not None:
+                                    try:
+                                        value = await publisher.publish(context, value["path"])
+                                    except (LookupError, OSError, PermissionError, ValueError):
+                                        # An unavailable file must not erase a valid
+                                        # answer. Session revocation still fails closed
+                                        # at the fresh publication check below.
+                                        value = None
+                                    await can_publish()
+                                    ref = await session_output_reference(db, tenant_id=context.tenant_id,
+                                        session_id=context.session_id, value=value, link=True)
+                                if ref is None:
+                                    # Tool previews can be present in the aggregate
+                                    # stream without being selected for delivery.
+                                    # Their absence must not taint the final answer.
+                                    answer = event.get("final_answer")
+                                    selected = (parse_response_content(answer.get("text", ""),
+                                        allow_inline_ui=False).attachments if isinstance(answer, dict) else None)
+                                    unavailable = unavailable or selected is None or part["attachment"] in selected
+                                else:
+                                    attachments.append(ref)
+                                    parts.append({"kind": "attachment", "attachment": ref})
+                                    attachment_bindings.append((part["attachment"], ref))
+                            final_text = parsed.text
+                            if unavailable:
+                                note = "An attachment is unavailable: no authorized file publisher could deliver it."
+                                final_text += ("\n\n" if final_text else "") + note
+                                parts.append({"kind": "text", "text": "\n\n" + note})
+                            await can_publish()
+                            event = {**event, "text": final_text, "parts": parts, "attachments": attachments}
+                        attributions = await run_result_attributions(runtime, context, request.run_id)
+                        if attributions and (parsed.text or event.get("attachments")):
+                            await can_publish()
+                            parts = event.get("parts", list(parsed.parts)) if parsed.attachments or parsed.ui_refs else list(parsed.parts)
+                            if not parsed.attachments:
+                                final_text = parsed.text
+                            credit_text = attribution_suffix(attributions, after_text=False)
+                            suffix = ("\n\n" if final_text else "") + credit_text
+                            final_text += suffix
+                            event = {**event, "text": final_text,
+                                     "parts": [*parts, {"kind": "text", "text": suffix}]}
+                        from .stream.final_answer import project_final_answer
+                        final_answer = project_final_answer(
+                            event.get("final_answer"), attachment_bindings=attachment_bindings,
+                            policy=policy, verified_views=verified_views,
+                            attributions=attributions,
+                        )
+                        event = {**event, "content_format": "openagent.canonical-content/v1", "final_answer": final_answer}
+                        # Let journal readers recover the verified suffix without
+                        # replaying the done text over the original model deltas.
+                        if credit_text:
+                            event["result_attribution"] = credit_text
+                            event.update(attribution_metadata(attributions))
+                        else:
+                            event.pop("result_attribution", None)
+                    elif kind == "error":
+                        from .core.public_errors import RunTurnError, RunErrorClass
+                        failure = RunErrorClass(event.get("error_code"))
+                        raise RunTurnError(failure.public_message, code=failure.code)
+                    await runtime.services.store.append_event(request.run_id,"run.stream",event)
         result = final_text if final_text is not None else "".join(chunks)
         if final_text is None and (self.require_final_answer or is_document_dream(context)):
             from .stream.content_parts import parse_response_content

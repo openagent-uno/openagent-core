@@ -1,6 +1,7 @@
 """Host-authorized library and inspection services, independent of an HTTP product."""
 from __future__ import annotations
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from .contracts import ResourceRef, require_authorized
@@ -83,6 +84,38 @@ class SkillsLibrary:
                 result=await skill_manage(action,name,**fields,human_authored=context.authority.kind=="user")
             result["index_refreshed"]=False
             return result
+
+
+_LIVE_JOURNAL_ROWS = 20_000
+_LIVE_RUN_EVENTS = 2_000
+
+
+def _joined_deltas(rows):
+    """Journal rows as events, with the text of adjacent deltas joined.
+
+    A streamed answer is one row for each fragment. Joined, a long turn fits the
+    bound of a live snapshot and is much smaller to send. The joined event keeps
+    the time of its first fragment and the cursor of its last.
+    """
+    events=[]
+    for row in rows:
+        event={"cursor":row["sequence"],"kind":row["event_type"],"payload":json.loads(row["metadata_json"]),
+            "timestamp_ms":row["occurred_at_ms"]}
+        last=events[-1] if events else None
+        if last is not None and _plain_delta(event) and _plain_delta(last) and last["kind"]==event["kind"]:
+            last["payload"]["text"]+=event["payload"]["text"]
+            last["cursor"]=event["cursor"]
+        else:
+            events.append(event)
+    return events
+
+
+def _plain_delta(event):
+    payload=event["payload"]
+    if not isinstance(payload,dict) or not isinstance(payload.get("text"),str):
+        return False
+    return (payload.keys()=={"kind","text"} and payload["kind"]=="delta" if event["kind"]=="run.stream"
+            else event["kind"]=="run.delta" and payload.keys()=={"text"})
 
 
 class SessionInspection:
@@ -251,6 +284,18 @@ class SessionInspection:
             result.update(stored_attribution_metadata(frame))
         return result
 
+    async def live_state(self,context,session_id,*,limit=8):
+        """An opaque value that changes when ``live_runs`` has something new.
+
+        A trusted host compares it to decide whether to read ``live_runs``. It
+        carries no content and checks no access: ``live_runs`` does.
+        """
+        conn=await self.db._ensure_connected()
+        rows=await (await conn.execute("SELECT id,status,finished_at_ms,length(output_json),model,"
+            "(SELECT max(sequence) FROM domain_events WHERE run_id=session_runs.id) "
+            "FROM session_runs WHERE tenant_id=? AND session_id=? AND json_extract(metadata_json,'$.runtime_contract')=1 ORDER BY ordinal DESC LIMIT ?",(context.tenant_id,session_id,max(1,min(int(limit),8))))).fetchall()
+        return hashlib.sha256(json.dumps([tuple(row) for row in rows]).encode()).hexdigest()
+
     async def live_runs(self,context,session_id,*,limit=8):
         """Bounded canonical stream snapshots, without authority/credential data.
 
@@ -274,16 +319,10 @@ class SessionInspection:
             author=metadata.get("execution_context",{}).get("author",{})
             answered=answering_model(json.loads(row["envelope_models"]) if row["envelope_models"] else
                 {"model":row["answered_model"],"model_provider":row["answered_provider"]})
-            events=await (await conn.execute("SELECT sequence,event_type,metadata_json,occurred_at_ms FROM domain_events WHERE tenant_id=? AND session_id=? AND run_id=? ORDER BY sequence LIMIT 2001",(context.tenant_id,session_id,row["id"]))).fetchall()
-            truncated = len(events) > 2000
-            if truncated:
-                terminal = await (await conn.execute(
-                    "SELECT sequence,event_type,metadata_json,occurred_at_ms FROM domain_events "
-                    "WHERE tenant_id=? AND session_id=? AND run_id=? AND event_type='run.stream' "
-                    "AND json_extract(metadata_json,'$.kind')='done' ORDER BY sequence DESC LIMIT 1",
-                    (context.tenant_id,session_id,row["id"]))).fetchone()
-                if terminal is not None and terminal["sequence"] > events[1999]["sequence"]:
-                    events = events[:1999] + [terminal]
+            # The newest rows: a long turn must keep moving while it is watched.
+            journal=await (await conn.execute("SELECT sequence,event_type,metadata_json,occurred_at_ms FROM domain_events WHERE tenant_id=? AND session_id=? AND run_id=? AND event_type IN ('run.stream','run.status','run.delta') ORDER BY sequence DESC LIMIT ?",(context.tenant_id,session_id,row["id"],_LIVE_JOURNAL_ROWS+1))).fetchall()
+            events=_joined_deltas(reversed(journal[:_LIVE_JOURNAL_ROWS]))
+            truncated=len(journal)>_LIVE_JOURNAL_ROWS or len(events)>_LIVE_RUN_EVENTS
             # A monotonically increasing journal cursor survives reconnects and
             # restarts. Large streams retain their final canonical output too.
             latest=await (await conn.execute("SELECT max(sequence) FROM domain_events WHERE tenant_id=? AND run_id=?",(context.tenant_id,row["id"]))).fetchone()
@@ -295,7 +334,7 @@ class SessionInspection:
                 "created_at_ms":row["created_at_ms"],"finished_at_ms":row["finished_at_ms"],
                 "model":answered[0],"model_provider":answered[1],
                 "author":{key:author[key] for key in ("authority","tenant_id","subject_id","kind") if isinstance(author.get(key),str)},
-                "events":[{"cursor":e["sequence"],"kind":e["event_type"],"payload":await self._public_output_frame(context,session_id,json.loads(e["metadata_json"]),run_status=row["status"]),"timestamp_ms":e["occurred_at_ms"]} for e in events[:2000] if e["event_type"] in {"run.stream","run.status","run.delta"}],"truncated":truncated})
+                "events":[{**e,"payload":await self._public_output_frame(context,session_id,e["payload"],run_status=row["status"])} for e in events[-_LIVE_RUN_EVENTS:]],"truncated":truncated})
         await self.authorize(context,session_id)
         return {"session_id":session_id,"revision":revision,"runs":result}
 

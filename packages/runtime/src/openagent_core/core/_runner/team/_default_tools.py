@@ -796,7 +796,7 @@ def _get_delegate_task_function(
         """
         from openagent_core.contracts import RunRequest
         from openagent_core.runtime import current_run_id
-        from openagent_core.core.child_session import mint_child_session_id
+        from openagent_core.core.child_session import mint_child_session_id, public_failure
 
         runtime, context = public
         if getattr(run_response, "run_id", None) != current_run_id():
@@ -818,7 +818,7 @@ def _get_delegate_task_function(
                              attachments=parent.request.attachments, model_ref=model_ref)
         record = await runtime.spawn(request, context)
         if record.status != "success":
-            raise RuntimeError(f"Delegated child execution ended with status {record.status}")
+            raise RuntimeError("The delegated work did not finish. It ended as " + public_failure(record))
         response = RunOutput(run_id=record.run_id, session_id=record.session_id,
                              agent_id=context.agent_id, model=model_ref, content=record.output)
         await _emit_member_card_link(run_response, session, member_id, record.session_id)
