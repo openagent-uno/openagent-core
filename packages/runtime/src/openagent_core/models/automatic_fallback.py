@@ -73,7 +73,7 @@ def unavailable_model_error(error) -> bool:
             "model_not_found", "unknown model", "model not found",
             "invalid_api_key", "refresh_token_invalidated", "token expired",
             "model is not supported", "model' is not supported",
-            "model does not exist", "not supported when using codex",
+            "model does not exist",
         ))
     return False
 

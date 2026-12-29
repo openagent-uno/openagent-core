@@ -119,6 +119,36 @@ Raw upstream errors retain quota headers even for non-JSON error bodies; redirec
 and process proxy settings do not redirect subscription credentials. Raw SSE
 lines and total output are bounded, including malformed and ignored lines.
 
+## Structured replies
+
+Set `response_format` on a Chat Completions request, including requests
+through `complete` or `stream_chat`. Omit it or use `{"type":"text"}`
+for ordinary text. The same translation runs before either response path.
+
+For `json_schema`, supply a named schema supported by the selected model.
+Codex receives the flattened [Responses format](https://developers.openai.com/api/docs/guides/structured-outputs)
+including the optional description and strict flag. Claude receives the
+schema in [output_config.format](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
+alongside the selected effort. Use closed objects with
+`additionalProperties: false` for portability. The adapter rejects malformed
+format envelopes with HTTP 400 before dispatch. The provider checks its own
+schema limitations. A refusal or unsupported schema never triggers a second
+unstructured request from the translator.
+
+For `json_object`, Codex uses JSON mode. Claude receives an explicit
+instruction to return one object because no field list was provided.
+Use a schema when fields matter. Check the finish reason and validate
+the assembled reply before using it, especially after an interrupted stream.
+
+See [the subscription contract tests](../tests/public/test_subscription_response_format.py)
+for a typed summary through both account transports.
+
+If an account rejects the selected Codex model, the local adapter reports
+`subscription_model_unavailable` for both HTTP and streaming failures. Auto
+may select an eligible backup before any output or tool effects. A rejected
+parameter does not identify a missing model. Manual model selection preserves
+the refusal. See the [account routing tests](../tests/public/test_subscription_auto_recovery.py).
+
 ## Shared stores and migration
 
 `subscription_for(provider_row, absolute_database_path)` resolves a private

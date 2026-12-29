@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import translate
+from ..response_format import InvalidResponseFormat
 from .auth import (
     REDIRECT_URI,
     AccountToken,
@@ -46,7 +47,7 @@ from .codex_backend import (
     reset_after_seconds,
 )
 from .usage import UsageLedger
-from ..errors import SubscriptionError, validated_events, upstream_failure, stream_failure
+from ..errors import MODEL_UNAVAILABLE, SubscriptionError, validated_events, upstream_failure, stream_failure
 from .. import blocking
 
 
@@ -500,9 +501,14 @@ def create_app(settings, *, token_manager=None, metrics_state=None, usage_ledger
         """Decide whether ``exc`` is retryable, and how. Re-raises if it is not."""
         if settings.require_completed:
             _headers_recorder(account)(exc.headers)
-            if isinstance(exc, CodexStreamError):
-                raise stream_failure("codex", {"type": "error", "error": exc.body}) from None
-            raise upstream_failure("codex", exc.status, json.dumps(exc.body).encode(), exc.headers) from None
+        # Classify a rejected model before the local adapter wraps the diagnostic
+        # in a string. Both account paths must hand Auto the same public code.
+        if settings.require_completed or exc.status in {400, 403, 404, 422} or isinstance(exc, CodexStreamError):
+            failure = (stream_failure("codex", {"type": "error", "error": exc.body})
+                       if isinstance(exc, CodexStreamError) else
+                       upstream_failure("codex", exc.status, exc.body, exc.headers))
+            if settings.require_completed or failure.code == MODEL_UNAVAILABLE:
+                raise failure from None
         if _is_rate_limit(exc):
             state.last_rate_limit = exc
             state.reason = "rate limited"
@@ -862,13 +868,16 @@ def create_app(settings, *, token_manager=None, metrics_state=None, usage_ledger
         body = await request.json()
         model = body.get("model", "")
         stream = bool(body.get("stream"))
-        payload, tool_name_map = translate.openai_to_responses(
-            body,
-            default_effort=settings.default_reasoning_effort,
-            reasoning_summary=settings.reasoning_summary,
-            model_map=settings.model_map,
-            reasoning_cache=_reasoning_cache,
-        )
+        try:
+            payload, tool_name_map = translate.openai_to_responses(
+                body,
+                default_effort=settings.default_reasoning_effort,
+                reasoning_summary=settings.reasoning_summary,
+                model_map=settings.model_map,
+                reasoning_cache=_reasoning_cache,
+            )
+        except InvalidResponseFormat:
+            raise HTTPException(status_code=400, detail="Invalid response_format") from None
         def make_assembler() -> translate.TurnAssembler:
             # One per attempt: a rotated retry must not inherit half-accumulated
             # state from the account that just 429'd.
