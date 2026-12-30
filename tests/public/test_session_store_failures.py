@@ -79,6 +79,19 @@ class SessionStoreFailures(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(log.call_args.args, ("runtime.session.write_failed",))
             self.assertEqual((log.call_args.kwargs["level"], log.call_args.kwargs["session_id"]), ("error", "s"))
 
+    def test_store_diagnostics_omit_query_parameters_and_traceback(self) -> None:
+        # A driver's exception text can include the entire serialized conversation.
+        for action in ("read", "write"):
+            with self.assertLogs("openagent.events", level="ERROR") as captured:
+                try:
+                    raise sqlite3.OperationalError("query parameters: private turn body")
+                except sqlite3.OperationalError as exc:
+                    _session_io.report(action, "s", exc)
+            [record] = captured.records
+            self.assertEqual(record.msg, f"runtime.session.{action}_failed")
+            self.assertEqual(record.event_data, {"session_id": "s", "error_type": "OperationalError"})
+            self.assertFalse(record.exc_info)
+
 
 if __name__ == "__main__":
     unittest.main()

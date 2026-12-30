@@ -2400,7 +2400,7 @@ class StreamTurnRunner:
                 # output that could not be checked is not shown.
                 from openagent_core.core.public_errors import RunTurnError
                 elog("stream.turn.output_failed", level="error", session_id=session_id,
-                     error_type=type(exc).__name__, exc_info=True)
+                     error_type=type(exc).__name__)
                 stream_error = stream_error or RunTurnError(
                     "The answer could not be saved or delivered. Please retry.", code="generic")
                 clean, att_list, content_parts, attachment_bindings = "", [], [], []

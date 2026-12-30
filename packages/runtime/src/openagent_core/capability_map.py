@@ -152,6 +152,18 @@ def group_sources(tools: Iterable[Any], overrides: Optional[Mapping[str, str]] =
     out = []
     for entry in groups.values():
         entry["tools"] = sorted(filter(None, entry["tools"]), key=str.casefold)
+        if entry["source_ref"] == "computer-control" and not (overrides or {}).get("computer-control"):
+            if {"computer_observe", "computer_act"}.issubset(entry["tools"]):
+                entry["description"] = (
+                    "on macOS prefer computer_observe then computer_act in background by window ID + PID. "
+                    "Ask before taking focus"
+                )
+        if entry["source_ref"] == "agent-in-chrome" and not (overrides or {}).get("agent-in-chrome"):
+            if {"tabs_context_mcp", "read_page"}.issubset(entry["tools"]):
+                entry["description"] = (
+                    "separate browser profile. Use tabs_context_mcp then read_page and refs "
+                    "in a background tab before screenshots"
+                )
         if entry["source_ref"] == "media-gen" and not (overrides or {}).get("media-gen"):
             names = set(entry["tools"])
             formats = [kind for kind in ("image", "video", "audio") if "generate_" + kind in names]

@@ -119,3 +119,11 @@ Then run `tests/prompts` (composition, receipts, cache boundary, verbatim
 memory guard, lint and budget) and `python tests/parity/run_legacy.py`
 (tool names). Changing the memory wording also means re-anchoring
 `tests/fixtures/prompts/framework-v1.1.0b100.txt` in the same reviewed change.
+
+## Device guidance
+
+When the authorized catalog contains both window tools, the capability map
+prefers a background observation and action on the verified window and process.
+For a dedicated browser with tab discovery and page reading, it recommends
+page references first. These hints never enable tools, grant device access
+or replace a host description.

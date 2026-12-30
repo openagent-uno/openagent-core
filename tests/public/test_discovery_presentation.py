@@ -40,6 +40,23 @@ class RecordingRuntime(SimpleNamespace):
 
 
 class DiscoveryPresentationContract(unittest.IsolatedAsyncioTestCase):
+    def test_device_guidance_tracks_authorized_tools_and_keeps_host_overrides(self):
+        from openagent_core.capability_map import group_sources, render
+
+        def describe(source, names, overrides=None):
+            tools = [SimpleNamespace(source_id=source, name=name, target_label="device") for name in names]
+            return render(group_sources(tools, overrides))
+
+        native = ["computer_act", "computer_observe"]
+        browser = ["tabs_context_mcp", "read_page"]
+        self.assertIn("Ask before taking focus", describe("computer-control", native))
+        self.assertNotIn("computer_act", describe("computer-control", ["computer_observe"]))
+        self.assertNotIn("computer_observe", describe("computer-control", ["computer"]))
+        self.assertIn("before screenshots", describe("agent-in-chrome", browser))
+        self.assertNotIn("read_page", describe("agent-in-chrome", ["tabs_context_mcp"]))
+        for source, names in (("agent-in-chrome", browser), ("computer-control", native)):
+            self.assertIn("host guidance", describe(source, names, {source: "host guidance"}))
+
     async def make_pool(self, presentation=None):
         pool = MCPPool.from_config([{"builtin": "tool-search"}], include_defaults=False)
         if presentation is not None:

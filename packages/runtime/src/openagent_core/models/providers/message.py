@@ -99,6 +99,8 @@ class Message(BaseModel):
     reasoning_content: Optional[str] = None
     # The name of the tool called
     tool_name: Optional[str] = None
+    # A model-facing user message carrying a tool image, not a human upload.
+    tool_preview: Optional[bool] = None
     # Arguments passed to the tool
     tool_args: Optional[Any] = None
     # The error of the tool call
@@ -302,6 +304,7 @@ class Message(BaseModel):
             "name": self.name,
             "tool_call_id": self.tool_call_id,
             "tool_name": self.tool_name,
+            "tool_preview": self.tool_preview,
             "tool_args": self.tool_args,
             "tool_call_error": self.tool_call_error,
             "tool_calls": self.tool_calls,

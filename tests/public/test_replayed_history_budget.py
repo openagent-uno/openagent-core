@@ -19,7 +19,8 @@ def _tool_run(index, *, results=8, chars=40_000, images=0):
         {"role": "assistant", "tool_calls": calls},
         *({"role": "tool", "tool_name": "read", "tool_call_id": call["id"], "content": "word " * (chars // 5)}
           for call in calls),
-        *({"role": "user", "content": TOOL_PREVIEW_NOTICE, "images": [{"content": "x"}]} for _ in range(images)),
+        *({"role": "user", "content": TOOL_PREVIEW_NOTICE, "tool_preview": True,
+           "images": [{"content": "x"}]} for _ in range(images)),
         {"role": "assistant", "content": "done"},
     ]}
 
@@ -73,7 +74,35 @@ def test_a_short_history_is_left_alone(tmp_path, monkeypatch):
 
 
 def _preview():
-    return Message(role="user", content=TOOL_PREVIEW_NOTICE, images=[Image(content=b"x", mime_type="image/png")])
+    from openagent_core.models.providers.base import Model
+    result = Message(role="tool", images=[Image(content=b"x", mime_type="image/png")])
+    messages = []
+    Model._handle_function_call_media(SimpleNamespace(tool_input_modalities=None), messages, [result])
+    return messages[0]
+
+
+def test_tool_preview_identity_survives_storage_and_human_words_cannot_create_it():
+    own = [Message(role="user", content=TOOL_PREVIEW_NOTICE + suffix, author={"kind": "human"},
+                   images=[Image(content=b"mine", mime_type="image/png")]) for suffix in ("", " in my photo")]
+    previews = [Message.from_dict(_preview().to_dict()) for _ in range(8)]
+    messages = [*own, *previews]
+    estimated = compaction.replayed_tokens([{"messages": [m.to_dict() for m in messages]}], None)
+    assert estimated >= (len(own) + MOST_PREVIEWS) * compaction._IMAGE_TOKENS
+    limit_tool_previews(messages)
+    assert all(message.images for message in own)
+    assert not previews[0].images and previews[-1].images
+
+
+def test_legacy_preview_requires_a_tool_result_and_no_human_author():
+    def unmarked():
+        return Message(role="user", content=TOOL_PREVIEW_NOTICE, images=[Image(content=b"x", mime_type="image/png")])
+
+    own, authored, legacy = unmarked(), unmarked(), unmarked()
+    authored.author = {"kind": "human"}
+    result = Message(role="tool", tool_call_id="call-1", content="ok")
+    messages = [own, result, authored, result, legacy, *(_preview() for _ in range(7))]
+    limit_tool_previews(messages)
+    assert own.images and authored.images and not legacy.images
 
 
 def test_only_recent_tool_images_are_sent_and_they_leave_in_groups():

@@ -2507,13 +2507,17 @@ class Agent:
                     if "on_status" in gen_params:
                         generate_kwargs["on_status"] = _status
 
-                    fallback_task = asyncio.create_task(
-                        active_model.generate(
-                            [{"role": "user", "content": _ANSWER_FROM_RESULTS if tools_ran else message}],
-                            **generate_kwargs,
-                        ),
-                        name=f"generate-fallback:{session_id or 'default'}",
-                    )
+                    # Native runners bind their own tools regardless of tools=None.
+                    # Give only the synthesis task an empty capability scope.
+                    from openagent_core.tool_scope import capability_scope
+                    with capability_scope(() if tools_ran else None):
+                        fallback_task = asyncio.create_task(
+                            active_model.generate(
+                                [{"role": "user", "content": _ANSWER_FROM_RESULTS if tools_ran else message}],
+                                **generate_kwargs,
+                            ),
+                            name=f"generate-fallback:{session_id or 'default'}",
+                        )
                     try:
                         fallback_response = await fallback_task
                     except asyncio.CancelledError:

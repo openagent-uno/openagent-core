@@ -362,6 +362,8 @@ class AgentBoundary(unittest.IsolatedAsyncioTestCase):
             yield session_id
         async def generate(self,*args,**kwargs):
             from openagent_core.models.base import ModelResponse
+            from openagent_core.tool_scope import current_capability_sources
+            self.sources = current_capability_sources()
             self.generate_calls+=1;self.generated=args[0]
             return ModelResponse(content="fallback",final_answer={"text":"fallback"})
 
@@ -381,16 +383,23 @@ class AgentBoundary(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0,agent.model.generate_calls)
 
     async def test_empty_stream_fallback_carries_its_own_attestation(self):
+        from openagent_core.tool_scope import capability_scope
         agent=await self.make_agent("empty")
-        events=[e async for e in agent.run_stream("question",session_id="s")]
+        with capability_scope({"allowed"}):
+            events=[e async for e in agent.run_stream("question",session_id="s")]
+        self.assertEqual(agent.model.sources, {"allowed"})
         self.assertEqual({"text":"fallback"},events[-1]["final_answer"])
         self.assertEqual(1,agent.model.generate_calls)
 
         self.assertEqual("question",agent.model.generated[0]["content"])
 
     async def test_tool_only_turn_is_asked_for_its_answer_and_never_repeated(self):
+        from openagent_core.tool_scope import capability_scope, current_capability_sources
         agent=await self.make_agent("tool-only")
-        events=[e async for e in agent.run_stream("send it to everyone",session_id="s")]
+        with capability_scope({"allowed"}):
+            events=[e async for e in agent.run_stream("send it to everyone",session_id="s")]
+            self.assertEqual(current_capability_sources(), {"allowed"})
+        self.assertEqual(agent.model.sources, frozenset())
         self.assertEqual("fallback",events[-1]["text"])
         self.assertEqual(1,agent.model.generate_calls)
         asked=agent.model.generated[0]["content"]

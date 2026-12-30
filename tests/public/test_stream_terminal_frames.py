@@ -43,9 +43,12 @@ async def test_a_full_disk_keeps_the_answer_and_drops_only_the_file(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [PermissionError("no longer admitted"), RuntimeError("database is locked")])
-async def test_an_unexpected_failure_after_the_answer_still_closes_the_turn(failure, tmp_path):
+async def test_an_unexpected_failure_after_the_answer_still_closes_the_turn(failure, tmp_path, caplog):
     frames = await _turn(failure, tmp_path)
     final = next(frame for frame in frames if isinstance(frame, OutTextFinal))
     assert final.text == "" and final.attachments == ()
     assert [type(frame) for frame in frames].count(OutError) == 1
     assert frames[-1].reason == "error" and str(failure) not in frames[-1].error
+    [record] = [r for r in caplog.records if r.msg == "stream.turn.output_failed"]
+    assert record.event_data == {"session_id": "chat", "error_type": type(failure).__name__}
+    assert not record.exc_info

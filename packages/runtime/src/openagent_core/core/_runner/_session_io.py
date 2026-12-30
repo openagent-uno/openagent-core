@@ -39,12 +39,12 @@ def _transient(exc: BaseException) -> bool:
 
 
 def report(action: str, session_id: Optional[str], exc: BaseException) -> None:
+    # Driver messages and tracebacks can include the serialized conversation.
     elog(
         f"runtime.session.{action}_failed",
         level="error",
         session_id=session_id,
         error_type=type(exc).__name__,
-        error=str(exc) or repr(exc),
     )
 
 

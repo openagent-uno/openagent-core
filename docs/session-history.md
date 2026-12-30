@@ -168,12 +168,22 @@ looks them up or asks instead of assuming that nothing happened.
 A stored conversation that cannot be read is not an empty one. The turn fails with
 a message that it did not start and nothing is written; earlier versions started an
 empty conversation, whose save replaced the stored one. A store that is only busy
-is asked again first. A turn that still cannot be saved is reported as
-`runtime.session.write_failed`.
+is asked again first. Core reports exhausted read and write failures as
+`runtime.session.read_failed` and `runtime.session.write_failed`. If output
+validation or delivery fails unexpectedly, the stream reports
+`stream.turn.output_failed` and ends the turn with an error. In full diagnostics,
+these three events record only the session ID and exception type. Exception
+messages and tracebacks can include private query parameters or file paths.
 
-Images returned by tools are sent back to the model only for the latest four to
-seven tool steps. Earlier ones become a short text note; the user's own images
-are never removed.
+Core retains the latest four to seven tool image previews for the model. A
+stored marker distinguishes them from user uploads, even with identical
+captions. For older messages without a marker, Core recognizes only an exact
+unauthored preview notice immediately following a tool result. Earlier tool
+images become a short text note.
+
+When a stream ends after a tool call without any text, the follow-up asking
+for an answer from the recorded results runs with an empty capability scope.
+An empty stream before any tool activity retains the caller's original scope.
 
 A run stopped from outside (stop, correction, deadline, end of the parent run) is
 stored before its cancellation continues, with the tool results it already has

@@ -3222,7 +3222,8 @@ class Model(ABC):
                 notice += (" Tool previews unavailable to this model: " + ", ".join(omitted)
                            + ". Use the tool's text result or an authorized alternative. "
                              "Do not infer the contents of an unavailable preview.")
-            messages.append(Message(role="user", content=notice.strip(), **included))
+            messages.append(Message(role="user", content=notice.strip(),
+                                    tool_preview="images" in included, **included))
             limit_tool_previews(messages)
 
     def get_system_message_for_model(self, tools: Optional[List[Any]] = None) -> Optional[str]:

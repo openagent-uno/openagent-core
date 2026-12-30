@@ -515,7 +515,8 @@ def replayed_tokens(runs: list[dict[str, Any]], model_id: str | None) -> int:
     previews: list[int] = []
     for run in runs:
         parts: list[str] = []
-        for message in run.get("messages") or []:
+        messages = run.get("messages") or []
+        for i, message in enumerate(messages):
             if (not isinstance(message, dict) or message.get("from_history") is True
                     or str(message.get("role") or "").lower() == "system"):
                 continue
@@ -529,7 +530,7 @@ def replayed_tokens(runs: list[dict[str, Any]], model_id: str | None) -> int:
             if message.get("tool_calls"):
                 parts.append(json.dumps(message["tool_calls"], ensure_ascii=False, default=str))
             attached = len(message.get("images") or ())
-            if is_tool_preview(message.get("role"), message.get("content")):
+            if is_tool_preview(message, messages[i - 1] if i else None):
                 previews.append(attached)
             else:
                 images += attached
