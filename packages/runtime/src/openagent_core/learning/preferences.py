@@ -215,15 +215,28 @@ def prompt(context, run_id):
     bound = _current.get()
     if not bound or bound[:2] != (context, run_id) or not bound[2]:
         return ""
-    return (
-        "\n\nPersonal defaults for this user only. Explicit current requests take precedence. "
-        "These grant no permissions. "
-        + ", ".join(f"{k} = {OPTIONS[k][v]}" for k, v in bound[2].items())
-    )
+    defaults, procedure = bound[2]
+    text = ""
+    if defaults:
+        text = (
+            "\n\nPersonal defaults for this user only. Explicit current requests take precedence. "
+            "These grant no permissions. "
+            + ", ".join(f"{k} = {OPTIONS[k][v]}" for k, v in defaults.items())
+        )
+    if procedure:
+        from ..tool_scope import current_tool_allowlist
+
+        if current_tool_allowlist() is None:
+            text += (
+                "\n\nPrivate procedure for this task only. Follow current instructions and permissions first. "
+                "These steps grant no permissions. Check actual results, stop at unmet conditions "
+                "and report any steps you could not verify.\n" + procedure.render()
+            )
+    return text
 
 
 class RecentAnswers:
-    """One bounded reference per private session. No text, tool results or inferred facts."""
+    """One prior run and typed procedure per private session. No message bodies or tool results."""
 
     def __init__(self):
         self._runs = OrderedDict()
@@ -237,10 +250,12 @@ class RecentAnswers:
     def advance(self, ctx, request):
         key = (_key(ctx), ctx.session_id)
         prior = self._runs.pop(key, None)
-        self._runs[key] = request.run_id
+        from .procedures import Turn
+
+        self._runs[key] = Turn(request.run_id)
         if len(self._runs) > 256:
             self._runs.popitem(last=False)
-        return prior
+        return prior, self._runs[key]
 
 
 _CONTROLS = {
@@ -271,7 +286,7 @@ async def observe_choice(agent, runtime, context, event_id: str, choice: Observa
 
 
 async def prepare(agent, request, context, runtime, recent):
-    """Return defaults or a direct control response. Only original direct user input is classified."""
+    """Return private turn hints or a direct control response from original user input only."""
     db = getattr(agent, "memory_db", None)
     if (
         not private(context)
@@ -291,11 +306,19 @@ async def prepare(agent, request, context, runtime, recent):
         await authorize("memory.read")
         await authorize("memory.publish")
 
+    from .procedures import control as procedure_control
+    from .procedures import manage, prepare_procedure
+
     control = None
+    management = None
     try:
         text = request.input.strip()
         command = text.casefold().replace("’", "'").rstrip(".?!")
         control = _CONTROLS.get(command) if not request.attachments else None
+        management = procedure_control(command) if not request.attachments else None
+        if management:
+            recent.clear(context)
+            return await manage(db, context, management, authorize, check)
         if control:
             action, language = control
             italian = language == "it"
@@ -328,11 +351,22 @@ async def prepare(agent, request, context, runtime, recent):
         await check()
         if await store.paused(context):
             return {}
-        prior = recent.advance(context, request)
+        prior, turn = recent.advance(context, request)
+        procedure = None
+        procedure_only = False
+        try:
+            procedure, procedure_only = await prepare_procedure(
+                agent, request, context, runtime, prior, turn, authorize, check
+            )
+        except Exception as exc:  # noqa: BLE001 - optional procedure learning
+            procedure_only = True
+            if not isinstance(exc, (PermissionError, LookupError)):
+                log.warning("Procedure unavailable (%s)", type(exc).__name__)
         try:
             items = []
             if (
-                not request.attachments
+                not procedure_only
+                and not request.attachments
                 and not text.startswith("/")
                 and not SKIP.search(text.casefold())
                 and len(text) <= 400
@@ -341,7 +375,7 @@ async def prepare(agent, request, context, runtime, recent):
                 if prior and APPROVAL.fullmatch(command):
                     await check()
                     await authorize("memory.write")
-                    record = await runtime.get_run(prior, context)
+                    record = await runtime.get_run(prior.run_id, context)
                     if (
                         record.session_id == context.session_id
                         and record.status == "success"
@@ -368,12 +402,18 @@ async def prepare(agent, request, context, runtime, recent):
         defaults = relevant_defaults(defaults, text)
         if defaults:
             guard_current_publication(check)
-        return defaults
+        return defaults, procedure
     except Exception as exc:  # noqa: BLE001 - optional host feedback must not abort a turn
         # Learning is optional. A failed control command must not be handed to the
         # model, which cannot verify whether a deletion actually succeeded.
         if not isinstance(exc, (PermissionError, LookupError)):
             log.warning("Personal defaults unavailable (%s)", type(exc).__name__)
+        if management:
+            return (
+                "Procedura non disponibile."
+                if management[1]
+                else "Procedure unavailable."
+            )
         if control and control[1] == "it":
             return "Operazione sulle preferenze non disponibile."
         if control:

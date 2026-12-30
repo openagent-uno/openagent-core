@@ -20,7 +20,7 @@ A, A, read failure, A, B, B invoked the agent twice. The direct-learning
 fixture exercises ordinary chat without a second inference and confirms
 that a one-off language change leaves the stored choice intact.
 
-## Results
+## First cycle results
 
 The installed Python suite collected 2,809 distinct cases. Across the groups
 below, 2,489 passed and 320 were skipped. One additional module was skipped

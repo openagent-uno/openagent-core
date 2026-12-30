@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence
 if TYPE_CHECKING:
     from .contracts import ExecutionContext
     from .learning.preferences import Observation
+    from .learning.procedure_signals import Procedure
     from .session_goal import CheckResult, SessionGoal
     from .task_monitor import TaskMonitor
 
@@ -23,3 +24,5 @@ class EngineExtensions:
     preference_extractor: Callable[[ExecutionContext, str], Awaitable[Sequence[Observation]]] | None = None
     goal_checks: Mapping[str, Callable[[SessionGoal], Awaitable[CheckResult]]] | None = None
     task_monitors: Mapping[str, TaskMonitor] | None = None
+    procedure_tools: Mapping[tuple[str, str], str] | None = None
+    procedure_extractor: Callable[[ExecutionContext, str], Awaitable[Procedure | None]] | None = None

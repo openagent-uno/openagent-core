@@ -3,8 +3,10 @@
 Submodules:
   `preferences`        — user-inspectable typed settings for direct private
                           turns. The optional host callback returns catalogue
-                          choices only. Notes and procedures remain in the vault
-                          and approved review library.
+                          choices only.
+  `procedures`         — private ordered checklists of known steps for an
+                          authorized user. The vault and approved review
+                          library own free-form notes and shared procedures.
   ``vault_reminder``    — per-session memory-checkpoint nudge prepended to the
                           user turn, enforcing the §5 discipline ("after any
                           meaningful learning, the agent writes to the vault").

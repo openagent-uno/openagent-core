@@ -82,6 +82,11 @@ is added to the ledger. Custom providers must supply equivalent instrumentation.
 
 ### Approved procedures
 
+For a single user's typed checklists, see [personal procedures](personal-procedures.md).
+Private checklists never promote themselves into this library. A host requiring
+human approval of every change can disable personal learning and use this
+review workflow exclusively.
+
 `openagent_core.review_library.ReviewLibrary` takes a dedicated, private SQLite
 connection and a host authorizer `(scope, actor, action) -> bool`. The host
 derives scope and principal from trusted authentication on each operation,

@@ -3,6 +3,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -492,11 +493,20 @@ class DurableOperationsTests(unittest.IsolatedAsyncioTestCase):
                 raise OperationPending(retry_after_seconds=.15)
             return SimpleNamespace(content='{"ready":true}')
 
-        runtime, runner = await self.runtime(read, infer=infer)
+        # A loaded worker may take longer than the retry window to return
+        # from wait(). Drive the runner clock from the persisted finish time.
+        now = time()
+        runtime, runner = await self.runtime(read, infer=infer, now=lambda: now)
         await runner.submit(self.request(), self.context)
-        await runtime.wait('run-a', self.context)
+        pending = await runtime.wait('run-a', self.context)
+        self.assertEqual(pending.output['retry_after_seconds'], .15)
+        row, = await runtime.services.store.durable_operations()
+        due = row['segment_finished_at_ms'] / 1000 + pending.output['retry_after_seconds']
+        now = due - .001
         await runner.tick()
         self.assertEqual((await runtime.services.store.durable_operation('run-a'))['segment'], 0)
+        self.assertEqual(calls, 1)
+        now = due + .001
         result = await self.finished(runner)
         self.assertEqual((result.status, result.segment, calls), ('success', 1, 2))
         self.assertEqual(len(self.submissions), 1)

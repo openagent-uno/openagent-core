@@ -1,7 +1,9 @@
 # Personal learning in Core
 
 This unreleased engine feature learns a small number of private settings across
-conversations. The existing vault and [reviewed procedures](skills.md) remain
+conversations. See [personal procedures](personal-procedures.md) for private multi-step
+checklists under the same authorization and pause controls. The existing
+vault and [reviewed procedures](skills.md) remain
 the place for long-form knowledge and reusable instructions.
 
 ## User experience
@@ -22,7 +24,7 @@ requests and corrections. No extra inference runs by default.
 | `Mostra le mie preferenze` / `Show my preferences` | List the saved keys and choices directly. |
 | `Disattiva l'apprendimento` / `Pause personal learning` | Stop both learning and automatic recall for this user. |
 | `Riattiva l'apprendimento` / `Resume personal learning` | Resume using saved settings. |
-| `Dimentica le mie preferenze` / `Forget my preferences` | Erase confirmed, candidate and previous choices. A pause stays in effect. |
+| `Dimentica le mie preferenze` / `Forget my preferences` | Erase confirmed, candidate and previous preferences. Procedures have a separate erase control. A pause stays in effect. |
 
 The controls above are exact phrases on ordinary admitted turns. An embedding
 can intercept commands or operations before they reach the executor. A direct

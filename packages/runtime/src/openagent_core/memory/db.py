@@ -215,6 +215,25 @@ CREATE TABLE IF NOT EXISTS learned_defaults (
  PRIMARY KEY(scope,slot,active));
 CREATE TABLE IF NOT EXISTS personal_learning_pauses (scope TEXT PRIMARY KEY);
 
+-- Only closed checklist keys. Keep source links for both confirmations and
+-- for edits derived from an earlier conversation. No transcript or tool data.
+CREATE TABLE IF NOT EXISTS personal_procedures (
+    scope TEXT NOT NULL, task TEXT NOT NULL, stage TEXT NOT NULL,
+    steps TEXT NOT NULL, revision TEXT NOT NULL UNIQUE, events TEXT NOT NULL,
+    PRIMARY KEY(scope,task,stage));
+CREATE TABLE IF NOT EXISTS personal_procedure_sources (
+    session_id TEXT NOT NULL, revision TEXT NOT NULL,
+    PRIMARY KEY(session_id,revision));
+CREATE INDEX IF NOT EXISTS idx_procedure_source_revision ON personal_procedure_sources(revision);
+CREATE TRIGGER IF NOT EXISTS purge_procedure_source AFTER DELETE ON personal_procedure_sources
+BEGIN
+    DELETE FROM personal_procedures WHERE revision=OLD.revision;
+END;
+CREATE TRIGGER IF NOT EXISTS purge_procedure_links AFTER DELETE ON personal_procedures
+BEGIN
+    DELETE FROM personal_procedure_sources WHERE revision=OLD.revision;
+END;
+
 -- Observation and successful completion are one commit. A cancellation or a
 -- failed child leaves the previous observation available on the next firing.
 CREATE TABLE IF NOT EXISTS task_observations (
@@ -7247,6 +7266,7 @@ class MemoryDB:
         "user_profiles",
         "vault_save_reminders",
         "learned_defaults",
+        "personal_procedure_sources",
         "session_goals",
     )
 

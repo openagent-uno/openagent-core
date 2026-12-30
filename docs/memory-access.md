@@ -86,6 +86,7 @@ the filename metadata. Content search continues to use the full-text index.
 ## Personal defaults
 
 [Personal learning](personal-learning.md) uses a separate typed resource for
-private presentation and workflow settings. It never writes a shared note.
+private presentation settings and [ordered personal procedures](personal-procedures.md).
+It never writes a shared note.
 The host can withhold the feature by rejecting that resource. The engine
 requires current read and publication authorization for each reuse.
