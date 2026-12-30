@@ -4564,6 +4564,7 @@ class MemoryDB:
             requeue_cur = await conn.execute(
                 "UPDATE event_deliveries "
                 "SET status='received', claimed_at=NULL, finished_at=NULL, "
+                "    claim_expires=NULL, worker_id=NULL, worker_pid=NULL, "
                 "    reenqueue_count = reenqueue_count + 1, "
                 "    error='re-enqueued: recovered orphan (attempt ' "
                 "          || (reenqueue_count + 1) || ')' "
@@ -4679,6 +4680,7 @@ class MemoryDB:
             requeue_cur = await conn.execute(
                 "UPDATE event_deliveries "
                 "SET status='received', claimed_at=NULL, finished_at=NULL, "
+                "    claim_expires=NULL, worker_id=NULL, worker_pid=NULL, "
                 "    reenqueue_count = reenqueue_count + 1, "
                 "    error='re-enqueued: stale-sweep recovered orphan (attempt ' "
                 "          || (reenqueue_count + 1) || ')' "
@@ -4704,6 +4706,7 @@ class MemoryDB:
                 retry_cur = await conn.execute(
                     "UPDATE event_deliveries "
                     "SET status='received', claimed_at=NULL, finished_at=NULL, "
+                    "    claim_expires=NULL, worker_id=NULL, worker_pid=NULL, "
                     "    reenqueue_count = reenqueue_count + 1, "
                     "    error='re-enqueued: no model capacity (attempt ' "
                     "          || (reenqueue_count + 1) || ')' "

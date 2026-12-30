@@ -805,4 +805,9 @@ async def _dispatch_prompt(*, agent, db, event, payload, delivery_id, source, on
         "session_id": result.session_id,
         "output": _retained_output(result.text or "", agent),
         **({"error": failure_detail[:2000]} if failed else {}),
+        # A host states that the failed turn changed nothing a second turn
+        # could repeat. Only then may the execution service run it again.
+        **({"safe_to_rerun": True}
+           if failed and kind == "transient"
+           and getattr(result, "safe_to_rerun", False) is True else {}),
     }
