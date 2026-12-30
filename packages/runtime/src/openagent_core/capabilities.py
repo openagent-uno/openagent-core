@@ -1,6 +1,7 @@
 """One catalog and dispatcher for functions, MCPs and connected applications."""
 from __future__ import annotations
 from collections import OrderedDict
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace, asdict, is_dataclass
 from typing import Any, Awaitable, Callable, Mapping, Protocol
@@ -25,6 +26,24 @@ class TransientToolTransportError(ConnectionError):
 # Only trusted wait steps, goal checks and monitors enter this scope. Empty effects by itself
 # is not a read-only assertion (many remote catalogs omit effect metadata).
 _repeatable_read_probe = ContextVar("openagent_repeatable_read_probe", default=False)
+
+
+_procedure_reads = ContextVar("openagent_procedure_reads", default=None)
+
+
+@contextmanager
+def procedure_reads(pairs):
+    """During conditional work, only explicitly attested read tools can run."""
+    if pairs is None:
+        yield
+        return
+    inherited = _procedure_reads.get()
+    allowed = frozenset(pairs)
+    token = _procedure_reads.set(allowed if inherited is None else allowed & inherited)
+    try:
+        yield
+    finally:
+        _procedure_reads.reset(token)
 
 
 async def run_read_probe(callback, argument):
@@ -830,6 +849,10 @@ class CapabilityCatalog:
             raise NetworkEgressDenied("The host's network policy excludes this capability's egress")
         if not self._available(registration, context):
             raise CapabilityUnavailable("The exact capability instance is unavailable")
+        allowed_reads = _procedure_reads.get()
+        if allowed_reads is not None and (definition.effects or
+                (registration.source_id, definition.name) not in allowed_reads):
+            raise PermissionError("This procedure allows only attested reads")
         if _repeatable_read_probe.get() and definition.effects:
             raise PermissionError("A wait probe cannot invoke a tool declaring effects")
         resource = ResourceRef("tool", context.tenant_id, registration.source_id + "/" + definition.name)

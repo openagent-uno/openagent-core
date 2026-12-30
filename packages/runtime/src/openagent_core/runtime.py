@@ -9,6 +9,7 @@ from typing import Any, Literal, Protocol
 import asyncio
 import copy
 import inspect
+import logging
 
 from .capabilities import CapabilityCatalog
 from .code_execution import CodeExecutor
@@ -345,6 +346,7 @@ class Runtime:
         self._close_waiters = 0
         self._started_modules: list[RuntimeModule] = []
         self._tasks: dict[str, asyncio.Task] = {}
+        self._success_observers: dict[str, tuple[Any, asyncio.Event]] = {}
         self._spawns: dict[str, set[asyncio.Task]] = {}
         self._child_slots: dict[int, asyncio.Semaphore] = {}
         self._child_chain_slots: dict[tuple[str, int], tuple[asyncio.Semaphore, int]] = {}
@@ -1056,6 +1058,20 @@ class Runtime:
             target_id = accepted.request.steer_run_id
         return tuple(reversed(previous))
 
+    def _after_success(self, callback) -> None:
+        """One local, best-effort observer of the committed result. Never replay a run for it."""
+        run_id = current_run_id()
+        if current_runtime() is not self or not run_id or run_id in self._success_observers:
+            raise RuntimeError("Expected one observer for the executing run")
+        self._success_observers[run_id] = (callback, asyncio.Event())
+
+    async def _settled(self, record, context):
+        observer = self._success_observers.get(record.run_id)
+        if observer and self._tasks.get(record.run_id) is not asyncio.current_task():
+            await observer[1].wait()
+            return await self.get_run(record.run_id, context)
+        return record
+
     async def _execute(self, request: RunRequest, context: ExecutionContext, executor: AgentExecutor,
                        graph: _ActiveGraph, capability_revision: int) -> None:
         from .operations import OperationPending
@@ -1119,8 +1135,20 @@ class Runtime:
                         await self._authorize(context,'run.publish',request.session_id,context.tenant_id)
                         # Cancellation is an intention until execution ends.
                         record=await self.services.store.get(request.run_id)
-                        await self.services.store.transition(request.run_id,'cancelled' if record.cancel_requested else 'success',
+                        committed = await self.services.store.transition(request.run_id,'cancelled' if record.cancel_requested else 'success',
                                                              output=None if record.cancel_requested else result)
+                # The terminal transition, including any late cancellation, is
+                # authoritative. Observer failures must never rewrite that status.
+                observer = self._success_observers.get(request.run_id)
+                if observer and committed.status == "success" and not committed.cancel_requested:
+                    try:
+                        async with asyncio.timeout(3):
+                            await observer[0]()
+                    except asyncio.CancelledError:
+                        # The result is durable. Shutdown cannot cancel it retroactively.
+                        return
+                    except Exception as exc:  # noqa: BLE001 - post-commit observation only
+                        logging.getLogger(__name__).debug("Result observation skipped (%s)", type(exc).__name__)
         except OperationPending as pending:
             await self._finish_owned_run(request.run_id,'timed_out',
                                                   output={'reason':'operation_pending','retry_allowed':True,
@@ -1153,6 +1181,9 @@ class Runtime:
                     error_output=None
             await self._finish_owned_run(request.run_id,'failed',output=error_output)
         finally:
+            observer = self._success_observers.pop(request.run_id, None)
+            if observer:
+                observer[1].set()
             self._tasks.pop(request.run_id,None)
             self._run_graphs.pop(request.run_id,None)
             self._run_capability_revisions.pop(request.run_id,None)
@@ -1365,7 +1396,7 @@ class Runtime:
                     changed.clear()
                     record = await self.get_run(run_id, context)
                     if record.terminal:
-                        return record
+                        return await self._settled(record, context)
                     try:
                         async with asyncio.timeout(5):
                             await changed.wait()
@@ -1374,7 +1405,7 @@ class Runtime:
         while True:
             record = await self.get_run(run_id, context)
             if record.terminal:
-                return record
+                return await self._settled(record, context)
             task = self._tasks.get(run_id)
             if task is not None and not task.done():
                 await asyncio.shield(task)

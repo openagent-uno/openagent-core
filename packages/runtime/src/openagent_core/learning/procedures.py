@@ -10,16 +10,20 @@ from dataclasses import dataclass
 from ..runtime import guard_current_publication
 from ..tool_scope import current_tool_allowlist
 from .preferences import preference_resource
+from .procedure_feedback import demonstrated_plan, finish, validate_source
 from .procedure_signals import (
-    TOPICS,
     Procedure,
+    ambiguous_variant,
     amend,
+    base_task,
+    before_output,
     eligible,
     normalize,
     parse,
     topic,
+    variant_edit,
 )
-from .procedure_store import ProcedureStore
+from .procedure_store import ProcedureStore, procedure_scope
 
 log = logging.getLogger(__name__)
 _APPROVE = re.compile(
@@ -27,18 +31,6 @@ _APPROVE = re.compile(
     r"(?:fai sempre così|usa sempre questa procedura|segui sempre questi passaggi|"
     r"always do it this way|always use this procedure|keep these steps)"
 )
-_ALL = {
-    "mostra le mie procedure": ("show", True),
-    "show my procedures": ("show", False),
-    "dimentica le mie procedure": ("forget", True),
-    "forget my procedures": ("forget", False),
-}
-_COMMANDS = {
-    "dimentica la procedura": ("forget", True),
-    "forget the procedure": ("forget", False),
-    "annulla la procedura": ("undo", True),
-    "undo the procedure": ("undo", False),
-}
 _READ_STEPS = frozenset(
     {
         "search",
@@ -51,10 +43,25 @@ _READ_STEPS = frozenset(
         "changes",
         "baseline",
         "history",
+        "payments",
         "status",
         "deduplicate",
     }
 )
+
+
+def permitted_reads(agent, defaults):
+    # A conditional draft never needs a sending tool. Other plans (e.g.
+    # fixing and testing code) retain the host's normal tool permissions.
+    if (
+        defaults
+        and defaults[1]
+        and defaults[1].conditional
+        and ("draft" in defaults[1].steps or "unanswered" in defaults[1].steps)
+    ):
+        tools = getattr(getattr(agent, "extensions", None), "procedure_tools", None)
+        return {key for key, step in (tools or {}).items() if step in _READ_STEPS}
+    return None
 
 
 @dataclass
@@ -64,49 +71,13 @@ class Turn:
     revision: str = ""
     example: Procedure | None = None
 
-
-def control(command):
-    """Treat malformed management requests as controls too. Never delegate them to the model."""
-    if command in _ALL:
-        return (*_ALL[command], None)
-    for prefix, (action, italian) in _COMMANDS.items():
-        if command == prefix or command.startswith(prefix + " "):
-            key = re.sub(
-                r"^(?:per (?:i |le |gli |il )?|for (?:the )?)",
-                "",
-                command[len(prefix) :].strip(),
-            )
-            task = next(
-                (
-                    name
-                    for name, pattern in TOPICS.items()
-                    if name == key or re.fullmatch(pattern, key)
-                ),
-                "",
-            )
-            return action, italian, task
-    return None
-
-
-async def manage(db, ctx, command, authorize, check):
-    action, it, task = command
-    if task == "" or current_tool_allowlist() is not None:
-        return "Procedura non disponibile." if it else "Procedure unavailable."
-    store = ProcedureStore(db)
-    if action == "forget":
-        await authorize("memory.write")
-        await store.forget(ctx, task)
-        return "Procedure cancellate." if it else "Procedures cleared."
-    await check()
-    guard_current_publication(check)
-    rows = await store.read(ctx, task)
-    if not rows:
-        return "Nessuna procedura salvata." if it else "No saved procedures."
-    if action == "undo":
-        await authorize("memory.write")
-        await store.undo(ctx, task, expected=rows[task].revision)
-        return "Ultima modifica annullata." if it else "Last change undone."
-    return "\n\n".join(f"{key}\n{row.current.render(it)}" for key, row in rows.items())
+    exact: str = ""
+    used: Procedure | None = None
+    explicit: bool = False
+    extracted: bool = False
+    scope: str = ""
+    anchor: str = ""
+    history: tuple[str, ...] = ()
 
 
 async def observe_procedure(agent, runtime, context, event_id, procedure: Procedure):
@@ -202,16 +173,20 @@ async def prepare_procedure(
         return None, False
     store = ProcedureStore(agent.memory_db)
     extensions = getattr(agent, "extensions", None)
+    turn.scope = procedure_scope(ctx)
     parsed = None if question else parse(text)
     task = parsed[0].task if parsed else topic(text)
     approval = not question and bool(_APPROVE.fullmatch(text))
+    variant = variant_edit(text, prior.task) if prior else None
     followup = (
         not question
         and prior
         and prior.task
+        and prior.scope == turn.scope
         and not parsed
         and (
             approval
+            or variant
             or text.startswith(
                 (
                     "no,",
@@ -228,15 +203,42 @@ async def prepare_procedure(
             )
         )
     )
-    derived = False
     if followup:
-        task = prior.task
+        task = variant[0] if variant else prior.task
     if not task:
+        if ambiguous_variant(text):
+            return (
+                "Quale variante della procedura vuoi usare?"
+                if re.search(r"\b(?:prepara|il|per|vendite)\b", text)
+                else "Which procedure variant should I use?"
+            ), True
+        if (
+            prior
+            and prior.scope == turn.scope
+            and prior.anchor
+            and not question
+            and not approval
+            and len(prior.history) < 8
+        ):
+            turn.anchor = prior.anchor
+            turn.history = prior.history + (turn.run_id,)
         return None, False
-    row = (await store.read(ctx, task)).get(task)
-    head = row.revision if row else ""
+    turn.task = task
+    if not question and not approval:
+        turn.anchor = task
+        turn.history = (turn.run_id,)
+    exact = (await store.read(ctx, task)).get(task)
+    row = exact
+    if not exact and task != base_task(task):
+        row = (await store.read(ctx, base_task(task))).get(base_task(task))
+    turn.exact = exact.revision if exact else ""
+    turn.revision = row.revision if row else ""
+    derived = False
+    parent = None
     if followup:
-        if head != prior.revision:
+        if turn.revision != prior.revision or (
+            row and row.state in {"paused", "suspended"}
+        ):
             return None, True
         await authorize("memory.write")
         record = await runtime.get_run(prior.run_id, ctx)
@@ -247,29 +249,39 @@ async def prepare_procedure(
         ):
             return None, True
         if approval:
-            proposal = prior.example
-            bindings = getattr(extensions, "procedure_tools", None)
-            if proposal is None and bindings:
-                page = await runtime.events_page(prior.run_id, 0, ctx, limit=256)
-                if not page.has_more:
-                    proposal = demonstrated(task, page.events, bindings)
+            proposal = prior.example or await demonstrated_plan(
+                agent, runtime, ctx, prior.run_id, task
+            )
             if not proposal:
                 return None, False
+            if row and proposal.steps == row.current.steps:
+                await validate_source(agent, ctx, row)
+                derived = bool(exact)
+                parent = None if exact else row.revision
             parsed = (proposal, True)
         else:
             parsed = parse(text, task)
             if not parsed and (prior.example or row):
-                revised = amend(text, prior.example or row.current)
+                if variant and not row:
+                    return None, True
+                base = (
+                    Procedure(task, row.current.steps)
+                    if variant
+                    else prior.example or Procedure(task, row.current.steps)
+                )
+                revised = (
+                    before_output(base, variant[1]) if variant else amend(text, base)
+                )
                 if revised:
                     parsed = (revised, True)
-                    derived = prior.example is None
+                    if row and base.steps == row.current.steps:
+                        await validate_source(agent, ctx, row)
+                        derived = bool(exact)
+                        parent = None if exact else row.revision
             if not parsed:
-                # The user may be correcting an unrelated scalar preference.
                 return None, bool(
                     re.search(r"\b(?:prima|poi|first|then|before|after|dopo)\b", text)
                 )
-    turn.task = task
-    turn.revision = head
     extractor = getattr(extensions, "procedure_extractor", None)
     if not parsed and extractor and not approval and not question:
         try:
@@ -277,34 +289,93 @@ async def prepare_procedure(
             plan = await asyncio.wait_for(extractor(ctx, request.input), timeout=2)
             if type(plan) is Procedure and plan.task == task:
                 parsed = (plan, False)
-        except Exception as exc:  # noqa: BLE001 - optional recognizer, retain read-only recall
+                turn.extracted = True
+        except Exception as exc:  # noqa: BLE001 - optional extractor, retain read-only recall
             log.warning("Procedure extraction unavailable (%s)", type(exc).__name__)
     if parsed:
         plan, explicit = parsed
         await check()
         await authorize("memory.write")
-        await store.observe(
-            ctx,
-            "turn:" + request.run_id,
-            plan,
-            explicit=explicit,
-            expected=head,
-            derived=derived,
-        )
         turn.example = plan
-        row = (await store.read(ctx, task)).get(task)
-        turn.revision = row.revision if row else ""
-        if not row or row.current != plan:
-            return None, True
+        turn.explicit = explicit
+        if explicit:
+            await store.observe(
+                ctx,
+                "turn:" + request.run_id,
+                plan,
+                explicit=True,
+                expected=turn.exact,
+                derived=derived,
+                parent=parent,
+                origin="correction" if followup and not approval else "instruction",
+            )
+            row = (await store.read(ctx, task)).get(task)
+            turn.revision = turn.exact = row.revision if row else ""
     elif approval or re.search(r"\b(?:prima|poi|invece|first|then|instead)\b", text):
-        # Do not silently downgrade an incomplete sequence into isolated defaults.
         return None, not approval
-    if not row:
-        return None, False
     if not parsed and re.search(
         r"\b(?:quando|when|solo|only|anziché|rather than)\b", text
     ):
         return None, False
-    await check()
-    guard_current_publication(check)
-    return row.current, bool(parsed)
+    if row and row.state in {"paused", "suspended"}:
+        return None, True
+    if row and (not parsed or row.current == turn.example):
+
+        async def live():
+            await check()
+            await validate_source(agent, ctx, row)
+
+        await live()
+        guard_current_publication(live)
+        turn.used = row.current
+        resolver = getattr(extensions, "procedure_facts", None)
+        if resolver and row.current.conditional:
+            try:
+                facts = await asyncio.wait_for(resolver(ctx, task), timeout=2)
+                _, stop = row.current.decide(facts)
+            except Exception:  # noqa: BLE001 - unavailable evidence never authorizes action
+                stop = "unknown"
+            # A final confirmation is a boundary after preparing a draft.
+            # Do not suppress the draft itself. Dispatch is still read-only.
+            awaiting_draft = (
+                "draft" in row.current.steps
+                and row.current.steps[-1] == "confirm"
+                and stop in {"approved", "unknown:approved"}
+            )
+            if stop and not awaiting_draft:
+                return _stop(stop, text), True
+    if (
+        turn.used or turn.example or getattr(extensions, "procedure_tools", None)
+    ) and not question:
+        runtime._after_success(
+            lambda: finish(agent, runtime, ctx, turn, check, authorize)
+        )
+    return turn.used, bool(parsed)
+
+
+def _stop(reason, text):
+    it = bool(
+        re.search(
+            r"\b(?:il|lo|la|per|i|prepara|controlla|verifica|gestisci|leggi|prima|ticket di)\b",
+            text,
+        )
+    )
+    messages = {
+        "answered": (
+            "A reply already exists. Stopped before drafting.",
+            "Esiste già una risposta. Mi fermo prima della bozza.",
+        ),
+        "missing": ("Please provide the missing data.", "Mi servono i dati mancanti."),
+        "approved": (
+            "Please confirm before proceeding.",
+            "Attendo la conferma prima di proseguire.",
+        ),
+        "tests_passed": ("Tests failed. Stopped.", "I test sono falliti. Mi fermo."),
+    }
+    return messages.get(
+        reason,
+        (
+            "Could not verify the required condition. Stopped.",
+            "Non posso verificare la condizione richiesta. Mi fermo.",
+        ),
+    )[it]

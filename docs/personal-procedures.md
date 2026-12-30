@@ -29,10 +29,15 @@ A separate example uses a checklist with a condition on its inputs.
 
 An explicit standing instruction or correction applies immediately.
 A regular request such as `Prepare a report: collect data, verify the sources,
-then make a table` needs two matching requests with independent run IDs.
-A second example in a different order replaces the candidate. A matching
-explicit confirmation in the same conversation can also promote the first
-example. The built-in recognizer uses no extra inference.
+then make a table` can produce a private draft after a successful turn.
+Repeating a request, or having the model say it worked, never establishes
+that a method has been verified. Automatic adoption needs two independent,
+matching verified results. An explicit confirmation after a successful
+example in the same conversation can establish the user's preference
+immediately. The built-in recognizer uses no extra inference.
+
+See [context, conditions and feedback](procedure-lifecycle.md) for the V2
+management API and its integration with the runtime.
 
 A successful turn can be followed by a correction in the same conversation.
 For example, after a report ending with a table, `No, verifica i totali prima
@@ -73,10 +78,13 @@ Ambiguous topics do not select a saved checklist. Classification is heuristic.
 Individual one-off instructions always take precedence over stored guidance.
 
 Core stores closed task and step identifiers, opaque revisions, hashed
-event references and source session links. A slot retains at most one
-candidate, one active revision and one predecessor. Amending a checklist
+event references and source session links. Each task and variant retains at most one
+verified candidate, one review draft, one rejected plan, one active revision
+and one predecessor. A rejected plan suppresses automatic re-proposal of
+the same steps. Amending a checklist
 preserves the source links, up to 32 conversations. Restating the full
-sequence starts a fresh lineage. The learning tables contain no tool names,
+sequence starts a fresh lineage. A guide retains an opaque handle and a content digest for live access checks.
+The learning tables contain no tool names,
 arguments, result bodies, model completions, pasted prompts or free-form
 user instructions. Ordinary run history follows the host's retention policy.
 Reusable free-form instructions for other people go through the separate
@@ -88,7 +96,8 @@ Use the [personal learning policy](personal-learning.md#host-contract)
 for the authenticated `personal_defaults` resource. Core requires read and
 publish grants for reuse, checks them again at publication, and requires
 write for a change. The scope includes identity authority, tenant, user,
-agent and catalog partition. Group, delegated, restricted-tool, child and
+agent and catalog partition. Hosts can also supply an authenticated
+procedure context to isolate project or customer workflows. Group, delegated, restricted-tool, child and
 deferred work cannot consume private procedures. Use
 `agent.config["personal_learning"] = False` for proposal-only deployments.
 
@@ -110,8 +119,9 @@ recognized task. Core reauthorizes run history and replay. It requires a
 complete event page of at most 256 entries, at most 32 sequential calls,
 matching invocation and completion bindings, empty declared effects and
 affirmative structured success. Repeated adjacent reads collapse into
-one step. Missing receipts, overlapping calls, unknown bindings and errors
-discard the demonstration. Never bind a tool based on its name alone.
+one step. Two independent executions of the same attested read sequence
+can also establish a method. Missing receipts, overlapping calls, unknown
+bindings and errors discard the demonstration. Never bind a tool based on its name alone.
 The host must attest that its source performs only safe reads and that
 the result contract reflects actual success. No tools are replayed.
 
@@ -145,4 +155,5 @@ edit a restored procedure.
 
 ## Verification
 
-See the [installed package and migration checks](qualification/personal-procedures.md).
+See [V2 qualification](qualification/procedure-lifecycle.md) and the
+[initial package and migration checks](qualification/personal-procedures.md).

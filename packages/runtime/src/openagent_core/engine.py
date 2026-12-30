@@ -124,7 +124,9 @@ class AgentExecutor:
         defaults = await prepare(self.agent, request, context, runtime, self._recent_answers)
         if isinstance(defaults, str):
             return defaults
-        with bind(context, request.run_id, defaults):
+        from .capabilities import procedure_reads
+        from .learning.procedures import permitted_reads
+        with bind(context, request.run_id, defaults), procedure_reads(permitted_reads(self.agent, defaults)):
             return await self._execute_agent(resolved, context, runtime)
 
 

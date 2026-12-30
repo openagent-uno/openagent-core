@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .contracts import ExecutionContext
     from .learning.preferences import Observation
     from .learning.procedure_signals import Procedure
+    from .learning.procedure_feedback import ProcedureOutcome
     from .session_goal import CheckResult, SessionGoal
     from .task_monitor import TaskMonitor
 
@@ -26,3 +27,8 @@ class EngineExtensions:
     task_monitors: Mapping[str, TaskMonitor] | None = None
     procedure_tools: Mapping[tuple[str, str], str] | None = None
     procedure_extractor: Callable[[ExecutionContext, str], Awaitable[Procedure | None]] | None = None
+    # Only independently attested method results count as evidence.
+    procedure_outcome: Callable[[ExecutionContext, str, Procedure], Awaitable[ProcedureOutcome | None]] | None = None
+    procedure_facts: Callable[[ExecutionContext, str], Awaitable[Mapping[str, bool]]] | None = None
+    # Resolve an opaque handle only under a live read grant. Return None if revoked.
+    procedure_document: Callable[[ExecutionContext, str], Awaitable[str | None]] | None = None

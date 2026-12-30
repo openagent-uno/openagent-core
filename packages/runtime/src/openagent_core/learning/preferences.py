@@ -306,8 +306,8 @@ async def prepare(agent, request, context, runtime, recent):
         await authorize("memory.read")
         await authorize("memory.publish")
 
-    from .procedures import control as procedure_control
-    from .procedures import manage, prepare_procedure
+    from .procedure_controls import control as procedure_control, manage
+    from .procedures import prepare_procedure
 
     control = None
     management = None
@@ -317,8 +317,9 @@ async def prepare(agent, request, context, runtime, recent):
         control = _CONTROLS.get(command) if not request.attachments else None
         management = procedure_control(command) if not request.attachments else None
         if management:
+            prior, _ = recent.advance(context, request)
             recent.clear(context)
-            return await manage(db, context, management, authorize, check)
+            return await manage(agent, context, management, authorize, check, runtime, prior)
         if control:
             action, language = control
             italian = language == "it"
@@ -358,6 +359,8 @@ async def prepare(agent, request, context, runtime, recent):
             procedure, procedure_only = await prepare_procedure(
                 agent, request, context, runtime, prior, turn, authorize, check
             )
+            if isinstance(procedure, str):
+                return procedure
         except Exception as exc:  # noqa: BLE001 - optional procedure learning
             procedure_only = True
             if not isinstance(exc, (PermissionError, LookupError)):

@@ -234,6 +234,21 @@ BEGIN
     DELETE FROM personal_procedure_sources WHERE revision=OLD.revision;
 END;
 
+-- Additional metadata for private procedures. Old heads stay readable, but
+-- old implicit candidates have no proof and cannot count towards promotion.
+CREATE TABLE IF NOT EXISTS personal_procedure_details (
+    revision TEXT PRIMARY KEY, origin TEXT NOT NULL, state TEXT NOT NULL,
+    created INTEGER NOT NULL, document TEXT, fingerprint TEXT, base TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS personal_procedure_results (
+    revision TEXT NOT NULL, event TEXT NOT NULL, session_id TEXT NOT NULL,
+    outcome TEXT NOT NULL, observed INTEGER NOT NULL, PRIMARY KEY(revision,event));
+CREATE INDEX IF NOT EXISTS idx_procedure_results_session ON personal_procedure_results(session_id);
+CREATE TRIGGER IF NOT EXISTS purge_procedure_details AFTER DELETE ON personal_procedures
+BEGIN
+    DELETE FROM personal_procedure_results WHERE revision=OLD.revision;
+    DELETE FROM personal_procedure_details WHERE revision=OLD.revision;
+END;
+
 -- Observation and successful completion are one commit. A cancellation or a
 -- failed child leaves the previous observation available on the next firing.
 CREATE TABLE IF NOT EXISTS task_observations (
@@ -7267,6 +7282,7 @@ class MemoryDB:
         "vault_save_reminders",
         "learned_defaults",
         "personal_procedure_sources",
+        "personal_procedure_results",
         "session_goals",
     )
 

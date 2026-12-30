@@ -22,6 +22,7 @@ from openagent_core.learning.preferences import (
     PreferenceStore,
     permits_preference_access,
 )
+from openagent_core.learning.procedure_feedback import ProcedureOutcome, record_outcome
 from openagent_core.learning.procedure_signals import Procedure, amend, parse
 from openagent_core.learning.procedure_store import ProcedureStore
 from openagent_core.learning.procedures import demonstrated, observe_procedure
@@ -34,6 +35,10 @@ REPORT = Procedure("reports", ("collect", "verify", "table"))
 TEACH = "Per i report, prima raccogli i dati, poi verifica le fonti e infine prepara una tabella"
 USE = "Prepara il report"
 MARKER = "Private procedure for this task only"
+
+
+async def verified(ctx, run_id, plan):
+    return ProcedureOutcome("independent-" + run_id, "verified")
 
 
 def direct(session="one", user="owner", tenant="tenant"):
@@ -286,12 +291,19 @@ class Model(BaseModel):
         self.seen = {}
         self.tools = ()
         self.revoke = None
+        self.fail = False
+        self.started = None
 
     async def generate(self, *args, **kwargs):
         raise AssertionError("Unexpected additional inference")
 
     async def stream(self, messages, system=None, session_id=None, **kwargs):
         self.seen[session_id] = system
+        if self.fail:
+            raise RuntimeError("Simulated inference failure")
+        if self.started:
+            self.started.set()
+            await asyncio.Event().wait()
         if self.tools:
             catalog = current_runtime().capabilities
             ctx = current_execution_context()
@@ -347,8 +359,8 @@ async def chat(tmp_path, memory):
     runtime.capabilities.register("records", source, source, target_label="Fixture")
     await runtime.start()
 
-    async def turn(sid, text, user="owner", *, failed=False):
-        ctx = direct(sid, user)
+    async def turn(sid, text, user="owner", *, failed=False, scopes=()):
+        ctx = replace(direct(sid, user), scopes=scopes)
         rid = uuid4().hex
         model.seen.pop(sid, None)
         await runtime.submit(RunRequest(rid, sid, rid, text), ctx)
@@ -402,6 +414,12 @@ async def test_repeated_requests_and_explicit_followup(chat):
     assert MARKER not in await chat.turn("one", request)
     assert MARKER not in await chat.turn("two", USE)
     await chat.turn("three", request)
+    assert MARKER not in await chat.turn("unverified", USE)
+    assert (await chat.store.read(direct(), drafts=True))["reports"].current == REPORT
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_outcome=verified)
+    await chat.turn("proof-one", request)
+    assert MARKER not in await chat.turn("still-unverified", USE)
+    await chat.turn("proof-two", request)
     assert REPORT.render() in await chat.turn("four", USE)
     await chat.turn("four", "No, prima verifica i totali, poi evidenzia le differenze")
     assert "1. Recalculate and check the totals" in await chat.turn("five", USE)
@@ -458,6 +476,10 @@ async def test_host_verified_observations_and_typed_extractor(chat):
     request = "Analyze the invoices according to standard practice"
     await chat.turn("three", request)
     await chat.turn("four", request)
+    assert MARKER not in await chat.turn("unverified", "Check invoices")
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_outcome=verified)
+    await chat.turn("proof-one", request)
+    await chat.turn("proof-two", request)
     assert "3. Recalculate and check the totals" in await chat.turn(
         "five", "Check invoices"
     )
@@ -597,3 +619,477 @@ def test_common_instruction_and_reordering():
     assert amend(
         "Aggiungi il controllo dei totali prima della tabella", REPORT
     ).steps == ("collect", "verify", "totals", "table")
+
+
+SALES = "Prepara il report vendite"
+SUPPORT = "Per i ticket controlla lo storico, verifica se ho già risposto, poi prepara una bozza"
+INFER = "Prepara un report: raccogli i dati e controlla i totali"
+ASK = "Controlla il ticket"
+
+
+@pytest.mark.asyncio
+async def test_sales_correction_keeps_marketing_and_general_and_purges_derived(
+    chat, memory
+):
+    await chat.turn("base", TEACH)
+    assert REPORT.render() in await chat.turn("sales", SALES)
+    await chat.turn("sales", "No, controlla i totali prima di preparare la tabella")
+    assert "3. Recalculate and check the totals" in await chat.turn(
+        "new", "Prepare a sales report"
+    )
+    assert REPORT.render() in await chat.turn("other", "Prepara il report di marketing")
+    assert REPORT.render() in await chat.turn("general", USE)
+    assert MARKER not in await chat.turn(
+        "conflict", "Prepara un report vendite e marketing"
+    )
+    assert MARKER not in await chat.turn(
+        "temp", "Stavolta prepara il report vendite senza tabella"
+    )
+    await memory.close()
+    await memory.connect()
+    assert "3. Recalculate and check the totals" in await chat.turn("restart", SALES)
+    await memory.purge_session("base")
+    assert not await chat.store.read(direct())
+
+
+@pytest.mark.asyncio
+async def test_variant_management_and_partition(chat):
+    await chat.turn("base", TEACH)
+    specific = (
+        "Per i report vendite prima controlla i totali e poi evidenzia le differenze"
+    )
+    await chat.turn("sales", specific)
+    assert "Highlight the differences" in await chat.turn("s", SALES)
+    await chat.turn("s", "Sospendi la procedura per i report vendite")
+    assert MARKER not in await chat.turn("x", SALES)
+    assert REPORT.render() in await chat.turn("m", "Prepare a marketing report")
+    await chat.turn("s", "Resume the procedure for sales reports")
+    assert "Highlight the differences" in await chat.turn("r", SALES)
+    await chat.turn("s", "Annulla la procedura per i report vendite")
+    assert REPORT.render() in await chat.turn("s", SALES)
+    a = ("openagent.procedure-context:a",)
+    b = ("openagent.procedure-context:b",)
+    await chat.turn("a", specific, scopes=a)
+    assert MARKER not in await chat.turn("b", SALES, scopes=b)
+    assert MARKER not in await chat.turn("invalid", SALES, scopes=a + b)
+    assert "Highlight the differences" in await chat.turn("a1", SALES, scopes=a)
+    await chat.turn("b", "Dimentica le mie procedure", scopes=b)
+    assert "Highlight the differences" in await chat.turn("a2", SALES, scopes=a)
+    assert REPORT.render() in await chat.turn("default", SALES)
+
+
+@pytest.mark.asyncio
+async def test_failures_cancelled_and_revoked_do_not_count_even_with_verifier(chat):
+    calls = []
+
+    async def verify(ctx, run_id, plan):
+        calls.append(run_id)
+        return ProcedureOutcome(run_id, "verified")
+
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_outcome=verify)
+    chat.model.fail = True
+    for i in ("e1", "e2"):
+        await chat.turn(i, INFER, failed=True)
+    chat.model.fail = False
+    chat.model.started = asyncio.Event()
+    ctx = direct("cancel")
+    await chat.runtime.submit(RunRequest("cancel", "cancel", "cancel", INFER), ctx)
+    await asyncio.wait_for(chat.model.started.wait(), 5)
+    await chat.runtime.cancel("cancel", ctx)
+    assert (await chat.runtime.wait("cancel", ctx)).status == "cancelled"
+    chat.model.started = None
+    assert calls == []
+    assert not await chat.store.read(direct(), drafts=True)
+    assert MARKER not in await chat.turn("after", USE)
+    chat.policy.denied = "memory.write"
+    await chat.turn("readonly", INFER)
+    chat.policy.denied = None
+    await chat.turn("valid", INFER)
+    assert len(calls) == 1 and not await chat.store.read(direct())
+
+
+@pytest.mark.asyncio
+async def test_tool_evidence_automatic_and_conversation_draft(chat):
+    chat.model.tools = ("lookup", "details")
+    await chat.turn("first", "Check invoices")
+    chat.model.tools = ()
+    message = await chat.turn("first", "Impara da questa conversazione")
+    draft = (await chat.store.read(direct(), drafts=True))["invoices"]
+    assert draft.revision in message and "private-result" not in message
+    assert not await chat.store.read(direct())
+    await chat.turn("discard", "Rifiuta procedura " + draft.revision)
+    assert not await chat.store.read(direct(), drafts=True)
+    chat.model.tools = ("lookup", "details")
+    await chat.turn("second", "Check invoices")
+    await chat.turn("third", "Check invoices")
+    assert not await chat.store.read(direct())
+    await chat.turn("reset", "Forget my procedures")
+    await chat.turn("proof1", "Check invoices")
+    await chat.turn("proof2", "Check invoices")
+    chat.model.tools = ()
+    saved = (await chat.store.read(direct()))["invoices"]
+    assert saved.origin == "verified"
+    assert saved.current.render() in await chat.turn("next", "Check invoices")
+
+
+@pytest.mark.asyncio
+async def test_conditions_cover_three_paths_and_untrusted_tools(chat):
+    facts = {"answered": False}
+
+    async def resolve(ctx, task):
+        return facts
+
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_facts=resolve)
+    await chat.turn("teach", SUPPORT)
+    assert "Only otherwise continue" in await chat.turn("draft", ASK)
+    facts["answered"] = True
+    assert "già una risposta" in await chat.turn("done", ASK)
+    facts.clear()
+    assert "verificare" in await chat.turn("uncertain", ASK)
+    assert not {"done", "uncertain"} & chat.model.seen.keys()
+    facts["answered"] = False
+    chat.model.tools = ("lookup",)
+    await chat.turn("trusted", ASK)
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_tools=None)
+    await chat.turn("blocked", ASK, failed=True)
+    chat.model.tools = ()
+    assert MARKER in await chat.turn("healthy", ASK)
+
+
+def test_conditions_do_not_fall_through_missing_or_malformed_facts():
+    plan, explicit = parse(
+        "For tickets read the history, if already answered, stop, otherwise prepare a draft and wait for approval"
+    )
+    assert explicit and plan.steps == ("history", "unanswered", "draft", "confirm")
+    assert plan.decide({}) == (plan.steps[:2], "unknown:answered")
+    assert plan.decide({"answered": 0})[1] == "unknown:answered"
+    assert plan.decide({"answered": True})[1] == "answered"
+    assert plan.decide({"answered": False, "approved": False})[1] == "approved"
+    assert plan.decide({"answered": False, "approved": True})[1] is None
+    assert not parse("Per i ticket prepara una bozza, poi verifica se ho già risposto")
+    assert not parse("Per i ticket verifica se ho già risposto, poi prepara una bozza")
+    assert not parse(
+        "Per i ticket leggi lo storico, se mancano i dati, invia comunque la risposta"
+    )
+
+
+@pytest.mark.asyncio
+async def test_review_document_diff_exact_revocation_refresh_and_erasure(chat, memory):
+    token = "a" * 32
+    source = {token: TEACH}
+
+    async def load(ctx, key):
+        return source.get(key)
+
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_document=load)
+    await chat.turn("old", "For reports collect data and summarize")
+    cmd = "Impara dal documento " + token
+    proposal = await chat.turn("doc", cmd)
+    draft = (await chat.store.read(direct(), drafts=True))["reports"]
+    assert "Prima" in proposal and "Proposta" in proposal and draft.revision in proposal
+    assert draft.revision in await chat.turn("again", cmd)
+    assert REPORT.render() not in await chat.turn("inactive", USE)
+    approve = "Approva procedura " + draft.revision
+    assert "non disponibile" in await chat.turn("other", approve, "other")
+    source[token] = "Changed"
+    assert "non disponibile" in await chat.turn("stale", approve)
+    source[token] = TEACH
+    assert "approvata" in await chat.turn("accept", approve)
+    assert "non disponibile" in await chat.turn("replay", approve)
+    assert REPORT.render() in await chat.turn("ok", USE)
+    source.clear()
+    assert MARKER not in await chat.turn("revoked", USE)
+    assert "Raccogli" not in await chat.turn("hidden", "Mostra le mie procedure")
+    await memory.purge_session("doc")
+    assert not await chat.store.read(direct())
+    async with memory._scheduler_reader() as conn:
+        assert not await conn.execute_fetchall(
+            "SELECT * FROM personal_procedure_details WHERE document IS NOT NULL"
+        )
+        assert not await conn.execute_fetchall(
+            "SELECT * FROM personal_procedure_results WHERE revision NOT IN (SELECT revision FROM personal_procedures)"
+        )
+
+
+@pytest.mark.asyncio
+async def test_result_maintenance_duplicate_receipts_pin_stale_and_suspension(chat):
+    ctx = direct()
+    for event in ("one", "two"):
+        await observe_procedure(chat.agent, chat.runtime, ctx, event, REPORT)
+    row = (await chat.store.read(ctx))["reports"]
+
+    async def result(event, kind="method_error"):
+        await record_outcome(
+            chat.agent,
+            chat.runtime,
+            ctx,
+            "reports",
+            row.revision,
+            ProcedureOutcome(event, kind),
+        )
+
+    await result("a")
+    await result("a")
+    await result("b", "unrelated")
+    await result("c", "unknown")
+    await result("d")
+    info = await chat.store.health(ctx, "reports", expected=row.revision)
+    assert info["method_error"] == 2 and info["unrelated"] == 1 and not info["review"]
+    await result("e")
+    assert MARKER not in await chat.turn("suspended", USE)
+    await chat.turn("back", "Resume the procedure for reports")
+    assert REPORT.render() in await chat.turn("usable", USE)
+    await result("f")
+    await chat.turn("pin", "Pin the procedure for reports")
+    for i in range(40):
+        await result(str(i))
+    info = await chat.store.health(ctx, "reports", expected=row.revision)
+    assert info["method_error"] == 32 and info["review"]
+    assert REPORT.render() in await chat.turn("pinned", USE)
+    await chat.turn("edit", "For reports collect data and summarize")
+    await result("stale")
+    new = (await chat.store.read(ctx))["reports"]
+    assert (await chat.store.health(ctx, "reports", expected=new.revision))[
+        "method_error"
+    ] == 0
+    await chat.turn("undo", "Undo the procedure for reports")
+    assert REPORT.render() in await chat.turn("restored", USE)
+
+
+def test_full_support_checklist_from_numbered_guide():
+    plan, explicit = parse("""Per i ticket:
+1. Leggi la conversazione precedente.
+2. Controlla se il cliente ha già ricevuto risposta.
+3. Se ha già ricevuto risposta, fermati.
+4. Se mancano informazioni, richiedile.
+5. Altrimenti prepara una bozza.
+6. Attendi l'approvazione prima di inviarla.""")
+    assert explicit and plan.steps == (
+        "history",
+        "unanswered",
+        "clarify",
+        "draft",
+        "confirm",
+    )
+    assert plan.decide({"answered": False, "missing": True})[1] == "missing"
+    assert (
+        plan.decide({"answered": False, "missing": False, "approved": False})[1]
+        == "approved"
+    )
+
+
+@pytest.mark.asyncio
+async def test_multiple_authorized_turns_review_no_partial_steps_and_no_cross_user(
+    chat,
+):
+    await chat.turn("work", ASK)
+    await chat.turn("work", "Leggi la conversazione")
+    await chat.turn("work", "Controlla lo stato")
+    await chat.turn("work", "Prepara una bozza")
+    text = await chat.turn("work", "Impara da questa conversazione")
+    draft = (await chat.store.read(direct(), drafts=True))["support"]
+    assert draft.revision in text
+    assert draft.current.steps == ("history", "status", "draft")
+    assert not await chat.store.read(direct())
+    await chat.turn("approve", "Approva procedura " + draft.revision)
+    assert draft.current.render() in await chat.turn("check", ASK)
+    await chat.turn("bad", ASK)
+    await chat.turn("bad", "Leggi la conversazione")
+    await chat.turn("bad", "Fai qualcosa di sconosciuto")
+    await chat.turn("bad", "Prepara una bozza")
+    await chat.turn("bad", "Impara da questa conversazione")
+    assert not await chat.store.read(direct(), drafts=True)
+    await chat.turn("denied", INFER)
+    await chat.turn("denied", "Aggiungi le fonti")
+    chat.policy.denied = "run.replay"
+    assert "non disponibile" in await chat.turn(
+        "denied", "Impara da questa conversazione"
+    )
+    assert "denied" not in chat.model.seen
+
+
+@pytest.mark.asyncio
+async def test_public_views_compare_authorize_and_fence_changes(chat, memory):
+    from openagent_core.learning.personal_procedures import PersonalProcedures
+
+    ui = PersonalProcedures(chat.agent, chat.runtime)
+    ctx = direct()
+    await chat.turn("work", TEACH)
+    (original,) = await ui.list(ctx)
+    assert original.procedure == REPORT and original.before is None
+    await chat.turn(
+        "work", "No, prima controlla i totali e poi evidenzia le differenze"
+    )
+    (active,) = await ui.list(ctx)
+    assert active.before == REPORT and active.previous_health["recent_corrections"] == 1
+    assert not await ui.list(direct(user="other"))
+    with pytest.raises(ValueError):
+        await ui.change(ctx, "reports", "forget", expected=original.revision)
+    await chat.turn("proposal", INFER)
+    (draft,) = await ui.list(ctx, proposals=True)
+    assert draft.before == active.procedure and draft.state == "draft"
+    chat.policy.denied = "memory.write"
+    with pytest.raises(PermissionError):
+        await ui.change(ctx, draft.task, "approve", expected=draft.revision)
+    chat.policy.denied = None
+    await ui.change(ctx, draft.task, "approve", expected=draft.revision)
+    (approved,) = await ui.list(ctx)
+    assert approved.procedure == draft.procedure
+    await ui.change(ctx, draft.task, "undo", expected=approved.revision)
+    (restored,) = await ui.list(ctx)
+    assert (
+        restored.procedure == active.procedure and restored.revision != active.revision
+    )
+    chat.policy.denied = "memory.publish"
+    with pytest.raises(PermissionError):
+        await ui.list(ctx)
+    await ui.clear(ctx)
+    chat.policy.denied = None
+    assert not await ui.list(ctx)
+    async with memory._scheduler_reader() as conn:
+        for table in (
+            "personal_procedures",
+            "personal_procedure_sources",
+            "personal_procedure_results",
+            "personal_procedure_details",
+        ):
+            assert not await conn.execute_fetchall(f"SELECT * FROM {table}")
+
+
+@pytest.mark.asyncio
+async def test_outcome_failures_are_isolated_idempotent_and_stale_sources_are_reviewable(
+    chat, memory
+):
+    async def broken(*args):
+        raise RuntimeError("offline")
+
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_outcome=broken)
+    await chat.turn("bad", INFER)
+    assert not await chat.store.read(direct())
+
+    async def same(*args):
+        return ProcedureOutcome("same-work", "verified")
+
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_outcome=same)
+    await chat.turn("try", INFER)
+    await chat.turn("retry", INFER)
+    assert not await chat.store.read(direct())
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_outcome=verified)
+    await chat.turn("other", INFER)
+    row = (await chat.store.read(direct()))["reports"]
+    async with memory._isolated_write() as conn:
+        await conn.execute(
+            "UPDATE personal_procedure_details SET created=1 WHERE revision=?",
+            (row.revision,),
+        )
+    health = await chat.store.health(direct(), "reports", expected=row.revision)
+    assert health["stale"] and health["review"]
+    assert row.current.render() in await chat.turn("old", USE)
+
+
+@pytest.mark.asyncio
+async def test_long_guide_review_uses_only_typed_steps_and_immediate_revocation(
+    chat, memory
+):
+    token = "b" * 32
+    text = "Guide material without operational limits. " * 70
+
+    async def load(ctx, key):
+        return text
+
+    async def extract(ctx, guide):
+        return REPORT if guide == text else None
+
+    chat.agent.extensions = replace(
+        chat.agent.extensions, procedure_document=load, procedure_extractor=extract
+    )
+    await chat.turn("doc", "Learn from document " + token)
+    draft = (await chat.store.read(direct(), drafts=True))["reports"]
+    await chat.turn("approval", "Approve procedure " + draft.revision)
+    assert REPORT.render() in await chat.turn("view", USE)
+    async with memory._scheduler_reader() as conn:
+        for table in ("personal_procedures", "personal_procedure_details"):
+            assert "Guide material" not in repr(
+                [
+                    tuple(r)
+                    for r in await conn.execute_fetchall(f"SELECT * FROM {table}")
+                ]
+            )
+    text = None
+    assert MARKER not in await chat.turn("blocked", USE)
+    await chat.turn("erase", "Forget my procedures")
+    assert not await chat.store.read(direct())
+
+
+@pytest.mark.asyncio
+async def test_specific_followup_keeps_the_general_ticket_checks(chat, memory):
+    await chat.turn("base", SUPPORT)
+    await chat.turn("case", ASK)
+    await chat.turn(
+        "case", "Per i clienti premium controlla anche lo storico dei pagamenti"
+    )
+    result = await chat.turn("qualified", "Controlla il ticket per i clienti premium")
+    assert "3. Review authorized payment history" in result
+    assert "4. Prepare a draft" in result
+    plain = await chat.turn("other", ASK)
+    assert "payment history" not in plain and "3. Prepare a draft" in plain
+    await memory.purge_session("base")
+    assert not await chat.store.read(direct())
+
+
+@pytest.mark.asyncio
+async def test_existing_instruction_needs_review_before_an_external_demonstration_changes_it(
+    chat,
+):
+    await chat.turn("base", TEACH)
+    other = Procedure("reports", ("search", "read"))
+    for event in ("first", "second"):
+        await observe_procedure(chat.agent, chat.runtime, direct(), event, other)
+    assert (await chat.store.read(direct()))["reports"].current == REPORT
+    draft = (await chat.store.read(direct(), drafts=True))["reports"]
+    assert draft.current == other
+    await chat.turn("new", "For reports check totals and summarize")
+    assert "unavailable" in await chat.turn(
+        "stale", "Approve procedure " + draft.revision
+    )
+
+
+@pytest.mark.asyncio
+async def test_review_only_draft_is_available_while_waiting_for_approval(chat):
+    async def resolve(ctx, task):
+        return {"answered": False}
+
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_facts=resolve)
+    await chat.turn("teach", SUPPORT + " e attendi l'approvazione")
+    prompt = await chat.turn("ask", ASK)
+    assert "3. Prepare a draft" in prompt and "4. Stop and ask" in prompt
+
+
+@pytest.mark.asyncio
+async def test_equivalent_receipts_and_successive_edits_keep_guide_grant(chat, memory):
+    handle = "e" * 32
+    source = {handle: TEACH}
+
+    async def read(ctx, ref):
+        return source.get(ref)
+
+    chat.agent.extensions = replace(chat.agent.extensions, procedure_document=read)
+    await chat.turn("origin", "Learn from document " + handle)
+    proposal = (await chat.store.read(direct(), drafts=True))["reports"]
+    await chat.turn("confirm", "Approve procedure " + proposal.revision)
+    for event in ("a", "b"):
+        await observe_procedure(chat.agent, chat.runtime, direct(), event, REPORT)
+    assert (await chat.store.read(direct()))["reports"].document == handle
+    await chat.turn("work", USE)
+    await chat.turn("work", "Aggiungi anche le fonti alla fine")
+    await chat.turn("work", "Aggiungi segnala i limiti")
+    row = (await chat.store.read(direct()))["reports"]
+    assert row.document == handle and row.current.steps == (
+        *REPORT.steps,
+        "sources",
+        "limits",
+    )
+    source.clear()
+    assert MARKER not in await chat.turn("other", USE)
+    await memory.purge_session("origin")
+    assert not await chat.store.read(direct())
