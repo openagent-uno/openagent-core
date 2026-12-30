@@ -297,6 +297,22 @@ class DocumentVault(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.store.read(self.context("a", (self.a.initiator, self.b.initiator)), "topics/color.md")
 
+    async def test_procedure_uses_only_current_revision_in_live_space(self):
+        await self.store.write(self.a, "guide.md", "first", expected_revision=0)
+        ref = await self.store.procedure_reference(self.a, "guide.md")
+        self.assertRegex(ref, "^[a-f0-9]{32}$")
+        self.assertEqual(await self.store.procedure_document(self.a, ref), "first")
+        self.assertIsNone(await self.store.procedure_document(self.b, ref))
+        self.policy.denied = True
+        with self.assertRaises(PermissionError):
+            await self.store.procedure_document(self.a, ref)
+        self.policy.denied = False
+        await self.store.write(self.a, "guide.md", "changed", expected_revision=1)
+        self.assertIsNone(await self.store.procedure_document(self.a, ref))
+        next_ref = await self.store.procedure_reference(self.a, "guide.md")
+        await self.store.forget(self.a, "guide.md", expected_revision=2)
+        self.assertIsNone(await self.store.procedure_document(self.a, next_ref))
+
     async def test_revisions_conflicts_paging_and_forget(self):
         async def write(text, expected):
             return await self.store.write(self.a, "a.md", text, expected_revision=expected)

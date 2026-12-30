@@ -261,6 +261,15 @@ def _get_task_management_tools(
     # ------------------------------------------------------------------
     # Tool: mark_all_complete
     # ------------------------------------------------------------------
+    def return_for_revision(task_id: str, reason: str) -> str:
+        """Return a completed task to its assignee with review feedback. Inspect before repeating any action."""
+        try:
+            task = task_list.return_for_revision(task_id, reason)
+        except ValueError as exc:
+            return str(exc)
+        save_task_list(run_context.session_state, task_list)
+        return f"Returned [{task.id}] to {task.assignee}. Inspect the existing work before revising it."
+
     def mark_all_complete(summary: str) -> str:
         """Signal that the overall goal has been achieved. Call this when all tasks are done.
 
@@ -382,6 +391,9 @@ def _get_task_management_tools(
             yield f"Task [{task_id}] is {task.status.value} and cannot be executed."
             return
 
+        if task.review_feedback and task.assignee != member_id:
+            yield f"Return the review to {task.assignee}."
+            return
         result = _find_member_by_id(team, member_id, run_context=run_context)
         if result is None:
             yield f"Member with ID {member_id} not found. Available members:\n{team.get_members_system_message_content(indent=0, run_context=run_context)}"
@@ -402,7 +414,7 @@ def _get_task_management_tools(
         member_run_response: Optional[Union[TeamRunOutput, RunOutput]] = None
 
         try:
-            member_task_description = task.description or task.title
+            member_task_description = task.instructions()
             member_agent_task, history = _setup_member_for_task(member_agent, member_task_description)
 
             if stream:
@@ -526,6 +538,9 @@ def _get_task_management_tools(
             yield f"Task [{task_id}] is {task.status.value} and cannot be executed."
             return
 
+        if task.review_feedback and task.assignee != member_id:
+            yield f"Return the review to {task.assignee}."
+            return
         result = _find_member_by_id(team, member_id, run_context=run_context)
         if result is None:
             yield f"Member with ID {member_id} not found. Available members:\n{team.get_members_system_message_content(indent=0, run_context=run_context, async_mode=True)}"
@@ -546,7 +561,7 @@ def _get_task_management_tools(
         member_run_response: Optional[Union[TeamRunOutput, RunOutput]] = None
 
         try:
-            member_task_description = task.description or task.title
+            member_task_description = task.instructions()
             member_agent_task, history = _setup_member_for_task(member_agent, member_task_description)
 
             if stream:
@@ -691,7 +706,7 @@ def _get_task_management_tools(
 
         def _run_single_task(task_obj, member_agent):
             """Run a single task in a thread. Returns (task_id, member_run_response, session_state_copy, error)."""
-            member_task_description = task_obj.description or task_obj.title
+            member_task_description = task_obj.instructions()
             member_agent_task, history = _setup_member_for_task(member_agent, member_task_description)
 
             use_agent_logger()
@@ -890,7 +905,7 @@ def _get_task_management_tools(
 
         async def _run_single_task_async(task_obj, member_agent):
             """Run a single task asynchronously."""
-            member_task_description = task_obj.description or task_obj.title
+            member_task_description = task_obj.instructions()
             member_agent_task, history = _setup_member_for_task(member_agent, member_task_description)
 
             use_agent_logger()
@@ -1039,6 +1054,7 @@ def _get_task_management_tools(
         Function.from_callable(create_task, name="create_task"),
         Function.from_callable(update_task_status, name="update_task_status"),
         Function.from_callable(list_tasks, name="list_tasks"),
+        Function.from_callable(return_for_revision, name="return_for_revision"),
         Function.from_callable(add_task_note, name="add_task_note"),
         Function.from_callable(mark_all_complete, name="mark_all_complete"),
     ]

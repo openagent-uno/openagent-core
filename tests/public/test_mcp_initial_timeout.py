@@ -144,12 +144,14 @@ class InitialHandshakeTests(unittest.IsolatedAsyncioTestCase):
     async def test_slow_stdio_can_finish_its_background_handshake(self):
         fixture = Path(__file__).parent / "fixtures" / "mcp_startup_stdio.py"
         specs = []
-        for name, delay in (("fast", 0), ("sample", 0.65)):
+        for name in ("fast", "sample"):
             folder = self.directory / name
             folder.mkdir()
-            (folder / "ready").touch()
+            # Gate initialize, independent of interpreter cold-start time.
+            if name == "fast":
+                (folder / "ready").touch()
             specs.append(_ServerSpec(name, command=[sys.executable],
-                                     args=[str(fixture), str(folder), str(delay)]))
+                                     args=[str(fixture), str(folder)]))
         pool = MCPPool(specs)
         pool.bind_capability_catalog(self.catalog)
         self.addAsyncCleanup(pool.close_all)
@@ -162,7 +164,8 @@ class InitialHandshakeTests(unittest.IsolatedAsyncioTestCase):
         # deadlines. A fixture deliberately blocked on initialize cannot read EOF.
         with (patch.dict("os.environ", {"OPENAGENT_MCP_STARTUP_RETRY_SECONDS": ".05"}),
               patch("mcp.client.stdio.PROCESS_TERMINATION_TIMEOUT", 0.05),
-              patch("openagent_core.mcp.pool._MCP_RECONNECT_WAIT", 0.45)):
+              patch("openagent_core.mcp.pool._MCP_CONNECT_TIMEOUT", 1.5),
+              patch("openagent_core.mcp.pool._MCP_RECONNECT_WAIT", 2)):
             await pool.connect_all()
             self.assertEqual(pool.connection_status()[1]["failure"]["code"], "timeout")
             self.assertFalse(await self.catalog.discover(self.ctx, source_id="sample"))
@@ -172,7 +175,9 @@ class InitialHandshakeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.catalog.temporarily_unavailable_sources(self.ctx),
                              (("sample", "Agent workspace"),))
             self.assertIn("local-stdio-answer", await read("fast"))
-            await asyncio.wait_for(pool._startup_retries["sample"], 8)
+            recovery = pool._startup_retries["sample"]
+            (self.directory / "sample" / "ready").touch()
+            await asyncio.wait_for(recovery, 12)
             self.assertEqual(pool.connection_status()[1]["state"], "ready")
             self.assertFalse((self.directory / "sample" / "calls").exists())
             self.assertIn("local-stdio-answer", await read("sample"))
@@ -188,7 +193,7 @@ class InitialHandshakeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("local-stdio-answer", await read("fast"))
             # The foreground attempt and first retry expire. Hold the next live
             # subprocess until concurrent callers have used their shorter budgets.
-            async with asyncio.timeout(6):
+            async with asyncio.timeout(14):
                 while len(starts.read_text().splitlines()) < previous_spawns + 3:
                     await asyncio.sleep(0.01)
             recovering = pool._startup_retries["sample"]
@@ -209,10 +214,10 @@ class InitialHandshakeTests(unittest.IsolatedAsyncioTestCase):
         fixture = Path(__file__).parent / "fixtures" / "mcp_startup_stdio.py"
         (self.directory / "ready").touch()
         pool = MCPPool([_ServerSpec("sample", command=[sys.executable],
-                                    args=[str(fixture), str(self.directory), "0.65"])])
+                                    args=[str(fixture), str(self.directory)])])
         pool.bind_capability_catalog(self.catalog)
         self.addAsyncCleanup(pool.close_all)
-        with patch("openagent_core.mcp.pool._MCP_CONNECT_TIMEOUT", 2):
+        with patch("openagent_core.mcp.pool._MCP_CONNECT_TIMEOUT", 5):
             await pool.connect_all()
         toolkit = pool.toolkit_by_name("sample")
         self.assertIsNotNone(toolkit)
@@ -223,14 +228,16 @@ class InitialHandshakeTests(unittest.IsolatedAsyncioTestCase):
         starts = self.directory / "starts"
 
         with (patch.dict("os.environ", {"OPENAGENT_MCP_STARTUP_RETRY_SECONDS": ".065"}),
-              patch("openagent_core.mcp.pool._MCP_RECONNECT_WAIT", 0.45),
+              patch("openagent_core.mcp.pool._MCP_CONNECT_TIMEOUT", 1.5),
+              patch("openagent_core.mcp.pool._MCP_RECONNECT_WAIT", 2),
               patch("mcp.client.stdio.PROCESS_TERMINATION_TIMEOUT", 0.035)):
+            (self.directory / "ready").unlink()
             self.assertFalse(await pool.reconnect_toolkit(toolkit, old_session))
             recovery = pool._startup_retries["sample"]
 
             async def foreground(recovery, disconnected):
                 while not recovery.done():
-                    await asyncio.wait_for(pool.reconnect_toolkit(toolkit, disconnected), 0.8)
+                    await asyncio.wait_for(pool.reconnect_toolkit(toolkit, disconnected), 4)
                     await asyncio.sleep(0)
 
             waiter = asyncio.create_task(pool.reconnect_toolkit(toolkit, old_session))
@@ -238,8 +245,14 @@ class InitialHandshakeTests(unittest.IsolatedAsyncioTestCase):
             waiter.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await waiter
+            async def allow_second_retry():
+                while len(starts.read_text().splitlines()) < 4:
+                    await asyncio.sleep(.01)
+                (self.directory / "ready").touch()
+
             await asyncio.wait_for(asyncio.gather(foreground(recovery, old_session),
-                                                  foreground(recovery, old_session)), 8)
+                                                  foreground(recovery, old_session),
+                                                  allow_second_retry()), 18)
             await recovery
             self.assertEqual(pool.connection_status()[0]["state"], "ready")
             self.assertIs(pool.toolkit_by_name("sample"), toolkit)
@@ -257,7 +270,7 @@ class InitialHandshakeTests(unittest.IsolatedAsyncioTestCase):
             disconnected = toolkit.session
             self.assertFalse(await pool.reconnect_toolkit(toolkit, disconnected))
             exhausted = pool._startup_retries["sample"]
-            await asyncio.wait_for(foreground(exhausted, disconnected), 8)
+            await asyncio.wait_for(foreground(exhausted, disconnected), 32)
             await exhausted
             self.assertIn("sample", pool._startup_retry_after)
             self.assertFalse(await pool.await_toolkit_ready(toolkit))

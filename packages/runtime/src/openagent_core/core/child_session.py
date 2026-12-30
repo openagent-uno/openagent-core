@@ -331,6 +331,7 @@ class ChildSessionResult:
     # The canonical outcome of a run admitted by the host runtime ("failed",
     # "cancelled", "timed_out"…); None when no such run exists or it succeeded.
     status: str | None = None
+    run_id: str | None = None
 
 
 def public_failure(record: Any) -> str:
@@ -642,12 +643,14 @@ async def run_child_session(
                 reset_child_stream_emitter(emit_tok)
         return "".join(parts)
 
+    child_run_id = None
     outcome: Optional[str] = None
 
     async def _run() -> str:
         try:
             if public_runtime is not None and public_context is not None:
                 from openagent_core.contracts import RunRequest
+                nonlocal child_run_id
                 child_run_id = str(uuid.uuid4())
                 record = await public_runtime.spawn(
                     RunRequest(child_run_id,child_sid,child_run_id,prompt,model_ref=model_id),
@@ -770,6 +773,7 @@ async def run_child_session(
         failed=run_failure is not None,
         error=run_failure,
         status=outcome,
+        run_id=child_run_id,
     )
 
 

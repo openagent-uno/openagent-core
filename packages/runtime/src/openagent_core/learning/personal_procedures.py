@@ -10,9 +10,9 @@ from dataclasses import dataclass
 
 from ..tool_scope import current_tool_allowlist
 from .preferences import preference_resource
-from .procedure_feedback import validate_source
+from .procedure_feedback import extract_document, validate_source
 from .procedure_signals import Procedure, valid_task
-from .procedure_store import ProcedureStore
+from .procedure_store import ProcedureStore, digest
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,7 @@ class ProcedureView:
     health: dict | None
     previous_health: dict | None
     created: int | None
+    suggest_schedule: bool = False
 
 
 class PersonalProcedures:
@@ -92,6 +93,14 @@ class PersonalProcedures:
                     info,
                     previous_info,
                     row.created,
+                    bool(
+                        info
+                        and info["verified"] >= 2
+                        and not info["review"]
+                        and await self.store.schedule_offer(
+                            ctx, task, expected=row.revision
+                        )
+                    ),
                 )
             )
         await self._authorize(ctx)
@@ -114,7 +123,12 @@ class PersonalProcedures:
             )
             return
         await self._authorize(ctx, write=True)
-        if action == "undo":
+        if action == "dismiss_schedule":
+            if not await self.store.schedule_offer(
+                ctx, task, expected=expected, dismiss=True
+            ):
+                raise ValueError("Schedule offer changed since review")
+        elif action == "undo":
             await self.store.undo(ctx, task, expected=expected)
         elif action == "forget":
             await self.store.forget(ctx, task, expected=expected)
@@ -122,6 +136,54 @@ class PersonalProcedures:
             await self.store.set_state(ctx, task, expected=expected, state=action)
         else:
             raise ValueError("Unknown procedure action")
+
+    async def propose_document(self, ctx, handle):
+        """Never trust a document as standing instructions."""
+        await self._authorize(ctx)
+        await self._authorize(ctx, write=True)
+        plan, fingerprint = await extract_document(self.agent, ctx, handle)
+        await self._authorize(ctx)
+        await self._authorize(ctx, write=True)
+        return await self.store.observe(
+            ctx,
+            "document:" + handle + ":" + fingerprint,
+            plan,
+            draft=True,
+            origin="document",
+            document=handle,
+            fingerprint=fingerprint,
+        )
+
+    async def propose_profile(self, ctx, profile):
+        """Portable methods are closed data. Installation only creates a draft."""
+        if (
+            type(profile) is not dict
+            or set(profile) != {"version", "task", "steps"}
+            or type(profile["version"]) is not int
+            or profile["version"] != 1
+            or type(profile["steps"]) is not list
+        ):
+            raise ValueError("Invalid method profile")
+        plan = Procedure(profile["task"], tuple(profile["steps"]))
+        await self._authorize(ctx)
+        await self._authorize(ctx, write=True)
+        return await self.store.observe(
+            ctx, "profile:" + digest(repr(plan)), plan, draft=True, origin="profile"
+        )
+
+    async def export_profile(self, ctx, task, *, expected):
+        """Only an explicitly selected, active method. Never detach a source grant."""
+        await self._authorize(ctx)
+        row = (await self.store.read(ctx, task)).get(task)
+        if (
+            not row
+            or row.document
+            or row.revision != expected
+            or row.state not in {"active", "pinned"}
+        ):
+            raise PermissionError("This procedure cannot be exported")
+        await self._authorize(ctx)
+        return {"version": 1, "task": task, "steps": list(row.current.steps)}
 
     async def clear(self, ctx):
         """Allow erasure even if a document grant has been revoked."""

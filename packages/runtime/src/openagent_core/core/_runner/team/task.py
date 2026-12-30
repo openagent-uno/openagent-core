@@ -33,6 +33,14 @@ class Task:
     result: Optional[str] = None
     notes: List[str] = field(default_factory=list)
     created_at: float = 0.0
+    review_feedback: str = ""
+
+    def instructions(self):
+        description = self.description or self.title
+        if self.review_feedback:
+            description += ("\nReview from the team lead. Inspect existing work first. "
+                            "Do not repeat external actions.\n" + self.review_feedback)
+        return description
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -52,6 +60,7 @@ class Task:
             "result": self.result,
             "notes": self.notes,
             "created_at": self.created_at,
+            **({"review_feedback": self.review_feedback} if self.review_feedback else {}),
         }
 
     @classmethod
@@ -68,6 +77,7 @@ class Task:
             result=data.get("result"),
             notes=data.get("notes", []),
             created_at=data.get("created_at", 0.0),
+            review_feedback=data.get("review_feedback", ""),
         )
 
 
@@ -127,6 +137,25 @@ class TaskList:
         return task
 
     # --- Queries ---
+
+    def return_for_revision(self, task_id: str, reason: str) -> Task:
+        """The team leader returns a completed task to its original assignee."""
+        task = self.get_task(task_id)
+        if not task or task.status != TaskStatus.completed or not task.assignee:
+            raise ValueError("Select a completed, assigned task")
+        if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 1000:
+            raise ValueError("Explain what must change in at most 1000 characters")
+        if any(task_id in other.dependencies and other.status not in (TaskStatus.pending, TaskStatus.blocked)
+               for other in self.tasks):
+            raise ValueError("Review dependent work before reopening its prerequisite")
+        task.review_feedback = reason.strip()
+        task.notes.append("Returned by team lead: " + reason.strip())
+        task.status = TaskStatus.pending
+        task.result = None
+        self.goal_complete = False
+        self.completion_summary = None
+        self._update_blocked_statuses()
+        return task
 
     def get_available_tasks(self, for_assignee: Optional[str] = None) -> List[Task]:
         """Return tasks that are pending and have all dependencies satisfied."""

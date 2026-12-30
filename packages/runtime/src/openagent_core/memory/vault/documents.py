@@ -321,6 +321,28 @@ class SqlDocumentVault:
                 rows.extend((await con.execute(stmt.where(read_receipts.c.token.in_(ids[start:start + 256])))).all())
         return rows
 
+    async def procedure_reference(self, context, path):
+        """Return a revision-bound handle after an authorized read."""
+        scope = await self._scope(context, "memory.read")
+        note = await self.read(context, path)
+        token, = await self.note_receipts(scope, [(note["path"], note["revision"])])
+        await self._recheck(context, "memory.read", scope)
+        return token
+
+    async def procedure_document(self, context, token):
+        """Resolve only a surviving, unchanged head in the current space."""
+        scope = await self._scope(context, "memory.read")
+        rows = await self.resolve_note_receipts(scope, (token,))
+        if len(rows) != 1:
+            return None
+        path, revision = rows[0]
+        try:
+            note = await self.read(context, path)
+        except LookupError:
+            return None
+        await self._recheck(context, "memory.read", scope)
+        return note["content"] if note["revision"] == revision else None
+
     async def contains(self, context, path):
         """Test membership of one live note under the same ACL as read()."""
         scope = await self._scope(context, "memory.read")

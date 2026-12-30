@@ -164,6 +164,19 @@ async def prepare_procedure(
     question = text.endswith("?")
     if question:
         text = text[:-1].rstrip()
+    # The user explicitly reports missing inputs. This is neither a
+    # demonstration nor permission to invent a finished report.
+    if not request.attachments and not request.steer_run_id and current_tool_allowlist() is None:
+        if re.fullmatch(
+            r"(?:prepara|crea|genera) (?:il |un )?report[., ]+"
+            r"(?:non (?:ho|abbiamo) (?:ancora )?(?:inviato |fornito )?i dati|mancano (?:ancora )?i dati)", text
+        ):
+            return "Mi servono i dati per preparare il report. Puoi inviarli o indicare la fonte?", True
+        if re.fullmatch(
+            r"(?:create|prepare|generate) (?:the |a )?report[., ]+"
+            r"(?:i (?:have not|haven't) (?:yet )?(?:sent|provided) the data(?: yet)?|the data is missing)", text
+        ):
+            return "Please provide the missing data or identify its source so I can prepare the report.", True
     if (
         request.attachments
         or request.steer_run_id

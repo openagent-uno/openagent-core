@@ -180,6 +180,8 @@ class RequiredNativeSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls.read_text(), "call\n")
 
     def configure_empty_catalog(self, failed_lists):
+        # Exercise list failures, never an incidental interpreter startup timeout.
+        self.enterContext(patch("openagent_core.mcp.pool._MCP_CONNECT_TIMEOUT", 5))
         self.commands["vault"][-1:] = ["", str(failed_lists)]
         (self.directory / "ready").touch()
 

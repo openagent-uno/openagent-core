@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from .learning.procedure_feedback import ProcedureOutcome
     from .session_goal import CheckResult, SessionGoal
     from .task_monitor import TaskMonitor
+    from .task_delivery import DeliveryRoute
+    from .verification import CheckReceipt, Delegation
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,3 +34,5 @@ class EngineExtensions:
     procedure_facts: Callable[[ExecutionContext, str], Awaitable[Mapping[str, bool]]] | None = None
     # Resolve an opaque handle only under a live read grant. Return None if revoked.
     procedure_document: Callable[[ExecutionContext, str], Awaitable[str | None]] | None = None
+    delegation_receipts: Callable[[Delegation], Awaitable[tuple[CheckReceipt, ...]]] | None = None
+    task_deliveries: Mapping[str, tuple[DeliveryRoute, ...]] | None = None

@@ -2,6 +2,7 @@
 import asyncio
 import time
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 from aiohttp import web
@@ -132,11 +133,26 @@ class WaitTransportTests(unittest.IsolatedAsyncioTestCase):
             calls += 1
             raise TransientToolTransportError()
         runtime = self.runtime(read)
-        start = time.monotonic()
-        with self.assertRaises(TimeoutError):
+        # Keep the event loop's real timeout. Advance its one deadline after
+        # two retries, without relying on scheduler jitter in a 50 ms window.
+        deadlines, intervals = [], []
+        def deadline(seconds):
+            self.assertEqual(seconds, .25)
+            scope = asyncio.timeout(seconds)
+            deadlines.append(scope)
+            return scope
+        async def pause(interval):
+            intervals.append(interval)
+            if len(intervals) == 3:
+                deadlines[0].reschedule(asyncio.get_running_loop().time())
+            await asyncio.sleep(0)
+        clock = SimpleNamespace(timeout=deadline, sleep=pause)
+        with patch("openagent_core.operations.asyncio", clock), self.assertRaises(TimeoutError):
             await self.execute(runtime, WaitStep('wait', 'records', 'read', {},
                 until=lambda value: False, interval_seconds=.1, timeout_seconds=.25))
-        self.assertLess(time.monotonic() - start, .7)
+        self.assertEqual(len(deadlines), 1)
+        self.assertTrue(deadlines[0].expired())
+        self.assertEqual(intervals, [.1] * 3)
         self.assertEqual(calls, 3)
 
     async def test_cancel_auth_and_declared_effects_are_never_retried(self):

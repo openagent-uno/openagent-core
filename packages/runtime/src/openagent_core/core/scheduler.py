@@ -1524,6 +1524,8 @@ class Scheduler:
                 await self._record_task_finish(
                     finish_run_id, task, status="success", output=str(response),
                 )
+                if automatic and not task_dry_run and finish_run_id and response:
+                    await self._deliver_result(task["id"], finish_run_id, str(response))
         except AutomationOutcomeWriteError:
             # A storage failure cannot turn a successful external action into
             # an execution failure eligible for a fresh attempt.
@@ -1674,6 +1676,30 @@ class Scheduler:
                 "(lean profile) or OPENAGENT_MAX_TOOL_CALLS_PER_RUN.",
             )
         return None
+
+    async def _deliver_result(self, task_id, run_id, output):
+        # Delivery cannot change a committed success into a retry of the task.
+        from openagent_core.runtime import current_execution_context
+        from openagent_core.task_delivery import deliver
+
+        routes = getattr(getattr(self.agent, "extensions", None), "task_deliveries", None)
+        if not routes or task_id not in routes:
+            return
+        try:
+            row = await self.db.get_task_run(run_id)
+            if not row or row.get("output") != output:
+                raise ValueError("A truncated preview cannot be delivered")
+            targets = routes[task_id]
+            if len(targets) > 16 or len({r.destination for r in targets}) != len(targets):
+                raise ValueError("Expected distinct destinations")
+            ctx = current_execution_context()
+            for route in targets:
+                try:
+                    await deliver(self.db, ctx, task_id, run_id, route)
+                except Exception:
+                    elog("task.delivery_unavailable", level="warning", run_id=run_id)
+        except Exception:
+            elog("task.delivery_setup_failed", level="warning", run_id=run_id)
 
     async def _record_task_finish(
         self,

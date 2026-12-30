@@ -176,6 +176,7 @@ class ProcedureStore:
             "conversation",
             "document",
             "extraction",
+            "profile",
         }:
             raise ValueError("Unknown origin")
         scope = procedure_scope(ctx)
@@ -482,3 +483,28 @@ class ProcedureStore:
                 or counts["method_error"] >= 3
                 or (stale and row.state != "pinned"),
             )
+
+    async def schedule_offer(self, ctx, task, *, expected, dismiss=False):
+        """One invitation per revision after two independently verified sessions."""
+        async with (
+            self.db._isolated_write(lock_wait_ms=500)
+            if dismiss else self.db._scheduler_reader()
+        ) as conn:
+            if await PreferenceStore._paused(conn, _key(ctx)):
+                return False
+            row = (await _load(conn, procedure_scope(ctx), task)).get(task)
+            if (not row or row.revision != expected or row.state not in {"active", "pinned"}
+                    or row.current.conditional or row.document):
+                return False
+            results = await conn.execute_fetchall(
+                """SELECT session_id, outcome FROM personal_procedure_results
+                   WHERE revision=? AND NOT EXISTS (
+                     SELECT 1 FROM procedure_schedule_decisions WHERE revision=?
+                   ) ORDER BY rowid DESC LIMIT 8""", (expected, expected),
+            )
+            if (len({r[0] for r in results if r[1] == "verified"}) < 2
+                    or any(r[1] in {"method_error", "corrected"} for r in results)):
+                return False
+            if dismiss:
+                await conn.execute("INSERT INTO procedure_schedule_decisions VALUES(?)", (expected,))
+            return True

@@ -207,6 +207,17 @@ CREATE INDEX IF NOT EXISTS idx_taskruns_task    ON task_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_taskruns_started ON task_runs(started_at);
 CREATE INDEX IF NOT EXISTS idx_taskruns_status  ON task_runs(status);
 
+CREATE TABLE IF NOT EXISTS scheduled_deliveries (
+    run_id TEXT NOT NULL REFERENCES task_runs(id) ON DELETE CASCADE,
+    destination TEXT NOT NULL, ref TEXT NOT NULL UNIQUE, state TEXT NOT NULL, lease REAL NOT NULL,
+    PRIMARY KEY(run_id, destination));
+CREATE TABLE IF NOT EXISTS procedure_schedule_decisions (
+    revision TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS purge_scheduled_delivery AFTER DELETE ON task_runs
+BEGIN
+    DELETE FROM scheduled_deliveries WHERE run_id=OLD.id;
+END;
+
 -- Bounded, per-principal settings. Only catalogue values are accepted.
 -- active is 0 for a candidate, 1 for the current choice and -1 for undo.
 CREATE TABLE IF NOT EXISTS learned_defaults (
@@ -221,6 +232,14 @@ CREATE TABLE IF NOT EXISTS personal_procedures (
     scope TEXT NOT NULL, task TEXT NOT NULL, stage TEXT NOT NULL,
     steps TEXT NOT NULL, revision TEXT NOT NULL UNIQUE, events TEXT NOT NULL,
     PRIMARY KEY(scope,task,stage));
+CREATE TRIGGER IF NOT EXISTS purge_schedule_decisions AFTER DELETE ON personal_procedures
+BEGIN
+    DELETE FROM procedure_schedule_decisions WHERE revision=OLD.revision;
+END;
+CREATE TRIGGER IF NOT EXISTS move_schedule_decisions AFTER UPDATE OF revision ON personal_procedures
+BEGIN
+    UPDATE procedure_schedule_decisions SET revision=NEW.revision WHERE revision=OLD.revision;
+END;
 CREATE TABLE IF NOT EXISTS personal_procedure_sources (
     session_id TEXT NOT NULL, revision TEXT NOT NULL,
     PRIMARY KEY(session_id,revision));

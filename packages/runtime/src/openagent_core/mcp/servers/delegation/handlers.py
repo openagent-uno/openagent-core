@@ -286,12 +286,15 @@ async def delegate_task(
         child_session_id=result.session_id,
         chars=len(result.text or ""),
     )
+    from openagent_core.verification import delegated_evidence
+
     # ``child_session_id`` lets the app render the delegation tool call as a
     # card that deep-links into the sub-agent's full session (OpenCode-style).
     return {
         "status": "ok",
         "model_id": model_id,
         "answer": result.text,
+        **await delegated_evidence(agent, result),
         "child_session_id": result.session_id,
     }
 

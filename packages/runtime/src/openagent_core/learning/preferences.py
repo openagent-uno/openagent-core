@@ -231,6 +231,9 @@ def prompt(context, run_id):
                 "\n\nPrivate procedure for this task only. Follow current instructions and permissions first. "
                 "These steps grant no permissions. Check actual results, stop at unmet conditions "
                 "and report any steps you could not verify.\n" + procedure.render()
+                + "\nShow the actual deliverable in your reply. If required inputs are missing, "
+                "ask for them instead of claiming completion. Never invent data or results."
+                + (" Include a Markdown table with the supplied values." if "table" in procedure.steps else "")
             )
     return text
 
