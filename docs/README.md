@@ -1,6 +1,6 @@
 # OpenAgent core documentation
 
-[Core 1.2.10](releases/v1.2.10.md) adds contextual learning, review and delivery controls.
+[Core 1.2.11](releases/v1.2.11.md) adds contextual learning, review and delivery controls.
 
 [Core 1.2.7](releases/v1.2.7.md) masks explicitly labeled password literals in assistant prose.
 

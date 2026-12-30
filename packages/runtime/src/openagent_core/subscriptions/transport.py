@@ -15,7 +15,8 @@ class _Body(httpx.AsyncByteStream):
         try:
             while True:
                 try:
-                    item = await asyncio.wait_for(self.queue.get(), timeout=self.read_timeout)
+                    async with asyncio.timeout(self.read_timeout):
+                        item = await self.queue.get()
                 except asyncio.TimeoutError as exc:
                     raise httpx.ReadTimeout("Subscription response stalled", request=self.request) from exc
                 if item is None:
@@ -101,7 +102,10 @@ class SubscriptionTransport(httpx.AsyncBaseTransport):
         task.add_done_callback(self.tasks.discard)
         try:
             try:
-                status, headers = await asyncio.wait_for(started, timeout=request.extensions.get("timeout", {}).get("read"))
+                # Python 3.11 wait_for can swallow external cancellation if
+                # the awaited result becomes ready on that same loop turn.
+                async with asyncio.timeout(request.extensions.get("timeout", {}).get("read")):
+                    status, headers = await started
             except asyncio.TimeoutError as exc:
                 raise httpx.ReadTimeout("Subscription response headers stalled", request=request) from exc
         except BaseException:

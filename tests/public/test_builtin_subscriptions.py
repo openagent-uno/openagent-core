@@ -245,3 +245,28 @@ async def test_claude_live_catalog_is_account_owned_paginated_and_not_a_static_s
         assert "never-public" not in str(error.value)
     finally:
         await service.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_as_headers_arrive_stops_provider():
+    closed = asyncio.Event()
+    cancellation = asyncio.Event()
+
+    async def app(scope, receive, send):
+        try:
+            await send({"type": "http.response.start", "status": 200})
+            # No yield between readiness and the caller's cancellation.
+            request.cancel()
+            cancellation.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    transport = SubscriptionTransport(app)
+    async with httpx.AsyncClient(transport=transport) as client:
+        request = asyncio.create_task(client.get("http://subscription.internal/"))
+        await asyncio.wait_for(cancellation.wait(), 2)
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(1):
+                await request
+        assert closed.is_set()
