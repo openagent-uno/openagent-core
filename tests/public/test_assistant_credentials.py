@@ -178,3 +178,32 @@ async def test_context_echo_is_a_failed_turn(location):
         events = [event async for event in Agent.run_stream(agent, "hello")]
     assert "fixture-private-value" not in str(events)
     assert events[-1]["errored"] and events[-1]["error_code"] == "generic"
+
+
+@pytest.mark.asyncio
+async def test_exact_vault_checkpoint_echo_removed_from_stream_final_and_replay():
+    from openagent_core.learning.checkpoint import CheckpointFilter, _REMINDER_TEMPLATE
+
+    checkpoint = _REMINDER_TEMPLATE.format(n=123) + "\n\n"
+    text = checkpoint + "Answer."
+    for original, expected in ((text, "Answer."), ("[FILE:/a]", "[FILE:/a]"),
+                               ("[Memory notes]", "[Memory notes]"), ("[M", "[M")):
+        for i in range(len(original) + 1):
+            scanner = CheckpointFilter()
+            assert scanner.feed(original[:i]) + scanner.feed(original[i:]) + scanner.feed("", final=True) == expected
+
+    async def stream(*args, **kwargs):
+        for char in text:
+            yield {"kind": "delta", "text": char}
+        yield {"kind": "done", "text": text, "final_answer": {"text": text}}
+
+    agent = SimpleNamespace(model=object(), name="fixture", initialize=AsyncMock(),
+                            _prepare_model_runtime=Mock(), _ensure_idle_cleanup_task=Mock(),
+                            _run_inner_stream=stream)
+    with patch("openagent_core.core.reply_guard.guard_reply", AsyncMock(return_value="Answer.")):
+        events = [event async for event in Agent.run_stream(agent, "hello")]
+    assert "".join(e["text"] for e in events if e["kind"] == "delta") == "Answer."
+    assert events[-1] == {"kind": "done", "text": "Answer.", "final_answer": {"text": "Answer."}}
+    assert mask_assistant_content(text) == "Answer."
+    assert mask_assistant_content(text, scanner=AssistantCredentialFilter()) == "Answer."
+    assert "checkpoint" not in mask_assistant_credentials(checkpoint + "<session-id>s")

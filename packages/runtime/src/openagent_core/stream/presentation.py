@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..learning.checkpoint import after_checkpoint
 from .content_parts import CONTENT_MARKER_PREFIXES
 
 
@@ -22,7 +23,7 @@ _TOKENS = re.compile(r"`+|[\n\[\]]|[^`\n\[\]]+")
 
 
 _HEADERS = (
-    "<openagent-turn-context>", "<session-id>",
+    "<openagent-turn-context>", "<session-id>", "[memory checkpoint (turn ",
     "private procedure for this task only.", "personal defaults for this user only.",
 )
 _HEADER = re.compile("|".join(map(re.escape, _HEADERS)), re.I | re.ASCII)
@@ -53,7 +54,7 @@ class ContextFilter:
         if not final:
             tail = value[-_LIMIT:].lower()
             for i, char in enumerate(tail):
-                if char in "<p" and tail[i:] in _PREFIXES:
+                if char in "<p[" and tail[i:] in _PREFIXES:
                     self.pending = value[i - len(tail):]
                     return value[:i - len(tail)]
         return value
@@ -128,6 +129,7 @@ class AssistantCredentialFilter:
 
 def mask_assistant_credentials(value: str) -> str:
     """Mask labeled password literals in assistant prose, preserving offsets."""
+    value = after_checkpoint(value)
     if echoes_context(value):
         return WITHHELD
     if "`" not in value or "password" not in value.lower():
@@ -144,7 +146,7 @@ def mask_assistant_content(value: Any, *, scanner: AssistantCredentialFilter | N
     if scanner is not None:
         scanner._credentials(" ")
     if isinstance(value, str):
-        masked = scanner.feed(value) if scanner else mask_assistant_credentials(value)
+        masked = scanner.feed(after_checkpoint(value)) if scanner else mask_assistant_credentials(value)
         return value if masked == value else masked
     if not isinstance(value, list):
         return value

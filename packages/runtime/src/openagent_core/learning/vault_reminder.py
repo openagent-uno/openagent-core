@@ -34,8 +34,7 @@ TWO RULES THIS MODULE LEARNED THE HARD WAY
 from __future__ import annotations
 
 from openagent_core.configuration import runtime_environment
-import os
-import re
+from .checkpoint import _REMINDER_TEMPLATE, after_checkpoint as after_checkpoint
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -65,28 +64,6 @@ class VaultReminderSettings:
             interval = _DEFAULT_EVERY
         return cls(enabled=values.get("enabled", True) is not False,
                    every_n_turns=interval)
-
-# Uses the same tool names and rules as the vault module's prompt blocks.
-_REMINDER_TEMPLATE = (
-    "[Memory checkpoint (turn {n}): ALWAYS save what matters. Before "
-    "replying, save to the memory vault (vault_patch_note for an existing "
-    "note, vault_write_note for a new one) anything this conversation taught "
-    "you that is not there yet: preferences, corrections, decisions, facts, "
-    "names, deadlines, gotchas, completed tasks. Search first with "
-    "vault_search to avoid duplicates, and link related notes with real "
-    "[[wikilinks]]. Saving is the default and every change is "
-    "version-controlled, so write freely.]"
-)
-
-
-_CHECKPOINT = re.compile(re.escape(_REMINDER_TEMPLATE + "\n\n").replace(re.escape("{n}"), r"[1-9][0-9]*"))
-
-
-def after_checkpoint(value: str) -> str:
-    """Recognize the complete runtime template, including its separator."""
-    match = _CHECKPOINT.match(value)
-    return value[match.end():] if match else value
-
 
 def _is_enabled() -> bool:
     # On by default; opt out with memory.vault_reminder.enabled: false.

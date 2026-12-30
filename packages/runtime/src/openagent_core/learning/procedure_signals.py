@@ -42,6 +42,8 @@ def base_task(key):
 
 
 def valid_task(key):
+    if type(key) is not str:
+        return False
     task, sep, variant = key.partition(":")
     return task in TOPICS and (not sep or variant in VARIANTS.get(task, {}))
 

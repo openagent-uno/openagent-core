@@ -2115,6 +2115,8 @@ class Agent:
         from openagent_core.stream.presentation import (
             AssistantCredentialFilter, ContextFilter, WITHHELD, assistant_text, echoes_context, mask_assistant_credentials,
         )
+        from openagent_core.learning.checkpoint import CheckpointFilter, after_checkpoint
+        checkpoint = CheckpointFilter()
         scanner = AssistantCredentialFilter()
         context_filter = ContextFilter()
         try:
@@ -2125,9 +2127,16 @@ class Agent:
             )) as events:
                 async for event in events:
                     if event.get("kind") == "delta":
-                        event = {**event, "text": context_filter.feed(event.get("text") or "")}
+                        event = {**event, "text": context_filter.feed(checkpoint.feed(event.get("text") or ""))}
                     if event.get("kind") == "done":
+                        if tail := checkpoint.feed("", final=True):
+                            if safe := context_filter.feed(tail):
+                                yield {"kind": "delta", "text": scanner.feed(safe)}
+                        event = {**event, "text": after_checkpoint(event.get("text") or "")}
                         answer = event.get("final_answer")
+                        if isinstance(answer, dict) and isinstance(answer.get("text"), str):
+                            answer = {"text": after_checkpoint(answer["text"])}
+                            event["final_answer"] = answer
                         if (context_filter.blocked or echoes_context(event.get("text") or "")
                                 or (isinstance(answer, dict) and isinstance(answer.get("text"), str)
                                     and echoes_context(answer["text"]))):
