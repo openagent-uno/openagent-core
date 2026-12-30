@@ -178,3 +178,11 @@ builds, grant the private resource explicitly, and avoid submitting the same
 source through an existing independent learner.
 
 See the [local qualification](qualification/procedure-lifecycle.md).
+
+## Separating teaching from execution
+
+Set `EngineExtensions(acknowledge_procedure_edits=True)` to respond to
+a recognized explicit instruction or correction with the saved steps.
+This turn invokes neither the model nor a tool and earns no outcome credit.
+A subsequent request still runs under its own permissions. The default
+keeps existing embedded hosts' execution behavior.

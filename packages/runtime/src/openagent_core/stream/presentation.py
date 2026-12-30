@@ -21,6 +21,44 @@ _PASSWORD = re.compile(r"(?<![\w./-])password\b[ \t]{0,24}(?::[ \t]{0,24})?(?:\(
 _TOKENS = re.compile(r"`+|[\n\[\]]|[^`\n\[\]]+")
 
 
+_HEADERS = (
+    "<openagent-turn-context>", "<session-id>",
+    "private procedure for this task only.", "personal defaults for this user only.",
+)
+_HEADER = re.compile("|".join(map(re.escape, _HEADERS)), re.I | re.ASCII)
+_PREFIXES = {h[:i] for h in _HEADERS for i in range(1, len(h))}
+_LIMIT = max(map(len, _HEADERS)) - 1
+WITHHELD = "The model returned internal context. Please retry."
+
+
+def echoes_context(text: str) -> bool:
+    return bool(_HEADER.search(text))
+
+
+class ContextFilter:
+    """Hold only an incomplete reserved header. Never resume after a match."""
+
+    def __init__(self) -> None:
+        self.pending = ""
+        self.blocked = False
+
+    def feed(self, text: str, *, final: bool = False) -> str:
+        if self.blocked:
+            return ""
+        value = self.pending + text
+        self.pending = ""
+        if match := _HEADER.search(value):
+            self.blocked = True
+            return value[:match.start()]
+        if not final:
+            tail = value[-_LIMIT:].lower()
+            for i, char in enumerate(tail):
+                if char in "<p" and tail[i:] in _PREFIXES:
+                    self.pending = value[i - len(tail):]
+                    return value[:i - len(tail)]
+        return value
+
+
 class AssistantCredentialFilter:
     """One per response. Emit immediately, keeping bounded syntax state only.
 
@@ -30,6 +68,7 @@ class AssistantCredentialFilter:
     """
 
     def __init__(self) -> None:
+        self._context = ContextFilter()
         self._tail = ""
         self._ticks = self._quote = 0
         self._secret = self._marker = False
@@ -73,11 +112,24 @@ class AssistantCredentialFilter:
         return token
 
     def feed(self, text: str) -> str:
+        # Storage cannot shift an unfinished prefix between different
+        # messages. Keep the lookbehind for detection but never re-emit it.
+        if self._context.blocked:
+            return ""
+        previous = len(self._context.pending)
+        safe = self._context.feed(text)
+        if self._context.blocked:
+            text = safe[previous:] + (WITHHELD if safe or text else "")
+        return self._credentials(text)
+
+    def _credentials(self, text: str) -> str:
         return "".join(self._token(m.group()) for m in _TOKENS.finditer(text))
 
 
 def mask_assistant_credentials(value: str) -> str:
     """Mask labeled password literals in assistant prose, preserving offsets."""
+    if echoes_context(value):
+        return WITHHELD
     if "`" not in value or "password" not in value.lower():
         return value
     return AssistantCredentialFilter().feed(value)
@@ -90,7 +142,7 @@ def mask_assistant_content(value: Any, *, scanner: AssistantCredentialFilter | N
     word boundary without closing an open quote or changing any offsets.
     """
     if scanner is not None:
-        scanner.feed(" ")
+        scanner._credentials(" ")
     if isinstance(value, str):
         masked = scanner.feed(value) if scanner else mask_assistant_credentials(value)
         return value if masked == value else masked

@@ -340,6 +340,13 @@ async def prepare_procedure(
 
         await live()
         guard_current_publication(live)
+        if turn.explicit and getattr(extensions, "acknowledge_procedure_edits", False):
+            # Confirmation describes the persisted revision. It is not a
+            # demonstration and cannot earn an outcome or scheduling credit.
+            italian = bool(re.search(r"\b(?:per|quando|poi|prima|dopo|sempre|verifica|tabella|così)\b", text))
+            notice = ("Procedura salvata. Non ho eseguito i passaggi." if italian
+                      else "Procedure saved. I have not run these steps.")
+            return notice + "\n" + row.current.render(italian=italian), True
         turn.used = row.current
         resolver = getattr(extensions, "procedure_facts", None)
         if resolver and row.current.conditional:

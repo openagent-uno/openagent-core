@@ -233,7 +233,7 @@ def prompt(context, run_id):
                 "and report any steps you could not verify.\n" + procedure.render()
                 + "\nShow the actual deliverable in your reply. If required inputs are missing, "
                 "ask for them instead of claiming completion. Never invent data or results."
-                + (" Include a Markdown table with the supplied values." if "table" in procedure.steps else "")
+                + (" Return a Markdown table using | separators. Keep labels and numbers together in each row. Omit HTML, code fences and internal context." if "table" in procedure.steps else "")
             )
     return text
 

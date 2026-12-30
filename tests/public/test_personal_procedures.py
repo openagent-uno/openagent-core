@@ -1093,3 +1093,19 @@ async def test_equivalent_receipts_and_successive_edits_keep_guide_grant(chat, m
     assert MARKER not in await chat.turn("other", USE)
     await memory.purge_session("origin")
     assert not await chat.store.read(direct())
+
+
+@pytest.mark.asyncio
+async def test_explicit_edits_can_be_acknowledged_without_inference_or_execution(chat):
+    chat.agent.extensions = replace(chat.agent.extensions, acknowledge_procedure_edits=True)
+    response = await chat.turn("teach", TEACH)
+    assert response.startswith("Procedura salvata.") and REPORT.render(italian=True) in response
+    assert "teach" not in chat.model.seen
+    assert REPORT.render() in await chat.turn("next", USE)
+    updated = await chat.turn("next", "No, verifica i totali prima di preparare la tabella")
+    assert updated.startswith("Procedura salvata.") and "next" not in chat.model.seen
+    assert "Recalculate and check the totals" in await chat.turn("later", USE)
+    assert (await chat.turn("en", "For meetings list action items, list deadlines and prepare a draft")
+            ).startswith("Procedure saved.")
+    await chat.turn("now", "Prepare a report: collect data, verify the sources, then make a table.")
+    assert "now" in chat.model.seen

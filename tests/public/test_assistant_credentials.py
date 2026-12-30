@@ -137,3 +137,44 @@ async def test_last_moment_rewrite_cannot_reintroduce_a_password():
         assert await Agent.run(agent, "question") == SAFE
         events = [event async for event in Agent.run_stream(agent, "question")]
     assert events == [{"kind": "done", "text": SAFE, "final_answer": None}]
+
+
+@pytest.mark.parametrize("header", [
+    "<openagent-turn-context>", "<SESSION-id>", "Private procedure for this task only.",
+    "Personal defaults for this user only.",
+])
+def test_internal_headers_do_not_expose_values_in_any_fragmentation(header):
+    from openagent_core.stream.presentation import ContextFilter, WITHHELD
+
+    raw = "Answer " + header + "fixture-private-value"
+    assert mask_assistant_credentials(raw) == WITHHELD
+    for i in range(len(raw) + 1):
+        stream = ContextFilter()
+        assert stream.feed(raw[:i]) + stream.feed(raw[i:]) == "Answer "
+        assert stream.blocked and not stream.feed("later")
+        assert "fixture-private-value" not in "".join(mask_assistant_content([raw[:i], raw[i:]]))
+    plain = "Plan <pre> <session> Paul < 3 P"
+    stream = ContextFilter()
+    assert "".join(stream.feed(c) for c in plain) + stream.feed("", final=True) == plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["delta", "done", "final", "rewrite"])
+async def test_context_echo_is_a_failed_turn(location):
+    raw = "<openagent-turn-context>fixture-private-value"
+
+    async def stream(*args, **kwargs):
+        if location == "delta":
+            for char in raw:
+                yield {"kind": "delta", "text": char}
+        yield {"kind": "done", "text": raw if location == "done" else "Hi",
+               "final_answer": {"text": raw if location == "final" else "Hi"}}
+
+    agent = SimpleNamespace(model=object(), name="fixture", initialize=AsyncMock(),
+                            _prepare_model_runtime=Mock(), _ensure_idle_cleanup_task=Mock(),
+                            _run_inner_stream=stream)
+    with patch("openagent_core.core.reply_guard.guard_reply",
+               AsyncMock(return_value=raw if location == "rewrite" else "Hi")):
+        events = [event async for event in Agent.run_stream(agent, "hello")]
+    assert "fixture-private-value" not in str(events)
+    assert events[-1]["errored"] and events[-1]["error_code"] == "generic"

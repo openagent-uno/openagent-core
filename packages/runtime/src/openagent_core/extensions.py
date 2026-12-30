@@ -36,3 +36,5 @@ class EngineExtensions:
     procedure_document: Callable[[ExecutionContext, str], Awaitable[str | None]] | None = None
     delegation_receipts: Callable[[Delegation], Awaitable[tuple[CheckReceipt, ...]]] | None = None
     task_deliveries: Mapping[str, tuple[DeliveryRoute, ...]] | None = None
+    # For explicit teaching and corrections, acknowledge the stored plan without executing it.
+    acknowledge_procedure_edits: bool = False

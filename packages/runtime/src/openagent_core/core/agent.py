@@ -2113,9 +2113,10 @@ class Agent:
         )
 
         from openagent_core.stream.presentation import (
-            AssistantCredentialFilter, assistant_text, mask_assistant_credentials,
+            AssistantCredentialFilter, ContextFilter, WITHHELD, assistant_text, echoes_context, mask_assistant_credentials,
         )
         scanner = AssistantCredentialFilter()
+        context_filter = ContextFilter()
         try:
             async with closing_stream(self._run_inner_stream(
                 message, attachments, _status,
@@ -2123,6 +2124,18 @@ class Agent:
                 author=author,
             )) as events:
                 async for event in events:
+                    if event.get("kind") == "delta":
+                        event = {**event, "text": context_filter.feed(event.get("text") or "")}
+                    if event.get("kind") == "done":
+                        answer = event.get("final_answer")
+                        if (context_filter.blocked or echoes_context(event.get("text") or "")
+                                or (isinstance(answer, dict) and isinstance(answer.get("text"), str)
+                                    and echoes_context(answer["text"]))):
+                            yield {"kind": "done", "text": WITHHELD, "final_answer": None,
+                                   "errored": True, "error_code": "generic"}
+                            return
+                        if pending := context_filter.feed("", final=True):
+                            yield {"kind": "delta", "text": scanner.feed(pending)}
                     if event.get("kind") in {"delta", "done"}:
                         visible = assistant_text(
                             event.get("text") or "", scanner=scanner if event["kind"] == "delta" else None,
@@ -2145,6 +2158,10 @@ class Agent:
                                     self, session_id, message, event.get("text", ""),
                                     model_override=model_override,
                                 )
+                                if echoes_context(guarded):
+                                    yield {"kind": "done", "text": WITHHELD, "final_answer": None,
+                                           "errored": True, "error_code": "generic"}
+                                    return
                                 if guarded != event.get("text", ""):
                                     event = {**event, "final_answer": None, "text": mask_assistant_credentials(guarded)}
                             except Exception:  # noqa: BLE001 — guard never breaks a turn
