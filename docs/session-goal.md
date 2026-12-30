@@ -10,6 +10,7 @@ on it, turn after turn, until it is achieved, blocked or out of budget.
 | `/goal <objective>` | Set (or replace) the conversation's goal. The next message starts the work. |
 | `/goal` or `/goal status` | Show the goal, its state, continuations used, last note and outcome. |
 | `/goal pause` / `/goal resume` | Stop or restart automatic continuation. Resume restores the budget. |
+| `/goal verify <check...>` | Require one or more named host checks for the current goal. |
 | `/goal done` | Mark the goal achieved yourself. |
 | `/goal max <n>` | Change the continuation budget (0–500, default 20). |
 | `/goal clear` | Remove the goal. |
@@ -37,12 +38,63 @@ While the goal is active:
   `after_reply` takes one continuation from the budget and continues the same
   run in the same session with a short reminder, emitting `iteration_break`
   between iterations like the existing shell autoloop;
-- the agent ends the goal by writing `[goal: achieved] <outcome>` on its own
-  line, or hands control back with `[goal: blocked] <reason>`. A marker needs no
-  tool, so it works with every capability set. Only a line that starts with the
-  marker counts; a mention inside a sentence does not;
-- when the budget is spent the goal pauses itself with a reason, so an
-  unreachable goal never loops forever.
+- a standalone final line `[goal: achieved] <outcome>` can end a free-form
+  goal. `[goal: blocked] <reason>` waits for user input. Quoted examples,
+  Markdown fences and markers followed by more text are ignored. Both
+  streaming and non-streaming paths bind the goal revision before inference
+  and remove control syntax from the published answer.
+- when the budget is spent the goal pauses itself with a reason.
+
+## Independent checks
+
+A host can require up to eight named read-only checks when setting the
+goal, or register choices for `/goal verify`. Treat the binding as part of
+the trusted host configuration. Pin the expected artifact, operation or
+revision independently of the model's answer. Verify current authority on
+every read, including scheduler polls after a restart. Supply a short
+public receipt safe for the conversation and the next inference.
+
+```python
+from openagent_core.extensions import EngineExtensions
+from openagent_core.session_goal import CheckResult, GoalStore
+
+async def inspect_build(goal):
+    # The host resolves the exact authorized job for this session and revision.
+    job = await lookup_authorized_build(goal.session_id, goal.revision)
+    if job.running:
+        return CheckResult("process", "Build running", retry_seconds=60)
+    if job.failed:
+        return CheckResult("failed", "Tests failed")
+    return CheckResult("passed", job.public_receipt)
+
+extensions = EngineExtensions(goal_checks={"build": inspect_build})
+goal = await GoalStore(db).set(session_id, "Verify the build", checks=("build",))
+```
+
+Pass `extensions` to the agent and enroll the specific job before work begins.
+A goal change invalidates stale results. A check can wait for an external
+event even if the answer contains no marker. No model statement can satisfy
+a required check. The first unresolved check determines the next action.
+
+| Result | Next action |
+| --- | --- |
+| All `passed` | Store the receipts and mark completion as `verified`. |
+| `failed` | Spend a continuation on a repair while active. A failed background check waits for a user. |
+| `external` / `process` | Save the wait and its next due time. Recheck without invoking a model. |
+| `user`, missing check, invalid result or callback error | Pause for a user. |
+
+A check has ten seconds. Retry delays are clamped to 5–3600 seconds and
+follow the scheduler's tick. Waiting expires after 24 hours. An enabled
+scheduler with registered checks polls due goals in bounded batches.
+Hosts that own scheduling can call `await poll_checks(db, checks)` from
+`openagent_core.session_goal`. Multiple workers can perform the same
+read. The final state transition checks the original snapshot atomically.
+A user can explicitly override with `/goal done`. The stored `completed_by`
+field distinguishes `user`, `model` and `verified`.
+
+`tests/public/test_verified_goals.py` covers migration, concurrent changes,
+late replies, real agent generation and streaming with fixture providers,
+control lines split across deltas, explicit overrides and durable waits.
 
 The stop button cancels the running turn as usual; the goal stays active and
 continues with the next message. A paused or achieved goal never continues.

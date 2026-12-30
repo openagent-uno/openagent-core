@@ -3,10 +3,11 @@
 ``/goal <objective>`` (or the session API) gives one conversation an objective.
 While the goal is active, every turn in that conversation sees it in its system
 prompt, and when the model would end its turn the agent loop continues in the
-same session with a short reminder instead of stopping. The agent ends the goal
+same session with a short reminder instead of stopping. For a free-form goal, the agent signals completion
 by writing ``[goal: achieved] <outcome>`` on its own line in a reply, or hands
 control back with ``[goal: blocked] <reason>`` when only the user can unblock
-it. A marker needs no tool, so it works in every host and capability set. Each automatic continuation consumes one of the
+it. An objective with registered checks requires independent receipts. Each
+automatic continuation consumes one of the
 goal's ``max_continuations``; when they run out the goal pauses itself, so an
 unreachable goal can never loop forever. The user can pause, resume, edit or
 clear it at any time, and the stop button still cancels the running turn.
@@ -17,7 +18,9 @@ command or the API is visible to the running turn at once.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import uuid
 import re
 import time
 from dataclasses import dataclass
@@ -45,7 +48,7 @@ _DDL = (
     "paused_reason TEXT, "
     "created_at_ms INTEGER NOT NULL, "
     "updated_at_ms INTEGER NOT NULL, "
-    "achieved_at_ms INTEGER)"
+    "achieved_at_ms INTEGER, control TEXT NOT NULL DEFAULT '{}')"
 )
 
 
@@ -62,6 +65,12 @@ class SessionGoal:
     created_at_ms: int
     updated_at_ms: int
     achieved_at_ms: Optional[int]
+    revision: str = ""
+    checks: tuple[str, ...] = ()
+    wait_kind: str | None = None
+    next_check_ms: int | None = None
+    deadline_ms: int | None = None
+    completed_by: str | None = None
 
     @property
     def remaining(self) -> int:
@@ -81,6 +90,12 @@ class SessionGoal:
             "created_at_ms": self.created_at_ms,
             "updated_at_ms": self.updated_at_ms,
             "achieved_at_ms": self.achieved_at_ms,
+            "revision": self.revision,
+            "checks": list(self.checks),
+            "wait_kind": self.wait_kind,
+            "next_check_ms": self.next_check_ms,
+            "deadline_ms": self.deadline_ms,
+            "completed_by": self.completed_by,
         }
 
 
@@ -108,11 +123,36 @@ def _objective(text: Optional[str]) -> str:
 def _row(row: Any) -> Optional[SessionGoal]:
     if row is None:
         return None
-    return SessionGoal(*tuple(row))
+    *attrs, raw = tuple(row)
+    control = json.loads(raw)
+    control["checks"] = tuple(control.get("checks", ()))
+    return SessionGoal(*attrs, **control)
+
+
+def _control(checks, **state):
+    if (not isinstance(checks, tuple) or len(checks) > 8
+            or any(not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", key) for key in checks)
+            or len(set(checks)) != len(checks)):
+        raise ValueError("Expected up to eight distinct registered checks")
+    state.setdefault("revision", uuid.uuid4().hex)
+    return json.dumps(dict(checks=checks, **state))
+
+
+async def _schema(conn):
+    await conn.execute(_DDL)
+    columns = await conn.execute_fetchall("PRAGMA table_info(session_goals)")
+    if not any(row[1] == "control" for row in columns):
+        # Serialize first use of databases created before goal verification.
+        if not conn.in_transaction:
+            await conn.execute("BEGIN IMMEDIATE")
+        columns = await conn.execute_fetchall("PRAGMA table_info(session_goals)")
+        if not any(row[1] == "control" for row in columns):
+            await conn.execute("ALTER TABLE session_goals ADD COLUMN control TEXT NOT NULL DEFAULT '{}'")
+
 
 
 _COLUMNS = ("session_id, objective, status, max_continuations, continuations, note, outcome, "
-            "paused_reason, created_at_ms, updated_at_ms, achieved_at_ms")
+            "paused_reason, created_at_ms, updated_at_ms, achieved_at_ms, control")
 
 
 class GoalStore:
@@ -123,12 +163,14 @@ class GoalStore:
             raise ValueError("a memory database is required")
         self.db = db
 
-    async def _run(self, fn):
+    async def _run(self, fn, *, writing=False):
         from openagent_core.memory.artifacts import _connection
 
         async with _connection(self.db) as conn:
-            await conn.execute(_DDL)
             try:
+                if writing and not conn.in_transaction:
+                    await conn.execute("BEGIN IMMEDIATE")
+                await _schema(conn)
                 result = await fn(conn)
                 await conn.commit()
                 return result
@@ -147,7 +189,8 @@ class GoalStore:
         return await self._run(lambda conn: self._fetch(conn, session_id))
 
     async def set(self, session_id: str, objective: str, *,
-                  max_continuations: Optional[int] = None) -> SessionGoal:
+                  max_continuations: Optional[int] = None,
+                  checks: tuple[str, ...] = ()) -> SessionGoal:
         """Give the session a new active goal, replacing any previous one."""
         objective = _objective(objective)
         if not session_id or not objective:
@@ -160,19 +203,20 @@ class GoalStore:
         async def write(conn):
             await conn.execute(
                 "INSERT INTO session_goals (session_id, objective, status, max_continuations, continuations, "
-                "note, outcome, paused_reason, created_at_ms, updated_at_ms, achieved_at_ms) "
-                "VALUES (?, ?, 'active', ?, 0, NULL, NULL, NULL, ?, ?, NULL) "
+                "note, outcome, paused_reason, created_at_ms, updated_at_ms, achieved_at_ms, control) "
+                "VALUES (?, ?, 'active', ?, 0, NULL, NULL, NULL, ?, ?, NULL, ?) "
                 "ON CONFLICT(session_id) DO UPDATE SET objective=excluded.objective, status='active', "
                 "max_continuations=excluded.max_continuations, continuations=0, note=NULL, outcome=NULL, "
                 "paused_reason=NULL, created_at_ms=excluded.created_at_ms, updated_at_ms=excluded.updated_at_ms, "
-                "achieved_at_ms=NULL",
-                (session_id, objective, cap, now, now))
+                "achieved_at_ms=NULL, control=excluded.control",
+                (session_id, objective, cap, now, now, _control(checks)))
             return await self._fetch(conn, session_id)
 
-        return await self._run(write)
+        return await self._run(write, writing=True)
 
     async def update(self, session_id: str, *, objective: Optional[str] = None,
-                     max_continuations: Optional[int] = None) -> Optional[SessionGoal]:
+                     max_continuations: Optional[int] = None,
+                     checks: tuple[str, ...] | None = None) -> Optional[SessionGoal]:
         """Edit an existing goal without resetting its progress."""
         async def write(conn):
             goal = await self._fetch(conn, session_id)
@@ -184,41 +228,52 @@ class GoalStore:
             cap = goal.max_continuations if max_continuations is None else int(max_continuations)
             if not 0 <= cap <= MAX_MAX_CONTINUATIONS:
                 raise ValueError(f"max_continuations must be between 0 and {MAX_MAX_CONTINUATIONS}")
+            if goal.status == ACHIEVED and (new_objective != goal.objective or checks is not None):
+                raise ValueError("Set a new goal after completion")
+            if new_objective == goal.objective and checks is None and goal.wait_kind:
+                control = _control(goal.checks, revision=goal.revision, wait_kind=goal.wait_kind,
+                                   next_check_ms=goal.next_check_ms, deadline_ms=goal.deadline_ms)
+            else:
+                control = _control(goal.checks if checks is None else checks, completed_by=goal.completed_by)
             await conn.execute(
-                "UPDATE session_goals SET objective=?, max_continuations=?, updated_at_ms=? WHERE session_id=?",
-                (new_objective, cap, _now_ms(), session_id))
+                "UPDATE session_goals SET objective=?, max_continuations=?, updated_at_ms=?, control=? WHERE session_id=?",
+                (new_objective, cap, _now_ms(), control, session_id))
             return await self._fetch(conn, session_id)
 
-        return await self._run(write)
+        return await self._run(write, writing=True)
 
     async def _transition(self, session_id: str, status: str, *, allowed_from: tuple[str, ...],
                           outcome: Optional[str] = None, reason: Optional[str] = None,
-                          reset_budget: bool = False) -> Optional[SessionGoal]:
+                          reset_budget: bool = False, expected: SessionGoal | None = None,
+                          **state) -> Optional[SessionGoal]:
         async def write(conn):
             goal = await self._fetch(conn, session_id)
+            if expected is not None and goal != expected:
+                return None
             if goal is None or goal.status not in allowed_from:
                 return goal
             now = _now_ms()
             await conn.execute(
                 "UPDATE session_goals SET status=?, outcome=COALESCE(?, outcome), paused_reason=?, "
                 "continuations=CASE WHEN ? THEN 0 ELSE continuations END, "
-                "achieved_at_ms=CASE WHEN ?='achieved' THEN ? ELSE achieved_at_ms END, updated_at_ms=? "
+                "achieved_at_ms=CASE WHEN ?='achieved' THEN ? ELSE achieved_at_ms END, updated_at_ms=?, control=? "
                 "WHERE session_id=?",
                 (status, _clip(outcome, MAX_NOTE_CHARS), _clip(reason, MAX_NOTE_CHARS),
-                 1 if reset_budget else 0, status, now, now, session_id))
+                 1 if reset_budget else 0, status, now, now, _control(goal.checks, **state), session_id))
             return await self._fetch(conn, session_id)
 
-        return await self._run(write)
+        return await self._run(write, writing=True)
 
-    async def pause(self, session_id: str, reason: Optional[str] = None) -> Optional[SessionGoal]:
-        return await self._transition(session_id, PAUSED, allowed_from=(ACTIVE,), reason=reason)
+    async def pause(self, session_id: str, reason: Optional[str] = None, *, expected=None, manual=False) -> Optional[SessionGoal]:
+        return await self._transition(session_id, PAUSED, allowed_from=(ACTIVE, PAUSED), reason=reason,
+                                      expected=expected, wait_kind="user" if manual else None)
 
-    async def resume(self, session_id: str) -> Optional[SessionGoal]:
+    async def resume(self, session_id: str, *, expected=None) -> Optional[SessionGoal]:
         """Reactivate a paused goal with a fresh continuation budget."""
-        return await self._transition(session_id, ACTIVE, allowed_from=(PAUSED,), reset_budget=True)
+        return await self._transition(session_id, ACTIVE, allowed_from=(PAUSED,), reset_budget=True, expected=expected)
 
     async def complete(self, session_id: str, outcome: Optional[str] = None) -> Optional[SessionGoal]:
-        return await self._transition(session_id, ACHIEVED, allowed_from=(ACTIVE, PAUSED), outcome=outcome)
+        return await self._transition(session_id, ACHIEVED, allowed_from=(ACTIVE, PAUSED), outcome=outcome, completed_by="user")
 
     async def note(self, session_id: str, note: str) -> Optional[SessionGoal]:
         async def write(conn):
@@ -226,14 +281,14 @@ class GoalStore:
                                (_clip(note, MAX_NOTE_CHARS), _now_ms(), session_id))
             return await self._fetch(conn, session_id)
 
-        return await self._run(write)
+        return await self._run(write, writing=True)
 
     async def clear(self, session_id: str) -> bool:
         async def write(conn):
             cur = await conn.execute("DELETE FROM session_goals WHERE session_id=?", (session_id,))
             return cur.rowcount > 0
 
-        return await self._run(write)
+        return await self._run(write, writing=True)
 
     async def interrupted_by_restart(self) -> list[tuple[SessionGoal, str, bool]]:
         """Active goals whose latest run a runtime restart interrupted.
@@ -266,7 +321,7 @@ class GoalStore:
 
         return await self._run(read)
 
-    async def consume_continuation(self, session_id: str) -> Optional[SessionGoal]:
+    async def consume_continuation(self, session_id: str, *, expected_revision=None) -> Optional[SessionGoal]:
         """Take one automatic continuation from an active goal.
 
         Returns the goal after the increment, or ``None`` when the session has
@@ -276,6 +331,8 @@ class GoalStore:
         async def write(conn):
             goal = await self._fetch(conn, session_id)
             if goal is None or goal.status != ACTIVE:
+                return None
+            if expected_revision is not None and expected_revision != goal.revision:
                 return None
             now = _now_ms()
             if goal.continuations >= goal.max_continuations:
@@ -289,7 +346,7 @@ class GoalStore:
                 "WHERE session_id=? AND status='active'", (now, session_id))
             return await self._fetch(conn, session_id)
 
-        return await self._run(write)
+        return await self._run(write, writing=True)
 
 
 def system_block(goal: Optional[SessionGoal]) -> str:
@@ -319,7 +376,10 @@ def system_block(goal: Optional[SessionGoal]) -> str:
         "<session-goal>\n"
         "This conversation has an active goal set by the user:\n"
         f"{goal.objective}\n\n"
-        "Work toward it on your own across turns: when you would stop, the conversation "
+        + (f"Required independent checks: {', '.join(goal.checks)}. Your completion line requests "
+           "verification. Pending checks are polled automatically. Do not retry an external action.\n"
+           if goal.checks else "")
+        + "Work toward it on your own across turns: when you would stop, the conversation "
         "continues automatically until the goal is done. When it is fully achieved and "
         "verified, end your reply with a line `[goal: achieved] <one-line outcome>`. If only "
         "the user can unblock you (a decision, access, credentials), end your reply with a "
@@ -376,8 +436,6 @@ async def resume_after_restart(db: Any, *, authority: Any, submit: Any) -> list[
     already a resume (a restart loop), the goal pauses with the reason, so it
     never reads as active while nothing works on it. Nothing here raises.
     """
-    import uuid
-
     from openagent_core.contracts import RunRequest
 
     store = GoalStore(db)
@@ -391,7 +449,7 @@ async def resume_after_restart(db: Any, *, authority: Any, submit: Any) -> list[
         try:
             if was_resume:
                 await store.pause(session_id, "The runtime restarted twice while working on this goal. "
-                                              "Resume it or send a message to continue.")
+                                              "Resume it or send a message to continue.", expected=goal)
                 results.append({"session_id": session_id, "action": "paused", "reason": "repeated_restart"})
                 continue
             try:
@@ -400,10 +458,10 @@ async def resume_after_restart(db: Any, *, authority: Any, submit: Any) -> list[
                 context = None
             if context is None:
                 await store.pause(session_id, "The runtime restarted while working on this goal. "
-                                              "Resume it or send a message to continue.")
+                                              "Resume it or send a message to continue.", expected=goal)
                 results.append({"session_id": session_id, "action": "paused", "reason": "no_delegation"})
                 continue
-            current = await store.consume_continuation(session_id)
+            current = await store.consume_continuation(session_id, expected_revision=goal.revision)
             if current is None or current.status != ACTIVE:
                 results.append({"session_id": session_id, "action": "paused", "reason": "budget"})
                 continue
@@ -416,59 +474,182 @@ async def resume_after_restart(db: Any, *, authority: Any, submit: Any) -> list[
     return results
 
 
-_MARKER = re.compile(r"^[ \t>*_`-]*\[goal:\s*(achieved|blocked)\][ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+_MARKER = re.compile(r"(?:\*\*)?\[goal:\s*(achieved|blocked)\][ \t]+(.+)", re.IGNORECASE)
+_UNBOUND = object()
 
 
 def parse_marker(text: Optional[str]) -> Optional[tuple[str, str]]:
-    """The last ``[goal: achieved|blocked]`` line of a reply, as (kind, detail)."""
-    if not text:
+    """Only a standalone final line outside quotes and Markdown fences counts."""
+    lines = (text or "").rstrip().splitlines()
+    if not lines:
         return None
-    found = None
-    for match in _MARKER.finditer(text):
-        found = (match.group(1).lower(), match.group(2).strip().strip("`*_").strip())
-    return found
+    fence = ""
+    for line in lines[:-1]:
+        match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if match and not fence:
+            fence = match[1]
+        elif fence and re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
+            fence = ""
+    match = _MARKER.fullmatch(lines[-1]) if not fence else None
+    if not match:
+        return None
+    detail = match[2].removesuffix("**").strip()
+    return (match[1].lower(), detail) if detail else None
 
 
-async def decorate_system(db: Any, session_id: Optional[str], system: str) -> str:
-    """Append the active goal of ``session_id`` to a composed system prompt."""
-    if db is None or not session_id:
-        return system
-    try:
-        goal = await GoalStore(db).get(session_id)
-    except Exception:  # noqa: BLE001 - a goal must never break a turn
-        return system
-    block = system_block(goal)
-    return f"{system}\n\n{block}" if block else system
+def visible_reply(text):
+    """Keep control syntax out of the published answer, preserving literal examples."""
+    marker = parse_marker(text)
+    if not marker:
+        return text
+    lines = text.rstrip().splitlines(keepends=True)
+    return "".join(lines[:-1]) if len(lines) > 1 else marker[1]
 
 
-async def after_reply(db: Any, session_id: Optional[str], reply: Optional[str]) -> Optional[str]:
-    """Decide what happens when a turn in a goal session would end.
+class GoalStream:
+    """Hold only a possible control line. Normal model chunks go out immediately."""
 
-    Applies a ``[goal: achieved]`` / ``[goal: blocked]`` marker in ``reply``
-    and returns ``None`` (stop), or takes one automatic continuation and
-    returns its reminder. Sessions without an active goal always stop.
-    """
-    if db is None or not session_id:
+    def __init__(self):
+        self.pending = ""
+        self.start = True
+
+    def feed(self, chunk):
+        if not chunk:
+            return ""
+        text = self.pending + chunk
+        self.pending = ""
+        offset = text.rstrip().rfind("\n") + 1
+        tail = text[offset:]
+        if tail and (offset or self.start):
+            prefix = tail.lower()
+            if any(key.startswith(prefix) or prefix.startswith(key) for key in ("[goal:", "**[goal:")):
+                self.pending = tail
+                self.start = True
+                return text[:offset]
+        self.start = text.endswith("\n")
+        return text
+
+    def finish(self, raw):
+        if not self.pending:
+            return ""
+        published = visible_reply(raw)
+        return published[len(raw) - len(self.pending):]
+
+
+
+async def snapshot(db, session_id, system):
+    """Pin the objective shown to this exact turn, including absence of a goal."""
+    if db is not None and session_id:
+        try:
+            goal = await GoalStore(db).get(session_id)
+            block = system_block(goal)
+            return (f"{system}\n\n{block}" if block else system,
+                    goal.revision if goal and goal.status == ACTIVE else None)
+        except Exception:
+            # Missing optional goal storage must never authorize completion.
+            pass
+    return system, None
+
+
+async def decorate_system(db, session_id, system):
+    return (await snapshot(db, session_id, system))[0]
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """A trusted, read-only host check. Detail is a public receipt or brief failure reason."""
+    status: str  # passed, failed, process, external, user
+    detail: str
+    retry_seconds: int = 60
+
+
+async def _verify(store, goal, checks):
+    """No DB lock across host callbacks. The final transition compares the entire snapshot."""
+    async def transition(status, **kw):
+        return await store._transition(goal.session_id, status, allowed_from=(goal.status,), expected=goal, **kw)
+
+    if goal.deadline_ms and goal.deadline_ms <= _now_ms():
+        await transition(PAUSED, reason="Verification deadline expired.", wait_kind="user")
+        return None
+    from openagent_core.capabilities import run_read_probe
+
+    receipts = []
+    for key in goal.checks:
+        try:
+            result = await run_read_probe((checks or {})[key], goal)
+            if (not isinstance(result, CheckResult) or not isinstance(result.detail, str)
+                    or not result.detail.strip() or type(result.retry_seconds) is not int
+                    or result.status not in ("passed", "failed", "process", "external", "user")):
+                raise ValueError("Invalid verification result")
+        except Exception:
+            await transition(PAUSED, reason=f"Verification unavailable: {key}", wait_kind="user")
+            return None
+        detail = f"{key}: {result.detail.strip()[:200]}"
+        if result.status == "passed":
+            receipts.append(detail)
+        elif result.status == "failed" and goal.status == ACTIVE:
+            current = await store.consume_continuation(goal.session_id, expected_revision=goal.revision)
+            if current and current.status == ACTIVE:
+                return continuation_prompt(current) + "\nVerification failed. Inspect before retrying: " + detail
+            return None
+        elif result.status in ("external", "process"):
+            now = _now_ms()
+            deadline = goal.deadline_ms or now + 86_400_000
+            await transition(PAUSED, reason=detail, wait_kind=result.status, deadline_ms=deadline,
+                             revision=goal.revision,
+                             next_check_ms=min(deadline, now + 1000 * min(3600, max(5, result.retry_seconds))))
+            return None
+        else:
+            await transition(PAUSED, reason=detail, wait_kind="user")
+            return None
+    await transition(ACHIEVED, outcome=" | ".join(receipts), completed_by="verified", revision=goal.revision)
+    return None
+
+
+async def poll_checks(db, checks, *, limit=16):
+    """Recheck due process/external waits after a restart without creating a model turn."""
+    if type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("Check batch size must be between 1 and 64")
+    store = GoalStore(db)
+
+    async def due(conn):
+        rows = await conn.execute_fetchall(
+            f"SELECT {_COLUMNS} FROM session_goals WHERE status='paused' "
+            "AND json_extract(control,'$.next_check_ms')<=? ORDER BY json_extract(control,'$.next_check_ms') LIMIT ?",
+            (_now_ms(), limit))
+        return [_row(row) for row in rows]
+    goals = await store._run(due)
+    await asyncio.gather(*(_verify(store, goal, checks) for goal in goals if goal.checks))
+    return len(goals)
+
+
+async def after_reply(db, session_id, reply, *, revision=_UNBOUND, checks=None):
+    if db is None or not session_id or revision is None:
         return None
     try:
         store = GoalStore(db)
         goal = await store.get(session_id)
-        if goal is None or goal.status != ACTIVE:
+        if goal is None or goal.status != ACTIVE or (revision is not _UNBOUND and goal.revision != revision):
             return None
         marker = parse_marker(reply)
+        # A check may already know we are waiting on a process, even if
+        # the model stopped without emitting a control line.
+        if goal.checks and (marker is None or marker[0] == "achieved"):
+            return await _verify(store, goal, checks)
         if marker is not None:
             kind, detail = marker
             if kind == "achieved":
-                await store.complete(session_id, detail or None)
+                await store._transition(session_id, ACHIEVED, allowed_from=(ACTIVE,), outcome=detail,
+                                        expected=goal, completed_by="model")
             else:
-                await store.pause(session_id, detail or "The agent needs input from the user.")
+                await store._transition(session_id, PAUSED, allowed_from=(ACTIVE,), reason=detail,
+                                        expected=goal, wait_kind="user")
             return None
-        goal = await store.consume_continuation(session_id)
-    except Exception:  # noqa: BLE001 - a goal must never break a turn
+        goal = await store.consume_continuation(session_id, expected_revision=goal.revision)
+    except Exception:
+        # Optional goal storage may be unavailable, never imply success on error.
         return None
-    if goal is None or goal.status != ACTIVE:
-        return None
-    return continuation_prompt(goal)
+    return continuation_prompt(goal) if goal and goal.status == ACTIVE else None
 
 
 def describe(goal: Optional[SessionGoal]) -> str:
@@ -477,6 +658,10 @@ def describe(goal: Optional[SessionGoal]) -> str:
         return "No goal for this conversation. Set one with /goal <objective>."
     lines = [f"Goal ({goal.status}): {goal.objective}",
              f"Automatic continuations: {goal.continuations} of {goal.max_continuations}"]
+    if goal.checks:
+        lines.append("Checks: " + ", ".join(goal.checks))
+    if goal.completed_by:
+        lines.append("Completed by: " + goal.completed_by)
     if goal.note:
         lines.append(f"Last note: {goal.note}")
     if goal.status == PAUSED and goal.paused_reason:

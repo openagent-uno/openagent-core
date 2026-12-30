@@ -19,6 +19,7 @@ from .lease import MutatingLease
 from openagent_tool_protocol.manifests import build_manifest_lock
 from .mcp_stdio import MCPStdioServer
 from .paths import HostPaths
+from .file_history import FileHistory
 from openagent_tool_protocol.types import (
     CapabilityServer,
     HostError,
@@ -67,8 +68,10 @@ class CapabilityHost:
         external_restart_limit: int = 5,
         external_restart_initial_delay: float = 0.25,
         external_restart_max_delay: float = 5.0,
+        file_history: FileHistory | None = None,
     ):
         self.paths = paths
+        self.file_history = file_history
         self.allow_plugins = allow_plugins
         self.process_environment = dict(process_environment or {})
         self.consent_store = ConsentStore(self.paths)
@@ -739,6 +742,8 @@ class CapabilityHost:
                 async def invoke_provider() -> ToolResult:
                     token = current_principal.set(principal)
                     try:
+                        if self.file_history and mutating and server in self._registered_names:
+                            return await self.file_history.dispatch(self, provider, principal, server, tool, args)
                         return await provider.call(tool, args)
                     finally:
                         current_principal.reset(token)

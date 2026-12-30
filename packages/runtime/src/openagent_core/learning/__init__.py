@@ -1,14 +1,17 @@
 """Background loops that keep the agent's memory healthy.
 
 Submodules:
+  `preferences`        — user-inspectable typed settings for direct private
+                          turns. The optional host callback returns catalogue
+                          choices only. Notes and procedures remain in the vault
+                          and approved review library.
   ``vault_reminder``    — per-session memory-checkpoint nudge prepended to the
                           user turn, enforcing the §5 discipline ("after any
                           meaningful learning, the agent writes to the vault").
                           Pure prompt text: no model call, no provider.
   ``curator``           — housekeeping: prune dormant sessions, snapshot the DB.
 
-Neither calls a model, so this package no longer holds a provider seam at all
-— see below.
+These modules require no additional model provider.
 
 THE DREAM LOOP IS GONE, AND DREAM MODE IS NOT (v0.16.1)
 -------------------------------------------------------

@@ -125,6 +125,12 @@ with authenticated read-only discovery and unchanged original execution bounds.
 
 ## Architecture and use
 
+- [Personal learning and preference controls](personal-learning.md)
+  ([local qualification](qualification/personal-learning-and-automation.md))
+- [Session goals and independent verification](session-goal.md)
+- [Change-only scheduled work](change-monitors.md)
+- [Optional local edit history](../packages/capability-host/README.md#local-edit-history)
+
 - [Beta169 SQLite writer contention and MCP recovery](releases/v1.1.0-beta.169.md).
 
 - [Beta168 PostgreSQL worker renewal, health and replacement](releases/v1.1.0-beta.168.md).

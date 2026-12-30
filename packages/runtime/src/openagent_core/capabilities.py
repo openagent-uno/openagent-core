@@ -22,9 +22,18 @@ class TransientToolTransportError(ConnectionError):
         super().__init__("The tool transport is temporarily unavailable")
 
 
-# Only a trusted registered WaitStep enters this scope. Empty effects by itself
+# Only trusted wait steps, goal checks and monitors enter this scope. Empty effects by itself
 # is not a read-only assertion (many remote catalogs omit effect metadata).
 _repeatable_read_probe = ContextVar("openagent_repeatable_read_probe", default=False)
+
+
+async def run_read_probe(callback, argument):
+    """Run a trusted observation under the same capability boundary as a WaitStep."""
+    token = _repeatable_read_probe.set(True)
+    try:
+        return await asyncio.wait_for(callback(argument), timeout=10)
+    finally:
+        _repeatable_read_probe.reset(token)
 
 
 class ToolPreconditionFailed(ValueError):

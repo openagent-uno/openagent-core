@@ -78,7 +78,7 @@ COMMAND_SPECS = (
     ChatCommandSpec("compact", "Summarize & compress the conversation to free up context", "fold older turns into a recap to free context"),
     ChatCommandSpec("model", "Switch the model for this conversation", "list configured models or switch: /model <id>", arg_source="models"),
     ChatCommandSpec("goal", "Give this conversation a goal the agent keeps working on until done",
-                    "/goal <objective> | status | pause | resume | done | clear | max <n>"),
+                    "/goal <objective> | status | pause | resume | done | clear | max <n> | verify <check...>"),
 )
 
 COMMAND_MAP = {spec.name: spec for spec in COMMAND_SPECS}
@@ -423,7 +423,7 @@ class ChatCommandService:
         if word in ("", "status", "show"):
             return ChatCommandResult(session_goal.describe(await store.get(session_id)))
         if word == "pause":
-            goal = await store.pause(session_id, "Paused by the user.")
+            goal = await store.pause(session_id, "Paused by the user.", manual=True)
             return ChatCommandResult(session_goal.describe(goal) if goal else "No goal to pause.")
         if word == "resume":
             goal = await store.resume(session_id)
@@ -439,6 +439,18 @@ class ChatCommandService:
         if word in ("clear", "off", "remove", "delete"):
             removed = await store.clear(session_id)
             return ChatCommandResult("Goal cleared." if removed else "No goal to clear.")
+        checks = getattr(getattr(self.agent, "extensions", None), "goal_checks", None) or {}
+        # Preserve ordinary objectives such as "verify the build" in hosts
+        # without check bindings and when a session has no goal yet.
+        if checks and (word == "verify" or word.startswith("verify ")) and await store.get(session_id):
+            keys = tuple(arg.split()[1:])
+            if not keys or any(key not in checks for key in keys):
+                return ChatCommandResult("Use /goal verify with registered check names.", FAILED)
+            try:
+                goal = await store.update(session_id, checks=keys)
+            except ValueError as exc:
+                return ChatCommandResult(str(exc), FAILED)
+            return ChatCommandResult(session_goal.describe(goal))
         if word.startswith("max"):
             parts = arg.split()
             if len(parts) != 2 or not parts[1].isdigit():

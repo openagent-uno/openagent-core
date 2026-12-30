@@ -54,6 +54,8 @@ class AgentExecutor:
         self.owns_agent = owns_agent
         self.request_scope = request_scope
         self.command_handler = command_handler
+        from .learning.preferences import RecentAnswers
+        self._recent_answers = RecentAnswers()
         self.require_final_answer = require_final_answer
 
     async def start(self, runtime: Runtime) -> None:
@@ -118,7 +120,12 @@ class AgentExecutor:
                     raise ValueError('The host selected an unknown operation')
                 return await run_operation(runtime, request, context, operation, invocation,
                                            self._resolve_operation, self._operation_inference)
-        return await self._execute_agent(resolved, context, runtime)
+        from .learning.preferences import bind, prepare
+        defaults = await prepare(self.agent, request, context, runtime, self._recent_answers)
+        if isinstance(defaults, str):
+            return defaults
+        with bind(context, request.run_id, defaults):
+            return await self._execute_agent(resolved, context, runtime)
 
 
     async def _execute_agent(self, request, context, runtime):

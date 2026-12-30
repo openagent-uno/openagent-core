@@ -1814,7 +1814,7 @@ class Agent:
         # call tools that operate on its own session (e.g. pin_session).
         system = await self._compose_run_prompt(session_id=session_id)
         from openagent_core import session_goal as _session_goal
-        system = await _session_goal.decorate_system(self._db, session_id, system)
+        system, goal_revision = await _session_goal.snapshot(self._db, session_id, system)
 
         # AgentOS-aligned media handling: split attachments by MIME and
         # construct typed runtime media objects (Image / Audio / Video /
@@ -1988,7 +1988,8 @@ class Agent:
                         # continues it with a reminder instead (bounded by the
                         # goal's own continuation budget, not the shell cap).
                         goal_input = await _session_goal.after_reply(
-                            self._db, session_id, answer_text)
+                            self._db, session_id, answer_text, revision=goal_revision,
+                            checks=getattr(self.extensions, "goal_checks", None))
                         if goal_input is None:
                             break
                         elog("agent.run.goal_continue", session_id=session_id, iter=iter_count)
@@ -2053,7 +2054,10 @@ class Agent:
             response_len=len((last_response.content if last_response else "") or ""),
         )
         from openagent_core.stream.presentation import assistant_text
-        return assistant_text((last_response.content if last_response else "") or "") or "(Done — no final message was returned.)"
+        content = (last_response.content if last_response else "") or ""
+        if goal_revision is not None:
+            content = _session_goal.visible_reply(content)
+        return assistant_text(content) or "(Done — no final message was returned.)"
 
     async def run_stream(
         self,
@@ -2226,7 +2230,7 @@ class Agent:
         await _status("Loading context...")
         system = await self._compose_run_prompt(session_id=session_id)
         from openagent_core import session_goal as _session_goal
-        system = await _session_goal.decorate_system(self._db, session_id, system)
+        system, goal_revision = await _session_goal.snapshot(self._db, session_id, system)
 
         # AgentOS-aligned media: see ``_run_inner`` above for the full
         # rationale. Same per-MIME split + content=bytes construction.
@@ -2293,6 +2297,7 @@ class Agent:
             while True:
                 final_answer = None  # Never reuse a prior autoloop iteration.
                 iter_mark = len(accumulated)
+                goal_stream = _session_goal.GoalStream() if goal_revision is not None else None
                 iter_count += 1
                 if iter_count > cap:
                     elog("agent.run_stream.autoloop_cap_hit",
@@ -2394,7 +2399,19 @@ class Agent:
                             if not delta:
                                 continue
                             accumulated.append(delta)
-                            yield {"kind": "delta", "text": delta}
+                            public = goal_stream.feed(delta) if goal_stream else delta
+                            if public:
+                                yield {"kind": "delta", "text": public}
+                    if goal_stream:
+                        raw_reply = "".join(accumulated[iter_mark:])
+                        tail = goal_stream.finish(raw_reply)
+                        if tail:
+                            yield {"kind": "delta", "text": tail}
+                        if raw_reply:
+                            accumulated[iter_mark:] = [_session_goal.visible_reply(raw_reply)]
+                        control_reply = final_answer["text"] if final_answer is not None else raw_reply
+                        if final_answer is not None:
+                            final_answer = {**final_answer, "text": _session_goal.visible_reply(control_reply)}
                 finally:
                     reset_delegation_context(delegation_tokens)
                     reset_author_context(author_token)
@@ -2423,10 +2440,10 @@ class Agent:
                         )
                     if not events:
                         # Same session-goal continuation as ``_run_inner``.
-                        reply_text = (final_answer["text"] if final_answer is not None
-                                      else "".join(accumulated[iter_mark:]))
+                        reply_text = control_reply if goal_stream else ""
                         goal_input = await _session_goal.after_reply(
-                            self._db, session_id, reply_text)
+                            self._db, session_id, reply_text, revision=goal_revision,
+                            checks=getattr(self.extensions, "goal_checks", None))
                         if goal_input is None:
                             break
                         elog("agent.run_stream.goal_continue", session_id=session_id, iter=iter_count)
@@ -2847,6 +2864,8 @@ class Agent:
         runtime, context, run_id = current_runtime(), current_execution_context(), current_run_id()
         # Capture before any await; an unrelated turn can evict the diagnostic cache.
         prompt_receipt = self.prompt_receipt(session_id)
+        from openagent_core.learning.preferences import prompt as preference_prompt
+        text += preference_prompt(context, run_id)
         # The map of what this turn can use: every authorized capability source
         # with its use case, target and (for small sources) tool names. Without
         # it the deferred catalog shows the model only the discovery tools.

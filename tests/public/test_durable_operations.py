@@ -333,18 +333,25 @@ class DurableOperationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.grants.calls, 2)
         self.assertEqual(len(self.submissions), 1)
 
+    async def _start_pending_handoff(self, runtime):
+        # The handoff needs a persisted receipt. A wall clock deadline can
+        # expire during admission before the first tool call has even started.
+        await runtime.submit(self.request(), self.context)
+        initial = await runtime.wait('run-a', self.context)
+        self.assertEqual((initial.status, initial.output['reason']), ('timed_out', 'operation_pending'))
+        self.assertEqual(len(self.submissions), 1)
+
     async def test_explicit_handoff_reads_existing_receipt_without_new_submission(self):
         ready = False
 
         async def read(args, context):
             self.assertEqual(args, {'id': 'receipt-a'})
             if not ready:
-                await asyncio.Future()
+                raise OperationPending(retry_after_seconds=.1)
             return {'ready': True}
 
         runtime, runner = await self.runtime(read)
-        await runtime.submit(replace(self.request(), deadline_seconds=.15), self.context)
-        self.assertEqual((await runtime.wait('run-a', self.context)).status, 'timed_out')
+        await self._start_pending_handoff(runtime)
         self.assertEqual(self.grants.calls, 0)
         ready = True
         request = RunRequest('run-b', 'session-a', 'handoff-a', json.dumps({'handoff': 'run-a'}))
@@ -360,11 +367,10 @@ class DurableOperationsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_handoff_cannot_change_input_or_identity(self):
         async def read(args, context):
-            await asyncio.Future()
+            raise OperationPending(retry_after_seconds=.1)
 
         runtime, runner = await self.runtime(read)
-        await runtime.submit(replace(self.request(), deadline_seconds=.15), self.context)
-        await runtime.wait('run-a', self.context)
+        await self._start_pending_handoff(runtime)
         request = RunRequest('run-b', 'session-a', 'handoff-a', json.dumps({'handoff': 'run-a', 'inputs': {'produce': 'other'}}))
         with self.assertRaises(PermissionError):
             await runner.submit(request, self.context)
@@ -410,15 +416,15 @@ class DurableOperationsTests(unittest.IsolatedAsyncioTestCase):
         async def read(args, context):
             nonlocal reads
             reads += 1
-            if reads > 1:
-                handed_off.set()
+            if reads == 1:
+                raise OperationPending(retry_after_seconds=.1)
+            handed_off.set()
             if not ready:
                 await asyncio.Future()
             return {'ready': True}
 
         runtime, runner = await self.runtime(read)
-        await runtime.submit(replace(self.request(), deadline_seconds=.15), self.context)
-        await runtime.wait('run-a', self.context)
+        await self._start_pending_handoff(runtime)
         await runner.submit(RunRequest('run-b', 'session-a', 'handoff-a', json.dumps({'handoff': 'run-a'})), self.context)
         await asyncio.wait_for(handed_off.wait(), 3)
         await runtime.close()

@@ -81,3 +81,11 @@ The editor can request `notes` with `limit` and the returned `next_cursor` as
 and the recorded edit timestamp in seconds. An unknown source date is null.
 `search/files` matches literal case-insensitive path substrings and returns
 the filename metadata. Content search continues to use the full-text index.
+
+
+## Personal defaults
+
+[Personal learning](personal-learning.md) uses a separate typed resource for
+private presentation and workflow settings. It never writes a shared note.
+The host can withhold the feature by rejecting that resource. The engine
+requires current read and publication authorization for each reuse.

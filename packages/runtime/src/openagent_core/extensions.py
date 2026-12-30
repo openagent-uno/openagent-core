@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from .contracts import ExecutionContext
+    from .learning.preferences import Observation
+    from .session_goal import CheckResult, SessionGoal
+    from .task_monitor import TaskMonitor
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,3 +20,6 @@ class EngineExtensions:
     output_retainer: Callable[[str, int], str] | None = None
     content_validator: Callable[..., Awaitable[Mapping[str, Any] | None]] | None = None
     execution_profile_selector: Callable[..., Awaitable[bool]] | None = None
+    preference_extractor: Callable[[ExecutionContext, str], Awaitable[Sequence[Observation]]] | None = None
+    goal_checks: Mapping[str, Callable[[SessionGoal], Awaitable[CheckResult]]] | None = None
+    task_monitors: Mapping[str, TaskMonitor] | None = None

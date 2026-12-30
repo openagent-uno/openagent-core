@@ -325,6 +325,7 @@ class Scheduler:
         if unknown:
             raise ValueError("Unknown automation domains: " + ", ".join(sorted(unknown)))
         self._task: asyncio.Task | None = None
+        self._goal_poll: asyncio.Task | None = None
         # Dedicated loop that drains ``status='cancelling'`` rows. Kept
         # separate from ``_task`` so the heavy due-task scan stays on its
         # 30 s cadence while stop requests get acted on within seconds.
@@ -436,6 +437,11 @@ class Scheduler:
             except asyncio.CancelledError:
                 pass
             self._cancel_task = None
+        # Read-only verification can be retried on restart. Do not hold shutdown for a probe.
+        if self._goal_poll is not None:
+            self._goal_poll.cancel()
+            await asyncio.gather(self._goal_poll, return_exceptions=True)
+            self._goal_poll = None
         # Let in-flight runs finish — matches the existing fire-and-forget
         # semantics of ``run_task``. Cancelling here would strand
         # ``workflow_runs`` rows in ``running`` and lose ai-prompt
@@ -577,6 +583,11 @@ class Scheduler:
         while True:
             try:
                 await self._check_and_run()
+                checks = getattr(getattr(self.agent, "extensions", None), "goal_checks", None)
+                if ("scheduler" in self.enabled_domains and checks
+                        and (self._goal_poll is None or self._goal_poll.done())):
+                    from openagent_core.session_goal import poll_checks
+                    self._goal_poll = self._spawn_workflow(poll_checks(self.db, checks))
             except Exception as e:
                 elog("scheduler.loop_error", level="error", error=str(e))
             await asyncio.sleep(CHECK_INTERVAL)
@@ -1098,9 +1109,9 @@ class Scheduler:
 
             store = GoalStore(self.db)
             goal = await store.get(session_id)
-            if goal is None or goal.status != PAUSED:
+            if goal is None or goal.status != PAUSED or goal.wait_kind or goal.checks:
                 return
-            await store.resume(session_id)
+            await store.resume(session_id, expected=goal)
         except Exception as exc:  # noqa: BLE001 - a goal must never fail a firing
             elog("scheduler.loop_goal_resume_failed", level="warning", session_id=session_id, error=str(exc))
             return
@@ -1358,6 +1369,25 @@ class Scheduler:
             # skips the model entirely. It is checked here, inside the try, so
             # the task_runs row records the outcome exactly like any firing.
             from openagent_core.core import task_directive
+
+            automatic = trigger == "schedule" or trigger.startswith(_TASK_RETRY_TRIGGER_PREFIX)
+            if target_session and automatic:
+                from openagent_core.session_goal import GoalStore, PAUSED
+
+                goal = await GoalStore(self.db).get(target_session)
+                if goal and goal.status == PAUSED and (goal.wait_kind or goal.checks):
+                    await self._record_task_finish(finish_run_id, task, status="skipped", output="goal_paused")
+                    return
+
+            monitors = getattr(getattr(self.agent, "extensions", None), "task_monitors", None)
+            monitor = (monitors or {}).get(task["id"])
+            if monitor is not None and context is None and not task_dry_run and automatic:
+                observation, fields = await monitor.observe(self.db, task, run_id)
+                if observation in ("no_change", "busy"):
+                    await self._record_task_finish(finish_run_id, task, status="skipped", output=observation)
+                    return
+                # Only host-defined field names enter the prompt. Never interpolate source data.
+                effective_prompt += f"\nMonitor ({observation}): " + ", ".join(fields)
 
             extension = getattr(getattr(self.agent, "extensions", None), "scheduled_handler", None)
             if extension is not None:

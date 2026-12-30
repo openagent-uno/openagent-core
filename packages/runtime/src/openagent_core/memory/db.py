@@ -207,6 +207,29 @@ CREATE INDEX IF NOT EXISTS idx_taskruns_task    ON task_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_taskruns_started ON task_runs(started_at);
 CREATE INDEX IF NOT EXISTS idx_taskruns_status  ON task_runs(status);
 
+-- Bounded, per-principal settings. Only catalogue values are accepted.
+-- active is 0 for a candidate, 1 for the current choice and -1 for undo.
+CREATE TABLE IF NOT EXISTS learned_defaults (
+ scope TEXT NOT NULL, slot TEXT NOT NULL, active INTEGER NOT NULL,
+ choice TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT NOT NULL, revision TEXT NOT NULL,
+ PRIMARY KEY(scope,slot,active));
+CREATE TABLE IF NOT EXISTS personal_learning_pauses (scope TEXT PRIMARY KEY);
+
+-- Observation and successful completion are one commit. A cancellation or a
+-- failed child leaves the previous observation available on the next firing.
+CREATE TABLE IF NOT EXISTS task_observations (
+    task_id TEXT PRIMARY KEY REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL, baseline TEXT NOT NULL, owner TEXT UNIQUE, pending TEXT
+);
+CREATE TRIGGER IF NOT EXISTS settle_task_observation AFTER UPDATE OF status ON task_runs
+WHEN NEW.status NOT IN ('running','cancelling')
+BEGIN
+    UPDATE task_observations
+       SET baseline=CASE WHEN NEW.status='success' AND pending IS NOT NULL THEN pending ELSE baseline END,
+           owner=NULL, pending=NULL
+     WHERE task_id=NEW.task_id AND owner=NEW.id;
+END;
+
 -- On-demand "run now" requests for scheduled tasks. The scheduler MCP
 -- subprocess (and any other out-of-process caller) drops a row here to
 -- ask the main OpenAgent process to fire a task immediately, out of band
@@ -7223,6 +7246,8 @@ class MemoryDB:
         "conversation_embeddings",
         "user_profiles",
         "vault_save_reminders",
+        "learned_defaults",
+        "session_goals",
     )
 
     async def purge_session(self, session_id: str) -> None:

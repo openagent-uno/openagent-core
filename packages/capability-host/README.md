@@ -26,3 +26,45 @@ bounded restart supervisor. `idle_stopped` reports the state. The default,
 A child that owns other processes (for example a browser) must stop them on
 `SIGTERM`; the adapter terminates only its direct child and kills it after three
 seconds.
+
+## Local edit history
+
+A trusted desktop host may enroll a dedicated workspace for local file edits.
+Use a private state directory outside the workspace. Explicitly exclude
+secrets, private data and any file the operator does not want copied.
+
+```python
+from openagent_capability_host import CapabilityHost, FileHistory
+
+history = FileHistory(root, include=lambda p: p.suffix in {".txt", ".md"}, keep=32)
+host = CapabilityHost(paths=paths, servers=servers, file_history=history)
+# After a successful, authorized call with a checkpoint receipt
+key = result.meta["openagent/checkpoint"]
+relative_path, before, current = await history.preview(host, principal, key)
+# Only after explicit operator confirmation
+await history.restore(host, principal, key)
+```
+
+Only registered local `filesystem.write_file`, `filesystem.edit_file`,
+`editor.edit` and `editor.apply_patch` mutations participate. Enrollment
+rejects paths outside the workspace or inclusion policy, dot files, symlinks,
+hard links and oversized inputs. The default capture bound is 2 MiB.
+Other providers, shell commands and dry runs have no checkpoints. An
+unchanged file has no receipt. A write that succeeds but cannot be sealed
+returns `openagent/checkpoint_unavailable`. Retrying a completed mutation
+can repeat its effects.
+
+The internal SQLite database stores original bytes, paths, principal and
+post-edit digests, with at most `keep` sealed entries and one pending capture.
+Protect the state directory and backups accordingly. Preview and restore
+are trusted operator APIs. Never expose them or the saved bytes to a model.
+Both require current consent, provider access, principal identity and the
+post-edit content. Restore replaces the file atomically or removes a new file.
+It rechecks for conflicting edits immediately before replacement. Coordinate
+other processes editing the workspace, since an external writer can race
+the final filesystem operation. Ownership, ACLs and extended attributes are
+outside this byte-level undo contract.
+
+`tests/test_file_history.py` exercises the real optional filesystem and editor
+providers, retention, invalid paths, consent, conflicting writes, replay and
+restart. Those provider tests require the corresponding Tools packages.
