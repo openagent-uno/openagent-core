@@ -257,7 +257,7 @@ class AgentExecutor:
                             )
                             db = getattr(self.agent, "memory_db", None)
                             parts, attachments = [], []
-                            unavailable = False
+                            unavailable = set()
                             for part in parsed.parts:
                                 if part["kind"] == "ui_view":
                                     validator = getattr(getattr(self.agent, "extensions", None), "content_validator", None)
@@ -274,6 +274,7 @@ class AgentExecutor:
                                 value = part["attachment"]
                                 if not policy.permits(value["type"]):
                                     continue
+                                marker = (value["type"], value["path"])
                                 artifact_marker = value["path"].startswith(SESSION_ARTIFACT_PREFIX)
                                 original = None
                                 try:
@@ -292,7 +293,7 @@ class AgentExecutor:
                                         if original is None and has_document_exposure():
                                             matches = await document_turn_originals(db, runtime, context, artifact_id=artifact_id)
                                             if not matches:
-                                                unavailable = True
+                                                unavailable.add(marker)
                                                 continue
                                             original = matches[0]
                                         value = {"artifact_id": artifact_id}
@@ -301,7 +302,7 @@ class AgentExecutor:
                                         # publication fence as send_file_to_user.
                                         await require_unprotected_execution("Attachment delivery")
                                 except PermissionError:
-                                    unavailable = True
+                                    unavailable.add(marker)
                                     continue
                                 ref = original
                                 if ref is None and db is not None:
@@ -363,18 +364,18 @@ class AgentExecutor:
                                     ref = await session_output_reference(db, tenant_id=context.tenant_id,
                                         session_id=context.session_id, value=value, link=True)
                                 if ref is None:
-                                    # Tool previews can be present in the aggregate
-                                    # stream without being selected for delivery.
-                                    # Their absence must not taint the final answer.
-                                    answer = event.get("final_answer")
-                                    selected = (parse_response_content(answer.get("text", ""),
-                                        allow_inline_ui=False).attachments if isinstance(answer, dict) else None)
-                                    unavailable = unavailable or selected is None or part["attachment"] in selected
+                                    unavailable.add(marker)
                                 else:
                                     attachments.append(ref)
                                     parts.append({"kind": "attachment", "attachment": ref})
                                     attachment_bindings.append((part["attachment"], ref))
                             final_text = parsed.text
+                            # A denied tool preview need not be a failed delivery.
+                            # Without a separate final answer the aggregate is the reply.
+                            answer = event.get("final_answer")
+                            if unavailable and isinstance(answer, dict) and isinstance(answer.get("text"), str):
+                                selected = parse_response_content(answer["text"], allow_inline_ui=False).attachments
+                                unavailable.intersection_update((a["type"], a["path"]) for a in selected)
                             if unavailable:
                                 note = "An attachment is unavailable: no authorized file publisher could deliver it."
                                 final_text += ("\n\n" if final_text else "") + note

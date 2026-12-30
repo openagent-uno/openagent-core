@@ -93,7 +93,10 @@ text-only final therefore has no media, even when earlier narration or a tool
 preview referenced an admitted input image. Explicit final forwarding of an
 admitted file and generated output remain supported through the same normal
 permissions. An unbound or unavailable final marker produces an explicit
-unavailable notice, without reading an arbitrary path. Final media retain
+unavailable notice, without reading an arbitrary path. If access to an
+intermediate preview is denied, the transcript shows a delivery warning only
+when the final answer selected that exact marker. Legacy streams without a
+separate final answer keep the original warning. Final media retain
 their authored order and canonical duplicate refs are sent once. The original
 mixed-content transcript keeps its full ordering.
 Attachment references are path-free; markers do not grant filesystem access.

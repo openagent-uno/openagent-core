@@ -105,6 +105,63 @@ class NormalDeliveryPaths(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(expected, [ref["artifact_id"] for ref in refreshed["final_answer"]["attachments"]])
                 self.assertEqual(len(done["attachments"]), len(refreshed["attachments"]))
 
+    async def test_denied_preview_warns_only_for_selected_or_legacy_delivery(self):
+        from unittest.mock import AsyncMock, patch
+        from openagent_core.engine import AgentExecutor
+        from openagent_core.workspace_administration import SessionInspection
+
+        prefix, reply = "Checking. ", "All done."
+        journal = [{"role": "assistant", "content": text} for text in (prefix, reply)]
+        for marker in ("[IMAGE:/private/preview.png]", "[FILE:artifact:missing-original]"):
+            for mode in ("preview", "selected", "legacy", "with-file"):
+                with self.subTest(marker=marker, mode=mode):
+                    final = reply
+                    if mode == "selected":
+                        final += marker
+                    if mode == "with-file":
+                        final += f"[FILE:{self.generated['path']}]"
+                    frame = {"kind": "done", "text": prefix + ("" if mode == "selected" else marker) + final}
+                    if mode != "legacy":
+                        frame["final_answer"] = {"text": final}
+
+                    class Agent:
+                        memory_db = self.db
+                        async def run_stream(_self, *args, **kwargs): yield frame
+
+                    append = AsyncMock()
+                    runtime = SimpleNamespace(authorize=AsyncMock(), services=SimpleNamespace(
+                        authorizer=self.policy, store=SimpleNamespace(append_event=append)))
+                    opaque = marker.startswith("[FILE:")
+                    with (
+                        patch("openagent_core.memory.vault.privacy.require_unprotected_execution",
+                              side_effect=[None] if opaque else [PermissionError(), None]) as gate,
+                        patch("openagent_core.memory.document_exposure.has_document_exposure", return_value=opaque),
+                        patch("openagent_core.artifacts._resolve_document_output", return_value=None),
+                        patch("openagent_core.artifacts.document_turn_originals", return_value=[]) as originals,
+                    ):
+                        result = await AgentExecutor(Agent()).execute(self.request, self.ctx, runtime)
+                    (originals if opaque else gate).assert_awaited()
+                    done = append.await_args.args[-1]
+                    self.assertNotIn("/private/", str(done))
+                    self.assertNotIn("missing-original", str(done))
+                    expected = [self.generated["artifact_id"]] if mode == "with-file" else []
+                    self.assertEqual(expected, [ref["artifact_id"] for ref in done["attachments"]])
+                    reopened = await SessionInspection(self.db, self.policy)._public_output_frame(
+                        self.ctx, "session", done, journal_messages=journal if mode == "preview" else None)
+                    warnings = int(mode in ("selected", "legacy"))
+                    for text in (result, done["text"], reopened["text"],
+                                 "".join(p.get("text", "") for p in done["parts"])):
+                        self.assertEqual(warnings, text.count("attachment is unavailable"))
+                    if mode == "preview":
+                        self.assertEqual(reply, reopened["text"])
+                    for output in (done, reopened):
+                        if mode == "legacy":
+                            self.assertIsNone(output["final_answer"])
+                        else:
+                            answer = output["final_answer"]
+                            self.assertEqual(warnings, answer["text"].count("attachment is unavailable"))
+                            self.assertEqual(expected, [ref["artifact_id"] for ref in answer["attachments"]])
+
     async def test_stream_session_keeps_full_transcript_but_delivers_only_final_selection(self):
         from openagent_core.stream.session import StreamSession
         from openagent_core.stream.collector import StreamCollector, fold_outbound_event
