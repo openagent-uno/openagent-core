@@ -4,6 +4,32 @@ from __future__ import annotations
 from .result_attribution import RESULT_ATTRIBUTION_EVENT
 
 
+def mask_assistant_frame(frame: dict) -> dict:
+    """Project assistant prose only, after validating markers, refs and attribution."""
+    from .stream.presentation import mask_assistant_content
+
+    def project(message):
+        if message.get("role", "assistant") != "assistant":
+            return message
+        result = message
+        for key in ("text", "parts"):
+            value = message.get(key)
+            masked = mask_assistant_content(list(value) if isinstance(value, tuple) else value)
+            if masked is not value:
+                if result is message:
+                    result = dict(message)
+                result[key] = masked
+        return result
+
+    result = project(frame)
+    answer = frame.get("final_answer")
+    if frame.get("role", "assistant") == "assistant" and isinstance(answer, dict):
+        selected = project(answer)
+        if selected is not answer:
+            return {**result, "final_answer": selected}
+    return result
+
+
 def tool_presentation_binding(binding):
     """Copy only saved source presentation hints; these never grant authority."""
     import copy
@@ -541,7 +567,7 @@ def expand_run_messages(
         if "parts" not in entry and (entry.get("attachments") or canonical is not None or original is not None and role == "user"):
             entry["parts"] = ([{"kind": "text", "text": entry["text"]}] if entry["text"] else []) + [
                 {"kind": "attachment", "attachment": ref} for ref in entry.get("attachments", ())]
-        out.append(entry)
+        out.append(mask_assistant_frame(entry) if role == "assistant" else entry)
 
     # Any member_responses that weren't spliced inline (e.g. the
     # leader's stored messages don't carry the delegate result, which

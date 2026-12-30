@@ -193,7 +193,8 @@ async def replay_output(runtime, context, record, frame):
 
     if not isinstance(frame, Mapping):
         return frame
-    frame = replay_for_reader(validated_attribution_frame(frame), ResponsePolicy.for_turn(context))
+    from ..session_transcript import mask_assistant_frame
+    frame = mask_assistant_frame(replay_for_reader(validated_attribution_frame(frame), ResponsePolicy.for_turn(context)))
     db = getattr(getattr(runtime.services.executor, "agent", None), "memory_db", None)
     path = getattr(runtime.services.store, "path", None)
     if not path or not getattr(db, "db_path", None) or Path(path).resolve() != Path(db.db_path).resolve():

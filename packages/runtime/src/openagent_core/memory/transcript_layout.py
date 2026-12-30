@@ -12,6 +12,7 @@ from openagent_core.memory.message_parts import (
 )
 from openagent_core.memory.operational.access import AccessContext, resource_is_visible
 from openagent_core.stream.content_parts import parse_response_content
+from openagent_core.stream.presentation import mask_assistant_content
 
 
 _MAX_PAGE_MESSAGES = 256
@@ -100,6 +101,8 @@ async def transcript_segments(
         parts = await _visible_parts(conn, access, answer, public_text, has_views="ui_views" in tables)
         if parts is None:
             continue
+        # Attest the original bytes first. A credential may span a tool boundary.
+        parts = mask_assistant_content(parts)
         for row, segment in zip(rows, _split_parts(parts, [*cuts, len(public_text)]), strict=True):
             if page[run_id].get(row["id"]) == row["role"]:
                 result[row["id"]] = segment

@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.7](releases/v1.2.7.md) masks explicitly labeled password literals in assistant prose.
+
 [Core 1.2.6](releases/v1.2.6.md) keeps failed tool previews out of text-only delivery warnings.
 
 [Core 1.2.5](releases/v1.2.5.md) scopes computer discovery, observations and input to verified targets.

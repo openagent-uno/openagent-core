@@ -223,8 +223,10 @@ def scrub_run_output_carriers_for_storage(run_output: Any) -> None:
     attachment identity belongs in normalized tables.
     """
 
+    from .presentation import AssistantCredentialFilter, mask_assistant_content
+
     content = getattr(run_output, "content", None)
-    cleaned_content = _carrier_free_content(content)
+    cleaned_content = mask_assistant_content(_carrier_free_content(content))
     if cleaned_content is not content:
         setattr(run_output, "content", cleaned_content)
 
@@ -232,15 +234,19 @@ def scrub_run_output_carriers_for_storage(run_output: Any) -> None:
     if not isinstance(messages, list):
         return
     cleaned_messages: list[Any] = []
+    scanner = AssistantCredentialFilter()
     for message in messages:
         raw_role = getattr(message, "role", "")
         role = str(getattr(raw_role, "value", raw_role) or "").lower()
+        if role == "user":
+            scanner = AssistantCredentialFilter()
         if role != "assistant":
             cleaned_messages.append(message)
             continue
         cloned = copy.copy(message)
         message_content = getattr(message, "content", None)
-        setattr(cloned, "content", _carrier_free_content(message_content))
+        cleaned = mask_assistant_content(_carrier_free_content(message_content), scanner=scanner)
+        setattr(cloned, "content", cleaned)
         cleaned_messages.append(cloned)
     setattr(run_output, "messages", cleaned_messages)
 

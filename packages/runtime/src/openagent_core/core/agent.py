@@ -1734,6 +1734,8 @@ class Agent:
                 )
             except Exception:  # noqa: BLE001 — the guard must never affect the turn
                 pass
+            from openagent_core.stream.presentation import mask_assistant_credentials
+            result = mask_assistant_credentials(result)
             # Quality monitor (opt-in, sampled): grade this completed turn off
             # the reply path — fire-and-forget, so the judge's latency/cost never
             # sit on the response. Zero allocation + no task when disabled.
@@ -2106,6 +2108,10 @@ class Agent:
             attachments=len(attachments or []),
         )
 
+        from openagent_core.stream.presentation import (
+            AssistantCredentialFilter, assistant_text, mask_assistant_credentials,
+        )
+        scanner = AssistantCredentialFilter()
         try:
             async with closing_stream(self._run_inner_stream(
                 message, attachments, _status,
@@ -2114,8 +2120,9 @@ class Agent:
             )) as events:
                 async for event in events:
                     if event.get("kind") in {"delta", "done"}:
-                        from openagent_core.stream.presentation import assistant_text
-                        visible = assistant_text(event.get("text") or "")
+                        visible = assistant_text(
+                            event.get("text") or "", scanner=scanner if event["kind"] == "delta" else None,
+                        )
                         if event["kind"] == "delta" and not visible:
                             continue
                         event = {**event, "text": visible}
@@ -2135,8 +2142,7 @@ class Agent:
                                     model_override=model_override,
                                 )
                                 if guarded != event.get("text", ""):
-                                    event = {**event, "final_answer": None}
-                                event = {**event, "text": guarded}
+                                    event = {**event, "final_answer": None, "text": mask_assistant_credentials(guarded)}
                             except Exception:  # noqa: BLE001 — guard never breaks a turn
                                 pass
                         # Quality monitor (opt-in, sampled): grade this completed

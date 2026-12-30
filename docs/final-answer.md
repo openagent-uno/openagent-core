@@ -289,3 +289,16 @@ covers the opt-in and default paths, publication failures, mixed lists, recipien
 isolation and selected-answer replay. The storage adapters validate the terminal
 envelope before selecting the answer. A malformed credit cannot promote itself
 through a separate read of the final answer.
+
+## Labeled passwords in assistant prose
+
+A final reply may omit text that appeared earlier as a progress update.
+Treat both as public surfaces. The presentation filter masks a password
+explicitly marked as an inline literal after its label. This is a narrow
+safeguard for accidental disclosure. It cannot identify arbitrary secrets,
+prevent a model from seeing its inputs or revoke a disclosed credential.
+Keep sensitive values out of model context and use a credential manager.
+
+Do not rewrite historical records during an upgrade. Use the same filter
+when presenting existing assistant messages. Preserve role and part boundaries
+and leave tool arguments and user-authored text unchanged.

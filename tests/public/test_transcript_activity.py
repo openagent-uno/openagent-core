@@ -89,6 +89,16 @@ class Activity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["status"] for r in right], ["complete", "complete", "cancelled"])
         self.assertEqual(right[0]["completeness"], "partial")
 
+    async def test_partial_credential_split_at_discovery_is_masked_before_grouping(self):
+        await self.store.append_event("r", "run.stream", {"kind": "delta", "text": "The password (`"})
+        await self.status("tool_search_list_tools", "find")
+        await self.store.append_event("r", "run.stream", {"kind": "delta", "text": "example-482`) was provided."})
+        await self.store.transition("r", "cancelled")
+        before, tool, after = await self.read()
+        self.assertEqual([before["role"], tool["role"], after["role"]], ["assistant", "tool", "assistant"])
+        self.assertNotIn("example-482", json.dumps([before, after]))
+        self.assertTrue(after["text"].endswith("was provided."))
+
     async def test_missing_prose_has_terminal_state_without_diagnostics(self):
         await self.store.transition("r", "failed", output={"diagnostics": "hidden"})
         only, = await self.read()

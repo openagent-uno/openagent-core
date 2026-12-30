@@ -90,6 +90,18 @@ class TranscriptLayout(unittest.IsolatedAsyncioTestCase):
         ).fetchone()
         self.assertEqual(raw[0], expected_first["text"] + expected_second["text"])
 
+    async def test_masking_preserves_attestation_and_does_not_change_storage(self):
+        raw = "The password (`example-482`) is set."
+        page = await self.turn(suffix=raw)
+        segment = (await self.layout(page))[page[-1]["id"]]
+        self.assertNotIn("example-482", json.dumps(segment))
+        self.assertEqual(segment["parts"], [{"kind": "text", "text": segment["text"]}])
+        self.assertEqual(len(segment["text"]), len(raw))
+        stored = self.store.connection.execute(
+            "SELECT text FROM session_messages WHERE id=?", (page[-1]["id"],)
+        ).fetchone()
+        self.assertTrue(stored[0].endswith(raw))
+
     async def test_rejects_missing_final_frame(self):
         page = await self.turn(done=False)
         self.assertEqual(await self.layout(page), {})

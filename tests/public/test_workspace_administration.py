@@ -274,6 +274,72 @@ class WorkspaceAdministration(unittest.IsolatedAsyncioTestCase):
         self.policy.denied.add("parent")
         with self.assertRaises(PermissionError):await self.inspection.transcript(self.management,"parent")
 
+    def test_intermediate_narration_is_masked_independently_of_the_selected_answer(self):
+        from openagent_core.session_transcript import expand_run_messages, mask_assistant_frame
+
+        sample = "The password (`example-482`) was provided."
+        run = {"run_id": "old", "messages": [
+            {"role": "user", "content": sample},
+            {"role": "assistant", "content": sample},
+            {"role": "tool", "content": sample, "name": "read", "tool_call_id": "read-1"},
+            {"role": "assistant", "content": "Ready."},
+        ]}
+        user, narration, tool, final = expand_run_messages(run, timestamp=1, msg_counter=[0])
+        self.assertNotIn("example-482", json.dumps(narration))
+        self.assertEqual((user["text"], tool["text"], final["text"]), (sample, sample, "Ready."))
+        selected = mask_assistant_frame({"text": "Ready.", "final_answer": {"text": sample}})
+        self.assertEqual(selected["final_answer"]["text"], narration["text"])
+        self.assertEqual(run["messages"][1]["content"], sample)
+
+    async def test_legacy_assistant_credentials_are_masked_only_on_display(self):
+        from openagent_core.session_transcript import mask_assistant_frame
+
+        sample = "The password (`example-482`) was provided."
+        first, second = sample.split("example")
+        chunks = [first, "example" + second]
+        parts = [{"kind": "text", "text": chunks[0]}, {"kind": "ui_view", "view_id": "view", "revision": 3},
+                 {"kind": "text", "text": chunks[1]}]
+        frame = {"kind": "done", "text": sample, "parts": parts, "final_answer": {"text": "Ready."}}
+        masked = mask_assistant_frame(frame)
+        self.assertNotIn("example-482", json.dumps(masked))
+        self.assertEqual(len(masked["text"]), len(sample))
+        self.assertEqual(masked["text"], "".join(p.get("text", "") for p in masked["parts"]))
+        self.assertEqual(masked["parts"][1], parts[1])
+        self.assertEqual(frame["parts"][2]["text"], chunks[1])
+        for role in ("tool", "user"):
+            message = {"role": role, "text": sample, "parts": parts}
+            self.assertEqual(mask_assistant_frame(message), message)
+
+        await self.store.accept(RunRequest("legacy", "parent", "legacy", "Hello"), self.ctx)
+        await self.store.transition("legacy", "running")
+        await self.db.upsert_session("parent", title="Legacy")
+        for text in chunks:
+            await self.store.append_event("legacy", "run.stream", {"kind": "delta", "text": text})
+        await self.store.append_event("legacy", "run.stream", frame)
+        await self.store.transition("legacy", "success", output=sample)
+        for event in ("assistant/message", "user/message", "tool/status"):
+            await self.db.append_session_event("parent", event, {"text": sample})
+
+        transcript = await self.inspection.transcript(self.management, "parent")
+        self.assertEqual(transcript["messages"][-1]["text"], masked["text"])
+        self.assertNotIn("example-482", json.dumps(transcript))
+        live = await self.inspection.live_runs(self.management, "parent")
+        self.assertNotIn("example-482", json.dumps(live))
+        self.assertEqual(live["runs"][0]["output"], masked["text"])
+        events = (await self.inspection.events(self.management, "parent"))["events"]
+        self.assertEqual([e["data"]["text"] for e in events], [masked["text"], sample, sample])
+        done = next(e.payload for e in await self.runtime.events("legacy", 0, self.ctx)
+                    if e.kind == "run.stream" and e.payload.get("kind") == "done")
+        self.assertEqual(done["text"], masked["text"])
+        self.assertEqual(done["final_answer"]["text"], "Ready.")
+        self.assertNotIn("example-482", json.dumps(done))
+        raw = await self.db.list_session_events("parent")
+        self.assertEqual(raw[0]["data"]["text"], sample)
+        self.assertEqual((await self.store.get("legacy")).output, sample)
+        self.policy.denied.add("parent")
+        with self.assertRaises(PermissionError):
+            await self.inspection.transcript(self.management, "parent")
+
     async def test_a_long_turn_keeps_moving_in_the_live_snapshot(self):
         await self.store.accept(RunRequest("long-run","parent","long","Write a long report"),self.ctx)
         await self.db.upsert_session("parent",title="Long")

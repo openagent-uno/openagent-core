@@ -146,6 +146,7 @@ class PromptLintTests(unittest.TestCase):
                      "blank page says nothing about other profiles",
                      "Check remaining result pages",
                      "After each action that changes something, check the result",
+                     "Never reveal a password in an update, note or reply.",
                      "Never type passwords, one-time codes or payment details",
                      "never\nsolve a CAPTCHA",
                      "Stop before an irreversible or public action"):

@@ -8,6 +8,8 @@ from .contracts import ResourceRef, require_authorized
 from .memory.operational.repository import answering_model
 from .result_attribution import RESULT_ATTRIBUTIONS_FIELD, validated_attribution_frame
 from .runtime import runtime_scope
+from .session_transcript import mask_assistant_frame
+from .stream.presentation import AssistantCredentialFilter, mask_assistant_credentials
 
 
 def require_session_not_quarantined(row):
@@ -107,6 +109,13 @@ def _joined_deltas(rows):
             last["cursor"]=event["cursor"]
         else:
             events.append(event)
+    scanner = AssistantCredentialFilter()
+    for event in events:
+        payload = event["payload"]
+        if (isinstance(payload, dict) and isinstance(payload.get("text"), str)
+                and (event["kind"] == "run.delta" or
+                     event["kind"] == "run.stream" and payload.get("kind") == "delta")):
+            payload["text"] = scanner.feed(payload["text"])
     return events
 
 
@@ -282,7 +291,7 @@ class SessionInspection:
             "final_answer":final}
         if failed:
             result.pop(RESULT_ATTRIBUTIONS_FIELD, None)
-        return result
+        return mask_assistant_frame(result)
 
     @staticmethod
     async def _withheld_replies(conn, context, session_id, rows):
@@ -337,10 +346,14 @@ class SessionInspection:
             # restarts. Large streams retain their final canonical output too.
             latest=await (await conn.execute("SELECT max(sequence) FROM domain_events WHERE tenant_id=? AND run_id=?",(context.tenant_id,row["id"]))).fetchone()
             revision=max(revision,int(latest[0] or 0))
-            from .session_transcript import public_transcript_attachments
+            output = json.loads(row["output_json"]) if row["output_json"] and row["id"] not in withheld else None
+            if isinstance(output, str):
+                output = mask_assistant_credentials(output)
+            elif isinstance(output, dict):
+                output = mask_assistant_frame(output)
             result.append({"id":row["id"],"status":row["status"],"input":json.loads(row["input_json"]) if row["input_json"] else None,
                 "attachments":await self._public_input_refs(context,session_id,metadata.get("attachments", ())),
-                "output":json.loads(row["output_json"]) if row["output_json"] and row["id"] not in withheld else None,
+                "output":output,
                 "created_at_ms":row["created_at_ms"],"finished_at_ms":row["finished_at_ms"],
                 "model":answered[0],"model_provider":answered[1],
                 "author":{key:author[key] for key in ("authority","tenant_id","subject_id","kind") if isinstance(author.get(key),str)},
@@ -790,6 +803,8 @@ class SessionInspection:
         await self.authorize(context,session_id)
         if int(after)<0:raise ValueError("Invalid event cursor")
         rows=await self.db.list_session_events(session_id,after_seq=int(after),limit=max(1,min(int(limit),2000)))
+        rows = [{**row, "data": mask_assistant_frame(row["data"])}
+                if row["type"] == "assistant/message" and isinstance(row.get("data"), dict) else row for row in rows]
         known=self.db.JOURNAL_KNOWN_TYPES;ignorable=self.db.JOURNAL_IGNORABLE_TYPES
         unknown=sorted({e["type"] for e in rows if e["type"] not in known and e["type"] not in ignorable})
         tools={}

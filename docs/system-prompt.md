@@ -133,3 +133,6 @@ host name resembles the person's device. Preserve the intended target through
 delegation and resolve identifiers there. A login redirect in an isolated
 browser provides no evidence about the user's browser profile. Prefer
 background work and ask before taking focus.
+
+Keep passwords out of narration, saved notes and final replies. Direct the
+person to the appropriate sign-in surface without echoing credentials.

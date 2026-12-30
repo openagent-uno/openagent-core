@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from .operational.access import resource_is_visible
 from ..stream.content_parts import parse_response_content
+from ..stream.presentation import AssistantCredentialFilter
 
 # Only public lifecycle categories. Arguments, results, diagnostics, private
 # paths and provider envelopes have no place in a presentation-only card.
@@ -200,8 +201,9 @@ async def _append_turn(conn, access, session_id, page, run, result):
                 groups.append((position, key, boundary, {"event_id": event_id, "occurred_at_ms": ts}, []))
             groups[-1][-1].append(chunk)
         final_text = ""
+        scanner = AssistantCredentialFilter()
         for position, key, boundary, event, parts in groups:
-            fragment = "".join(parts).strip()
+            fragment = scanner.feed("".join(parts)).strip()
             if key == anchor and boundary is None:
                 final_text = fragment
             elif fragment and key in page:

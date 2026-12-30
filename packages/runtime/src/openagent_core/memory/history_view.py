@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from openagent_core.steering import authored_candidate, continuation_input, replay_input
+from openagent_core.stream.presentation import AssistantCredentialFilter, mask_assistant_content
 
 
 @dataclass(frozen=True)
@@ -275,6 +276,29 @@ def conversation_view(runs: list[dict], admissions: dict[str, Admission] | None 
                         revised[index] = {**m, "content": candidate}
                         run = {**run, "messages": revised}
                 break
+        # Legacy runs can carry narration in messages and a separate fallback
+        # reply in content. Keep the original witnesses and tool calls intact.
+        content = run.get("content")
+        masked = mask_assistant_content(content)
+        if masked is not content:
+            run = {**run, "content": masked}
+        messages = run.get("messages") or ()
+        revised = None
+        scanner = AssistantCredentialFilter()
+        for index, m in enumerate(messages):
+            if not isinstance(m, dict):
+                continue
+            if m.get("role") == "user":
+                scanner = AssistantCredentialFilter()
+            elif m.get("role") == "assistant":
+                content = m.get("content")
+                masked = mask_assistant_content(content, scanner=scanner)
+                if masked is not content:
+                    if revised is None:
+                        revised = list(messages)
+                    revised[index] = {**m, "content": masked}
+        if revised is not None:
+            run = {**run, "messages": revised}
         result.append(run)
     return result
 
