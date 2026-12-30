@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.5](releases/v1.2.5.md) scopes computer discovery, observations and input to verified targets.
+
 [Core 1.2.4](releases/v1.2.4.md) bounds conversation history and isolates tool discovery and recovery.
 
 [Core 1.2.3](releases/v1.2.3.md) restores authorized requests left in incomplete cancellation checkpoints.

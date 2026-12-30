@@ -127,3 +127,9 @@ prefers a background observation and action on the verified window and process.
 For a dedicated browser with tab discovery and page reading, it recommends
 page references first. These hints never enable tools, grant device access
 or replace a host description.
+
+The agent host and a connected device have distinct identities even if the
+host name resembles the person's device. Preserve the intended target through
+delegation and resolve identifiers there. A login redirect in an isolated
+browser provides no evidence about the user's browser profile. Prefer
+background work and ask before taking focus.

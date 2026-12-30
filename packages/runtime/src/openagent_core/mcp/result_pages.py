@@ -9,6 +9,7 @@ import json
 import secrets
 from typing import Any
 
+from openagent_core.capability_map import descriptor_target
 from openagent_core.contracts import ResourceRef, SessionRef
 from openagent_core.mcp.pagination import collection_page, page_character_budget
 from openagent_core.read_convergence import result_cursors
@@ -190,6 +191,7 @@ class ModelResultPages:
             tool = ResourceRef("tool", context.tenant_id, f"{descriptor.source_id}/{descriptor.name}")
             await runtime.authorize(context, "session.read", session, audience=context.audience)
             await runtime.authorize(context, "tool.publish", tool, audience=context.audience)
+            return descriptor
 
         await authorize()
         reference = SessionRef(context.authority.authority, context.tenant_id, context.agent_id, context.session_id)
@@ -209,9 +211,12 @@ class ModelResultPages:
             needle = query.casefold()
             items = [item for item in items if _matches(item, needle)]
         page = collection_page(items, offset, _PAGE_ITEMS, page_character_budget())
-        await authorize()
+        descriptor = await authorize()
         end = offset + len(page)
+        target = descriptor_target(descriptor)
         return {
+            **({"openagent_target": {**target, "target_label": descriptor.target_label,
+                                     "source_ref": descriptor.source_id}} if target else {}),
             "path": list(path), "items": page, "offset": offset, "total": len(items),
             **({"result_query": query, "searched": source_total} if query is not None else {}),
             "result_cursor": self._cursor(context, run_id, tool_ref, invocation, path, end, query)

@@ -23,6 +23,21 @@ class DiscoveryRanking(unittest.TestCase):
         ranked = rank_tools([*common, rare], "account certificate")
         self.assertIs(ranked[0], rare)
 
+    def test_destination_terms_rank_the_right_machine_without_indexing_session_identifiers(self):
+        def window(source, kind, platform, label):
+            entry = tool("computer_list_windows", "Enumerate windows", source=source)
+            entry.target_label = label
+            entry.metadata = {"openagent/target": {"source": "computer-control", "kind": kind, "platform": platform}}
+            return entry
+
+        host = window("computer-control", "host", "linux", "Assistant's Computer")
+        device = window("app/opaqueid/device/computer-control", "client", "macos", "Workstation")
+        for words in ("Mac windows", "macOS list_windows", "client", "workstation"):
+            self.assertIs(rank_tools([host, device], words)[0], device)
+        for words in ("Linux windows", "server", "assistant"):
+            self.assertIs(rank_tools([device, host], words)[0], host)
+        self.assertEqual(rank_tools([device], "opaqueid"), [])
+
     def test_argument_names_are_searchable_but_schema_prose_is_not(self):
         selected = tool("lookup", properties={"invoiceId": {"description": "hidden prose secretword"}})
         self.assertEqual(rank_tools([selected], "invoice"), [selected])

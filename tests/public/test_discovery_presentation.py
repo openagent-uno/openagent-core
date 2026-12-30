@@ -57,6 +57,28 @@ class DiscoveryPresentationContract(unittest.IsolatedAsyncioTestCase):
         for source, names in (("agent-in-chrome", browser), ("computer-control", native)):
             self.assertIn("host guidance", describe(source, names, {source: "host guidance"}))
 
+    def test_device_guidance_follows_declared_family_and_does_not_infer_platform_from_a_name(self):
+        from openagent_core.capability_map import group_sources, render
+
+        def desktop(source, label, kind, platform, names):
+            target = {"source": "computer-control", "kind": kind, "platform": platform}
+            return [SimpleNamespace(source_id=source, name=n, target_label=label,
+                                    metadata={"openagent/target": target}) for n in names]
+
+        tools = ["computer_act", "computer_observe"]
+        host = desktop("computer-control", "Mac Lab", "host", "linux", tools)
+        device = desktop("app/a/computer-control", "Desk", "client", "macos", tools)
+        browser = [SimpleNamespace(source_id="agent-in-chrome", name="agent_in_chrome_" + n, target_label="Host")
+                   for n in ("tabs_context_mcp", "read_page")]
+        other = SimpleNamespace(source_id="external/computer-control", name="computer", target_label="Other")
+        text = render(group_sources([*host, *device, *browser, other]))
+        self.assertIn("Mac Lab [host, linux, computer-control]", text)
+        self.assertIn("app/a/computer-control @ Desk [client, macos, computer-control]", text)
+        self.assertEqual(text.count("Ask before taking focus"), 1)
+        self.assertIn("before screenshots", text)
+        self.assertNotIn("Ask before taking focus", render(group_sources(
+            device, {"app/a/computer-control": "Restricted device instructions"})))
+
     async def make_pool(self, presentation=None):
         pool = MCPPool.from_config([{"builtin": "tool-search"}], include_defaults=False)
         if presentation is not None:

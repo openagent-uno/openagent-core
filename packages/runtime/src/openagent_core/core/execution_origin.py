@@ -38,6 +38,9 @@ class TurnExecutionOrigin:
     # not inherit work from the older turn even if instance/generation match.
     auth_epoch: int = field(default=0, repr=False)
 
+    # Optional capability hint. Never used for identity or authorization.
+    platform: str = field(default="unknown", compare=False)
+
     @property
     def execution_host(self) -> dict[str, Any]:
         return {

@@ -22,6 +22,8 @@ it; existing in-process adapters that don't take ``pool`` (e.g.
 """
 from __future__ import annotations
 
+from openagent_core.capability_map import canonical_source, descriptor_target, hide_aliases, source_summary
+from openagent_core.computer_target import COMPUTER_SOURCES
 from openagent_core.instance_state import InstanceMapping
 from openagent_core.configuration import runtime_environment
 import asyncio
@@ -482,8 +484,11 @@ async def _list_scoped_servers_impl(pool: Any) -> list[dict[str, Any]]:
     presentation = pool.discovery_presentation
     groups = {}
     for tool in await catalog.discover(context):
-        entry = groups.setdefault(tool.source_id, {"name": tool.source_id, "source_ref": tool.source_id,
-                                                  "target_label": tool.target_label, "tool_count": 0})
+        key = (tool.source_id, tool.target_label)
+        entry = groups.setdefault(key, {"name": tool.source_id, "source_ref": tool.source_id,
+                                        "target_label": tool.target_label, "tool_count": 0})
+        if target := descriptor_target(tool):
+            entry["target"] = target
         entry["tool_count"] += 1
         if tool.source_id in presentation.capability_sources:
             entry.setdefault("capabilities", []).append({
@@ -491,13 +496,13 @@ async def _list_scoped_servers_impl(pool: Any) -> list[dict[str, Any]]:
                 "description": " ".join(str(tool.description or "").split())[:160],
             })
     for name, label in await catalog.temporarily_unavailable_sources(context):
-        groups.setdefault(name, {"name": name, "source_ref": name, "target_label": label,
-                                 "tool_count": 0, "status": "temporarily_unavailable"})
-    from openagent_core.capability_map import hide_aliases, source_summary
-    for hidden in hide_aliases(groups):
-        groups.pop(hidden, None)
-    for source_id, entry in groups.items():
+        groups.setdefault((name, label), {"name": name, "source_ref": name, "target_label": label,
+                                          "tool_count": 0, "status": "temporarily_unavailable"})
+    hidden = hide_aliases(source_id for source_id, _ in groups)
+    for (source_id, _), entry in groups.items():
         summary = source_summary(source_id, presentation.source_summaries)
+        if not summary and "target" in entry:
+            summary = source_summary(entry["target"]["source"])
         if summary:
             entry["description"] = summary
         if "capabilities" in entry:
@@ -505,13 +510,12 @@ async def _list_scoped_servers_impl(pool: Any) -> list[dict[str, Any]]:
             entry["capabilities"] = capabilities[:presentation.capability_limit]
             entry["capabilities_total"] = entry["tool_count"]
             entry["capabilities_has_more"] = len(capabilities) > presentation.capability_limit
-    return sorted(groups.values(), key=lambda value: (value["target_label"], value["name"]))
+    return sorted((entry for entry in groups.values() if entry["source_ref"] not in hidden),
+                  key=lambda value: (value["target_label"], value["name"]))
 
 
 def _descriptor_wire(tool):
-    return {"tool_ref": tool.tool_ref, "name": tool.name, "description": tool.description,
-            "input_schema": dict(tool.input_schema), "source_ref": tool.source_id,
-            "target_label": tool.target_label}
+    return {**_compact_descriptor_wire(tool), "description": tool.description, "input_schema": dict(tool.input_schema)}
 
 
 _DEFAULT_DISCOVERY_PAGE_SIZE = 20
@@ -530,12 +534,14 @@ def _compact_descriptor_wire(tool) -> dict[str, Any]:
     description = " ".join(str(tool.description or "").split())
     if len(description) > _COMPACT_DESCRIPTION_CHARS:
         description = description[: _COMPACT_DESCRIPTION_CHARS - 1].rstrip() + "…"
+    target = descriptor_target(tool)
     return {
         "tool_ref": tool.tool_ref,
         "name": tool.name,
         "description": description,
         "source_ref": tool.source_id,
         "target_label": tool.target_label,
+        **({"target": target} if target else {}),
     }
 
 
@@ -597,29 +603,39 @@ async def _list_scoped_tools_impl(
         raise ValueError("offset must be non-negative")
 
     from .ranking import rank_tools, rank_sources
-    from openagent_core.capability_map import canonical_source
-    discovered = await catalog.discover(context, source_id=source_ref)
+    # Family names search all authorized computers. Each returned reference
+    # still names one exact registration; a qualified ID stays exact.
+    family = source_ref if source_ref in COMPUTER_SOURCES else None
+    discovered = (await catalog.discover(context, source_family=family) if family
+                  else await catalog.discover(context, source_id=source_ref))
     resolved_from = None
     if source_ref is not None and not discovered:
-        discovered = await catalog.discover(context)
-    if source_ref is not None and not any(tool.source_id == source_ref for tool in discovered):
+        canonical = canonical_source(source_ref)
+        if canonical in COMPUTER_SOURCES and canonical != source_ref:
+            discovered = await catalog.discover(context, source_family=canonical)
+            if discovered:
+                family = canonical
+                resolved_from, source_ref = source_ref, canonical
+        if not discovered:
+            discovered = await catalog.discover(context)
+    if source_ref is not None and not family and not any(tool.source_id == source_ref for tool in discovered):
         canonical = canonical_source(source_ref)
         if canonical != source_ref and any(tool.source_id == canonical for tool in discovered):
             resolved_from, source_ref = source_ref, canonical
-        else:
-            for candidate in dict.fromkeys((source_ref, canonical)):
+    if source_ref is None:
+        hidden = hide_aliases(tool.source_id for tool in discovered)
+        candidates = [tool for tool in discovered if tool.source_id not in hidden]
+    else:
+        candidates = [tool for tool in discovered if tool.source_id == source_ref or
+                      (family and (descriptor_target(tool) or {}).get("source") == family)]
+        if not candidates:
+            for candidate in dict.fromkeys((source_ref, canonical_source(source_ref))):
                 if await catalog.temporarily_unavailable_sources(context, source_id=candidate):
                     return _discovery_status("temporarily_unavailable", source_ref=candidate,
                                              query=query or "", total=0, offset=offset,
                                              limit=limit, has_more=False, tools=[])
             known = sorted({tool.source_id for tool in discovered})
             raise LookupError(f"No authorized source {source_ref!r}. Current sources: {', '.join(known)}")
-    if source_ref is None:
-        from openagent_core.capability_map import hide_aliases
-        hidden = hide_aliases(tool.source_id for tool in discovered)
-        candidates = [tool for tool in discovered if tool.source_id not in hidden]
-    else:
-        candidates = [tool for tool in discovered if tool.source_id == source_ref]
     ranked = rank_tools(candidates, query or "")
     page = ranked[offset : offset + limit]
     short_page = len(page) <= _INLINE_SCHEMA_PAGE
@@ -639,6 +655,9 @@ async def _list_scoped_tools_impl(
             for tool in page
         ],
     }
+    if family and any(tool.source_id != family for tool in candidates):
+        result["target_hint"] = ("Choose the exact computer. Copy its tool_ref, or its full source_ref, "
+                                 "target_label and tool name. Identifiers are local to that computer.")
     if resolved_from is not None:
         result["resolved_from"] = resolved_from
     if result["has_more"]:
@@ -681,9 +700,19 @@ async def _named_descriptor(catalog, context, source_ref, tool_name, target_labe
     def named(tools):
         return [tool for tool in tools if tool.source_id == source_ref and tool.name == tool_name]
 
-    discovered = await catalog.discover(context, source_id=source_ref)
+    if source_ref in COMPUTER_SOURCES:
+        discovered = await catalog.discover(context, source_family=source_ref)
+        choices = sorted({(t.target_label, t.source_id) for t in discovered})
+        ambiguous = len(choices) > 1 or bool(getattr(discovered, "failed_sources", ()))
+        if choices and ((ambiguous and not target_label)
+                        or (target_label and (target_label, source_ref) not in choices)):
+            hint = ", ".join(f"{label!r} ({ref})" for label, ref in choices[:5])
+            raise LookupError("Select the exact computer. Use the full source_ref and target_label "
+                              f"or a tool_ref from list_tools. Available targets: {hint}")
+    else:
+        discovered = await catalog.discover(context, source_id=source_ref)
     matches = named(discovered)
-    if not matches:
+    if not matches and source_ref not in COMPUTER_SOURCES:
         # A host may present its sources under another name.
         discovered = await catalog.discover(context)
         matches = named(discovered)
@@ -1009,7 +1038,19 @@ def _embedded_video(block: dict) -> tuple[str, Any] | None:
     return (mime, resource.get("blob")) if mime.startswith("video/") else None
 
 
-async def _model_visible_result(envelope: Any, *, video_frame_extractor=None) -> Any:
+def _attribute_result(envelope: Any, target: dict[str, str] | None) -> Any:
+    """Add the destination to the provider view only, including compact observations."""
+    if not target:
+        return envelope
+    result = {"openagent_target": target}
+    if isinstance(envelope, dict) and "openagent_target" not in envelope:
+        result.update(envelope)
+    else:
+        result["result"] = envelope
+    return result
+
+
+async def _model_visible_result(envelope: Any, *, video_frame_extractor=None, target=None) -> Any:
     """Give the model MCP images and opt-in video frames without altering the wire envelope.
 
     Tool-search is an in-process tool. Returning its JSON envelope directly
@@ -1018,7 +1059,7 @@ async def _model_visible_result(envelope: Any, *, video_frame_extractor=None) ->
     receive the exact envelope from ``_call_scoped_tool_impl``.
     """
     if not isinstance(envelope, dict) or not isinstance(envelope.get("content"), list):
-        return envelope
+        return _attribute_result(envelope, target)
     from openagent_core.mcp._runtime.function import ToolResult
 
     blocks = envelope["content"]
@@ -1026,9 +1067,10 @@ async def _model_visible_result(envelope: Any, *, video_frame_extractor=None) ->
     if not any(isinstance(block, dict) and (
         block.get("type") == "image" or _embedded_video(block) is not None
     ) for block in blocks):
+        visible = _attribute_result(envelope, target)
         if failed:
-            return ToolResult(content=f"Error from MCP tool: {_json_dump(envelope)}", mcp_result=envelope)
-        return envelope
+            return ToolResult(content=f"Error from MCP tool: {_json_dump(visible)}", mcp_result=envelope)
+        return visible
 
     from openagent_core.stream.media import Image
     from openagent_core.core._runner.utils.mcp import (
@@ -1100,6 +1142,9 @@ async def _model_visible_result(envelope: Any, *, video_frame_extractor=None) ->
         text_parts.append(f"[Omitted {len(blocks) - _MCP_CONTENT_MAX_ITEMS} additional MCP content items]")
     if images:
         text_parts.append(f"[{len(images)} image(s) returned by the tool. Only inspect the pixels if a preview is provided.]")
+    if target:
+        # Keep the provenance with the preview, ahead of any untrusted text.
+        text_parts.insert(0, "openagent_target " + json.dumps(target, ensure_ascii=False))
     if failed:
         text_parts.insert(0, "Error from MCP tool.")
     summary, _ = _bounded_mcp_text(
@@ -1152,11 +1197,11 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
 
     pages = ModelResultPages()
 
-    async def present_result(envelope: Any) -> Any:
+    async def present_result(envelope: Any, target: dict[str, str] | None) -> Any:
         from openagent_core.runtime import current_runtime
         service = getattr(current_runtime(), "service", None)
         extractor = service("media.tool_video_frame_extractor") if callable(service) else None
-        return await _model_visible_result(envelope, video_frame_extractor=extractor)
+        return await _model_visible_result(envelope, video_frame_extractor=extractor, target=target)
 
     async def invoke_for_model(catalog, context, tool_ref, args):
         invocation = secrets.token_urlsafe(24)
@@ -1164,10 +1209,16 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
         from openagent_core.read_convergence import model_tool_request
         try:
             with model_tool_request(invocation):
+                # Resolve only the destination already bound to this reference.
+                # Reveal it only after successful admission and publication.
+                target = None
+                if binding := catalog.reference_target(tool_ref):
+                    source, label, details = binding
+                    target = {**details, "target_label": label, "source_ref": source}
                 value = await catalog.call_tool(tool_ref, _decode_tool_args(args), context, call_id=invocation)
                 envelope = coerce_mcp_result_to_jsonable(value)
                 result = pages.first(envelope, context=context, tool_ref=tool_ref, invocation=invocation)
-                return await present_result(result)
+                return await present_result(result, target)
         except PreDispatchReferenceError as error:
             # An observer may make another lookup after the requested tool
             # already executed. Only this invocation's admission is actionable.
@@ -1222,6 +1273,8 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
 
         Pass the source_ref from <capabilities> and an exact tool name or a
         few words for the action. Omit source_ref to search every source.
+        For computer-control or agent-in-chrome the bare source lists all
+        authorized destinations. The full source_ref fixes one destination.
         With no query it lists the source's tools. Check the target and use
         input_schema to build call_tool arguments. Use describe_tool for
         missing schemas or fuller guidance. If nothing matches, retry with

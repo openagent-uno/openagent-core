@@ -12,6 +12,7 @@ import secrets
 
 from openagent_core.capabilities import CapabilityCatalog, CapabilityUnavailable, ToolDefinition
 from openagent_core.contracts import CapabilityLease, ExecutionContext
+from openagent_core.computer_target import computer_target, computer_tool_available, target_metadata
 from openagent_core.core.execution_origin import TurnExecutionOrigin, current_execution_origin
 
 
@@ -20,6 +21,11 @@ class PoolCapabilitySource:
                  toolkit_name: str | None = None) -> None:
         self.pool, self.source_id, self.toolkit = pool, source_id, toolkit
         self.toolkit_name = toolkit_name or source_id
+        self.computer_target = computer_target(self.toolkit_name)
+        if self.computer_target and any(spec.name == self.toolkit_name and getattr(spec, "url", None)
+                                        for spec in getattr(pool, "specs", ())):
+            # A network MCP does not run on the operating system of this pool.
+            self.computer_target = None
         self.effects = effects or {}
         media = getattr(pool, "media_executor", None)
         self.media = media(self.toolkit_name) if callable(media) else None
@@ -83,7 +89,7 @@ class PoolCapabilitySource:
         if isinstance(instructions, str) and instructions:
             # The server's self-description, for the capability map. Untrusted.
             metadata["openagent/source-instructions"] = instructions
-        return metadata
+        return target_metadata(metadata, self.computer_target)
 
 
 
@@ -121,7 +127,8 @@ class PoolCapabilitySource:
                                     getattr(fn, "parameters", None) or {}, self.effects.get(name, frozenset()), self._metadata(fn),
                                     binding_generation=self._tool_generation(name))
                      for name, fn in _functions_dict(self.toolkit).items()
-                     if not _tool_is_denied(self.toolkit_name, name))
+                     if computer_tool_available(self.computer_target, name)
+                     and not _tool_is_denied(self.toolkit_name, name))
 
     async def discover_app(self, context: ExecutionContext) -> tuple[ToolDefinition, ...]:
         from .servers.tool_search.adapters import _functions_dict, _tool_is_denied, _require_server_allowed
@@ -208,6 +215,7 @@ class InteractiveCapabilitySource:
     def __init__(self, origin: TurnExecutionOrigin, server_name: str, source_id: str,
                  *, interaction_context: ExecutionContext | None = None) -> None:
         self.origin, self.server_name, self.source_id = origin, server_name, source_id
+        self.computer_target = computer_target(server_name, device_platform=getattr(origin, "platform", None) or "unknown")
         self.interaction = ((interaction_context.ingress_id, interaction_context.initiator,
                              interaction_context.authority, frozenset(interaction_context.audience),
                              interaction_context.agent_id) if interaction_context else None)
@@ -234,9 +242,11 @@ class InteractiveCapabilitySource:
             return ()
         definitions = []
         for item in tools:
+            if not computer_tool_available(self.computer_target, item["name"]):
+                continue
             full = registry.describe_tool(self.origin, self.server_name, item["name"])
             definitions.append(ToolDefinition(item["name"], full.get("description", ""),
-                                              full.get("input_schema", full.get("inputSchema", {})), metadata=full.get("_meta", {})))
+                                              full.get("input_schema", full.get("inputSchema", {})), metadata=target_metadata(full.get("_meta"), self.computer_target)))
         return tuple(definitions)
 
     async def read_resource(self, uri: str, context: ExecutionContext) -> Any:

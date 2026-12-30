@@ -513,6 +513,90 @@ class CatalogAdapters(unittest.IsolatedAsyncioTestCase):
             await _call_scoped_tool_impl(self.pool, after, {})
         self.assertEqual(self.calls, [("replacement", "same")])
 
+    async def test_namespaced_computers_select_exact_source_and_attribute_results(self):
+        from openagent_core import DiscoveryPresentation
+        from openagent_core.capability_map import render_for_turn
+
+        class Computer(Registry):
+            def list_servers(self, origin):
+                return [{"name": "client:computer-control"}, {"name": "client:agent-in-chrome"}]
+
+            def list_tools(self, origin, name):
+                names = ["computer_list_windows", "computer_observe", "computer_act"] if (
+                    name == "computer-control") else ["tabs_context_mcp", "read_page"]
+                return [{"name": n} for n in names]
+
+            def describe_tool(self, origin, name, tool):
+                return {"name": tool, "input_schema": {"type": "object"},
+                        "_meta": {"openagent/target": {"kind": "host", "platform": "linux"}}}
+
+            async def call_tool(self, origin, server, tool, arguments, **opts):
+                self.calls.append(tool)
+                if tool == "computer_list_windows":
+                    return {"windows": [{"window_id": n} for n in range(25)]}
+                if tool == "computer_observe":
+                    return {"content": [{"type": "image", "mimeType": "image/png", "data": "YWJj"}]}
+                return {"content": [{"type": "text", "text": "compact observation"}]}
+
+        async def host_list(args, context):
+            self.calls.append("host")
+            return {"windows": []}
+
+        host = FunctionSource((ToolDefinition("computer_control_computer_list_windows", "List", {}),),
+                              {"computer_control_computer_list_windows": host_list})
+        self.catalog.register("computer-control", host, host, target_label="Service")
+        registry = Computer()
+        origin = TurnExecutionOrigin("device", "instance", 3, "Desk", registry, platform="macos")
+        leases = register_interactive_capabilities(self.catalog, origin, source_namespace="app/opaque/id")
+        device, browser = (lease.source_id for lease in leases)
+        interactive = replace(self.context, capabilities=leases)
+        self.pool._discovery_presentation = DiscoveryPresentation(named_calls="authorized")
+        functions = build_runtime_toolkit(pool=self.pool).async_functions
+        search = functions["tool_search_list_tools"].entrypoint
+        named = functions["tool_search_call_named_tool"].entrypoint
+        call = functions["tool_search_call_tool"].entrypoint
+        with execution_scope(self.runtime, interactive, "run"), execution_origin_scope(origin):
+            prompt = await render_for_turn(self.runtime, interactive)
+            self.assertIn(f"{device} @ Desk [client, macos, computer-control]", prompt)
+            self.assertIn("Ask before taking focus", prompt)
+            self.assertIn("before screenshots", prompt)
+            by_mac = await functions["tool_search_list_servers"].entrypoint(query="mac browser")
+            self.assertEqual([row["source_ref"] for row in by_mac], [browser])
+            aliases = await search(source_ref="browser")
+            self.assertEqual(aliases["resolved_from"], "browser")
+            self.assertEqual({row["source_ref"] for row in aliases["tools"]}, {browser})
+            all_targets = await search(source_ref="computer-control", query="Mac list windows")
+            self.assertEqual({row["source_ref"] for row in all_targets["tools"]}, {device, "computer-control"})
+            first = all_targets["tools"][0]
+            self.assertEqual((first["source_ref"], first["name"]), (device, "computer_list_windows"))
+            self.assertEqual(first["target"], {"source": "computer-control", "kind": "client", "platform": "macos"})
+            self.assertIn("target_hint", all_targets)
+            only_device = await search(source_ref=device)
+            self.assertEqual({t["source_ref"] for t in only_device["tools"]}, {device})
+            for label in (None, "Desk"):
+                with self.assertRaisesRegex(LookupError, "target_label"):
+                    await named("computer-control", "computer_control_computer_list_windows", target_label=label)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(registry.calls, [])
+            first_page = await call(tool_ref=first["tool_ref"])
+            self.assertEqual(first_page["openagent_target"]["target_label"], "Desk")
+            second_page = await call(result_cursor=first_page["openagent_pages"][0]["result_cursor"])
+            self.assertEqual(second_page["openagent_target"], first_page["openagent_target"])
+            self.assertEqual(len(second_page["items"]), 5)
+            preview = await named(device, "computer_observe", {"window_id": 1}, target_label="Desk")
+            self.assertIn('"target_label": "Desk"', preview.content)
+            self.assertIn('"platform": "macos"', preview.content)
+            self.assertEqual(preview.images[0].content, b"abc")
+            self.assertNotIn("openagent_target", preview.mcp_result)
+            compact = await named(browser, "tabs_context_mcp")
+            self.assertEqual(compact["openagent_target"]["source_ref"], browser)
+            self.assertNotIn("openagent_target", registry.observed[-1][4])
+            revoke_interactive_capabilities(self.catalog, leases)
+            with self.assertRaises(CapabilityUnavailable):
+                await call(tool_ref=first["tool_ref"])
+            self.assertEqual(registry.calls, ["computer_list_windows", "computer_observe", "tabs_context_mcp"])
+            self.assertEqual(self.calls, [])
+
     async def test_device_capabilities_are_turn_scoped_revocable_and_generation_bound(self):
         registry = Registry()
         origin = TurnExecutionOrigin("device", "instance", 3, "Alice Mac", registry, auth_epoch=4)

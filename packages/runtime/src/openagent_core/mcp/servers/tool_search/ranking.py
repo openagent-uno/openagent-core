@@ -17,7 +17,7 @@ from collections.abc import Mapping
 import math
 from typing import Any, Optional
 
-from openagent_core.capability_map import STOPWORDS, alias_terms, source_summary, stem, terms as _raw_terms
+from openagent_core.capability_map import STOPWORDS, alias_terms, descriptor_target, source_summary, stem, terms as _raw_terms
 
 
 def _terms(text: str) -> list[str]:
@@ -31,6 +31,16 @@ def _source_terms(source_id: str, overrides: Optional[Mapping[str, str]] = None)
     words = _terms(source_id) + _terms(source_summary(source_id, overrides) or "")
     for alias in alias_terms(source_id):
         words += _terms(alias)
+    return words
+
+
+def _target_terms(label: str, target: Mapping[str, str] | None) -> list[str]:
+    words = _terms(label)
+    if target:
+        words += _terms("client device" if target["kind"] == "client" else "host server")
+        platform = target["platform"]
+        if platform != "unknown":
+            words += _terms("Mac macos" if platform == "macos" else platform)
     return words
 
 
@@ -48,10 +58,13 @@ def rank_tools(tools: list[Any], query: str, overrides: Optional[Mapping[str, st
         name = _terms(tool.name)
         properties = tool.input_schema.get("properties", {})
         arguments = " ".join(str(key) for key in properties) if isinstance(properties, Mapping) else ""
-        source = source_cache.get(tool.source_id)
+        target = descriptor_target(tool)
+        family = target["source"] if target else tool.source_id
+        source = source_cache.get(family)
         if source is None:
-            source = source_cache[tool.source_id] = _source_terms(tool.source_id, overrides)
-        counts = Counter(name * 3 + _terms(tool.description or "") + _terms(arguments) + source)
+            source = source_cache[family] = _source_terms(family, overrides)
+        destination = _target_terms(tool.target_label, target)
+        counts = Counter(name * 3 + _terms(tool.description or "") + _terms(arguments) + source + destination * 3)
         documents.append((tool, name, counts, sum(counts.values())))
         frequencies.update(counts.keys())
     average_length = sum(item[3] for item in documents) / max(1, len(documents)) or 1
@@ -77,9 +90,11 @@ def rank_tools(tools: list[Any], query: str, overrides: Optional[Mapping[str, st
 
 def _source_document(entry: Mapping[str, Any]) -> set[str]:
     name = str(entry.get("name") or entry.get("source_ref") or "")
-    words = set(_terms(name)) | set(_terms(str(entry.get("target_label") or "")))
+    target = entry.get("target")
+    family = target["source"] if target else name
+    words = set(_terms(family)) | set(_target_terms(str(entry.get("target_label") or ""), target))
     words |= set(_terms(str(entry.get("description") or "")))
-    for alias in alias_terms(name):
+    for alias in alias_terms(family):
         words |= set(_terms(alias))
     return words
 
@@ -104,11 +119,15 @@ def rank_sources(tools: list[Any], query: str, overrides: Optional[Mapping[str, 
     for tool in tools:
         key = (tool.source_id, tool.target_label)
         if key not in seen:
+            target = descriptor_target(tool)
             seen[key] = {"source_ref": tool.source_id, "target_label": tool.target_label,
                          "description": source_summary(tool.source_id, overrides)}
+            if target:
+                seen[key]["target"] = target
+                seen[key]["description"] = seen[key]["description"] or source_summary(target["source"])
     scored = []
     for (source_id, _label), entry in seen.items():
-        hits = len(query_terms & set(_source_terms(source_id, overrides)))
+        hits = len(query_terms & _source_document(entry))
         if hits:
             scored.append((-hits, source_id, entry))
     scored.sort(key=lambda item: (item[0], item[1]))

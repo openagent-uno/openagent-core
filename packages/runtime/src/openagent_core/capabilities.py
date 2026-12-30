@@ -487,13 +487,16 @@ class CapabilityCatalog:
             self._refs.pop(expired, None)
         return reference
 
-    async def discover(self, context: ExecutionContext, *, source_id: str | None = None) -> tuple[ToolDescriptor, ...]:
+    async def discover(self, context: ExecutionContext, *, source_id: str | None = None,
+                       source_family: str | None = None) -> tuple[ToolDescriptor, ...]:
         """Discover current tools, optionally limiting discovery to one host-selected source.
 
         A discovery across all sources returns what the others offer when one of
         them fails or is too slow, and names it in ``failed_sources``. A
         discovery of one source raises that source's own error.
         """
+        if source_family is not None and source_id is not None:
+            raise ValueError("Select either a source or a source family")
         result: list[ToolDescriptor] = []
         failed: list[str] = []
         from .responses import ResponsePolicy
@@ -503,6 +506,10 @@ class CapabilityCatalog:
         for registration in self._registrations_for_context(context):
             if source_id is not None and registration.source_id != source_id:
                 continue
+            if source_family is not None and registration.source_id != source_family:
+                target = getattr(registration.source, "computer_target", None)
+                if not target or target["source"] != source_family:
+                    continue
             resource = ResourceRef("capability", context.tenant_id, registration.source_id)
             if await self.authorizer.authorize(context, "tool.discover", resource, audience=context.audience):
                 authorized.append(registration)
@@ -561,6 +568,17 @@ class CapabilityCatalog:
         """The source a reference was issued for. It proves no current access."""
         binding = self._refs.get(tool_ref) if isinstance(tool_ref, str) else None
         return binding[0].source_id if binding is not None else None
+
+    def reference_target(self, tool_ref: str) -> tuple[str, str, dict[str, str]] | None:
+        """Display a known computer binding. As with reference_source this grants no access."""
+        binding = self._refs.get(tool_ref) if isinstance(tool_ref, str) else None
+        if binding is None:
+            return None
+        registration, _ = binding
+        target = getattr(registration.source, "computer_target", None)
+        if registration.revoked or not target:
+            return None
+        return registration.source_id, registration.target_label, dict(target)
 
     async def discover_reference(self, tool_ref: str, context: ExecutionContext) -> ToolDescriptor | None:
         """The current descriptor of one reference, asking only its own source."""
@@ -887,7 +905,15 @@ class CapabilityCatalog:
             await recheck_definition()
 
         descriptor = self._descriptor(tool_ref, registration, definition)
-        from .read_convergence import model_tool_dispatched, reserve_model_tool
+        from .read_convergence import model_desktop, model_tool_dispatched, reserve_model_tool
+        from .computer_target import COMPUTER_SOURCES
+        target = getattr(registration.source, "computer_target", None)
+        desktop = model_desktop(call_id) if target and target["source"] in COMPUTER_SOURCES else None
+        if desktop is not None:
+            computer = (registration.source_id, registration.visible_from_revision, id(registration))
+            browser = target["source"] == "agent-in-chrome"
+            operation = definition.name.removeprefix("agent_in_chrome_" if browser else "computer_control_")
+            desktop.before(computer, operation, arguments, browser=browser)
         reserve_model_tool(call_id, descriptor, arguments)
         if durable:
             host = {"kind":"capability","device_label":registration.target_label,"source_id":registration.source_id}
@@ -934,6 +960,11 @@ class CapabilityCatalog:
             token = _current_tool_call.set(call_id if durable else None)
             decision_token = _decision_invocation.set(decision_invocation)
             try:
+                if desktop is not None:
+                    # Admission can suspend. Fence simultaneous writes at dispatch as well.
+                    desktop.before(computer, operation, arguments, browser=browser)
+                    if not browser:
+                        desktop.dispatch(computer, operation, arguments)
                 model_tool_dispatched(call_id)
                 result = await invoke(definition.name, copy.deepcopy(dict(arguments)), context)
             except ToolPreconditionFailed as error:
@@ -1065,6 +1096,8 @@ class CapabilityCatalog:
 
                     await reauthorize_attribution()
                     record_result_attributions(runtime, context, run_id, credits, reauthorize_attribution)
+        if desktop is not None and not browser:
+            desktop.published(computer, operation, arguments, result)
         return result
 
 

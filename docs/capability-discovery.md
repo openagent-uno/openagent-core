@@ -9,13 +9,41 @@ to know what exists before it can search well.
 catalog (`runtime.capabilities.discover(context)`) as a plain-text section
 appended to the system prompt of every run. Each line is one source on one
 target: source id, target label (the computer or account it acts on), tool
-count, a use-case description and, for sources with at most 12 tools, the tool
-names. It is bounded (about 7k characters) and says when sources were left
+count, a use-case description and, for sources with at most eight tools, the tool
+names. It is bounded (about 9k characters) and says when sources were left
 out. It never names a tool the current principal cannot call.
 
 Descriptions come from the host's `DiscoveryPresentation.source_summaries`,
 then the framework defaults in `capability_map.SOURCE_SUMMARIES`, then the
 built-in MCP spec description.
+
+## Computers and browsers
+
+For registered computer and browser tools the map, source list and tool
+descriptions include the destination (host or client), its reported platform
+and the tool family. An unknown platform stays unknown. Searching uses these
+fields and the target label. A label such as a computer's nickname cannot
+establish its operating system.
+
+In `tool_search_list_tools`, a bare `computer-control` or `agent-in-chrome`
+searches the authorized family across computers. The usual `browser` alias
+works when there is no separate source of that name. Each row retains its own
+exact `source_ref`, `target_label` and `tool_ref`. The catalog also supports
+`discover(context, source_family=...)` for a family search. Do not combine
+that option with `source_id`.
+
+For example, to work in a window on a particular device, list the family's
+tools, verify the device, then use the returned reference for that destination.
+With named calls enabled, copy the exact source ID, label and tool name.
+When the family has several destinations, a bare named call to the host
+requires a matching label even if only the host uses a prefixed tool name.
+A label cannot redirect a call to another source. Window, process, tab and
+element IDs belong to one destination. Obtain new references after reconnecting.
+
+The model receives the bound destination as `openagent_target` with compact
+results, image previews, tool errors and subsequent pages of saved results.
+This attribution leaves the original tool response and its authorization
+checks intact.
 
 ## One source cannot hide the others
 
@@ -127,3 +155,21 @@ intersect and concurrent runs have independent contexts. Source selection
 continues to require the host's ordinary user, tenant, operation, and audience
 grants. Session history, automatic memory recall, and the grants protecting
 them remain independent.
+
+### Computer adapters and action evidence
+
+For a built-in adapter use `computer_target(source)` from
+`openagent_core.computer_target` for the process host. Pass
+`device_platform` for a connected client (use `unknown` for an older client).
+Expose the resulting `computer_target` on the registered source and return
+`computer_tool_definitions(target, definitions)` from discovery. These helpers
+filter the portable manifest on known platforms and supply presentation
+metadata. Always use the actual registration and authorization checks for calls.
+
+During model execution a window observation must succeed on the same live
+registration before a scoped action. Window lists and process IDs are local
+to that target. An unconfirmed desktop input blocks further model input,
+including a replay through a delegated run or a different browser. Read the
+same target to establish the outcome. A fresh turn requires new observations.
+This guard stores identifiers only in the active execution. It does not
+replace native process checks, transport authorization or per-action consent.

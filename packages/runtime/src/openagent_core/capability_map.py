@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Mapping, Optional
 
+from .computer_target import COMPUTER_SOURCES
+
 # Use-case descriptions for the framework's own sources, keyed by the source id
 # discovery reports. A host may override any of them (DiscoveryPresentation
 # ``source_summaries``); third-party MCP servers describe themselves through
@@ -77,7 +79,7 @@ SOURCE_ALIASES: dict[str, str] = {
 
 # Sources small enough to list their tool names inline.
 _INLINE_TOOL_LIMIT = 8
-_DESCRIPTION_CHARS = 120
+_DESCRIPTION_CHARS = 132
 _DEFAULT_MAP_CHARS = 9000
 
 
@@ -126,18 +128,55 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def descriptor_target(tool: Any) -> dict[str, str] | None:
+    """Host-stamped destination. An opaque source ID or a display label is not an OS."""
+    metadata = getattr(tool, "metadata", None)
+    target = metadata.get("openagent/target") if isinstance(metadata, Mapping) else None
+    if (not isinstance(target, Mapping) or not isinstance(target.get("source"), str)
+            or target["source"] not in COMPUTER_SOURCES):
+        return None
+    if target.get("kind") not in ("host", "client") or target.get("platform") not in (
+        "macos", "linux", "windows", "unknown",
+    ):
+        return None
+    return {k: target[k] for k in ("kind", "platform", "source")}
+
+
+def _computer_summary(source: str, names: Iterable[str], platform: str) -> str | None:
+    # Subprocess tools can have a source prefix, connected devices expose bare names.
+    prefix = source.replace("-", "_") + "_"
+    available = {name.removeprefix(prefix): name for name in names}
+    if source == "computer-control" and platform in ("macos", "unknown"):
+        if {"computer_observe", "computer_act"} <= available.keys():
+            return (f"macOS: {available['computer_observe']} then {available['computer_act']} "
+                    "in background. Ask before taking focus")
+    if source == "agent-in-chrome" and {"tabs_context_mcp", "read_page"} <= available.keys():
+        return (f"separate profile: {available['tabs_context_mcp']} then {available['read_page']} "
+                "in background before screenshots")
+    return None
+
+
 def group_sources(tools: Iterable[Any], overrides: Optional[Mapping[str, str]] = None) -> list[dict[str, Any]]:
     """Group discovered tool descriptors by source, listing every target it acts on."""
-    groups: dict[str, dict[str, Any]] = {}
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
     for tool in tools:
         source_id = str(getattr(tool, "source_id", "") or "")
         target = str(getattr(tool, "target_label", "") or "")
         if not source_id:
             continue
-        entry = groups.setdefault(source_id, {
-            "source_ref": source_id, "targets": [], "tools": set(),
-            "description": source_summary(source_id, overrides),
-        })
+        destination = descriptor_target(tool)
+        # Keep distinct desktops separate even when a host reuses a logical
+        # source name. Never infer that a tool on one is usable on the other.
+        key = (source_id, target if destination or source_id in COMPUTER_SOURCES else "")
+        if key not in groups:
+            family = destination["source"] if destination else source_id
+            groups[key] = {
+                "source_ref": source_id, "targets": [], "tools": set(),
+                "description": source_summary(source_id, overrides) or (source_summary(family) if destination else None),
+            }
+            if destination:
+                groups[key]["target"] = destination
+        entry = groups[key]
         if target and target not in entry["targets"]:
             entry["targets"].append(target)
         entry["tools"].add(str(getattr(tool, "name", "")))
@@ -147,23 +186,18 @@ def group_sources(tools: Iterable[Any], overrides: Optional[Mapping[str, str]] =
             if isinstance(declared, str) and declared.strip():
                 first = re.split(r"(?<=[.!?])\s", " ".join(declared.split()), maxsplit=1)[0]
                 entry["description"] = f"(as the server describes itself) {first}"
-    for hidden in hide_aliases(groups):
-        groups.pop(hidden, None)
+    hidden = hide_aliases(source_id for source_id, _ in groups)
     out = []
-    for entry in groups.values():
+    for (source_id, _), entry in groups.items():
+        if source_id in hidden:
+            continue
         entry["tools"] = sorted(filter(None, entry["tools"]), key=str.casefold)
-        if entry["source_ref"] == "computer-control" and not (overrides or {}).get("computer-control"):
-            if {"computer_observe", "computer_act"}.issubset(entry["tools"]):
-                entry["description"] = (
-                    "on macOS prefer computer_observe then computer_act in background by window ID + PID. "
-                    "Ask before taking focus"
-                )
-        if entry["source_ref"] == "agent-in-chrome" and not (overrides or {}).get("agent-in-chrome"):
-            if {"tabs_context_mcp", "read_page"}.issubset(entry["tools"]):
-                entry["description"] = (
-                    "separate browser profile. Use tabs_context_mcp then read_page and refs "
-                    "in a background tab before screenshots"
-                )
+        destination = entry.get("target", {})
+        family = destination.get("source", source_id)
+        if family in COMPUTER_SOURCES and not (overrides or {}).get(source_id):
+            guidance = _computer_summary(family, entry["tools"], destination.get("platform", "unknown"))
+            if guidance:
+                entry["description"] = guidance
         if entry["source_ref"] == "media-gen" and not (overrides or {}).get("media-gen"):
             names = set(entry["tools"])
             formats = [kind for kind in ("image", "video", "audio") if "generate_" + kind in names]
@@ -175,7 +209,8 @@ def group_sources(tools: Iterable[Any], overrides: Optional[Mapping[str, str]] =
     # Framework sources first (the agent's own memory, history and automation),
     # then everything else, alphabetically; discovery itself last.
     return sorted(out, key=lambda e: (e["source_ref"] == "tool-search",
-                                      e["source_ref"] not in SOURCE_SUMMARIES, e["source_ref"]))
+                                      e.get("target", {}).get("source", e["source_ref"]) not in SOURCE_SUMMARIES,
+                                      e.get("target", {}).get("source", e["source_ref"]), e["source_ref"]))
 
 
 def render(groups: list[dict[str, Any]], *, max_chars: int = _DEFAULT_MAP_CHARS,
@@ -199,12 +234,17 @@ def render(groups: list[dict[str, Any]], *, max_chars: int = _DEFAULT_MAP_CHARS,
         "or account each source acts on; a source on several targets has a separate tool per target, "
         "so pick the target asked for.\n"
     )
+    if any(group.get("target") for group in groups):
+        head += ("Use the exact source_ref and target_label for the requested machine, including in delegations. "
+                 "Never reuse a window, process, tab or element ID on another target.\n")
     lines = []
     for group in groups:
         target = f" @ {group['target_label']}" if group["target_label"] else ""
         if group.get("status") == "temporarily_unavailable":
             lines.append(f"- {group['source_ref']}{target} (temporarily unavailable, retry discovery in a later turn)")
             continue
+        if destination := group.get("target"):
+            target += f" [{destination['kind']}, {destination['platform']}, {destination['source']}]"
         description = f": {_clip(group['description'], _DESCRIPTION_CHARS)}" if group["description"] else ""
         line = f"- {group['source_ref']}{target} ({group['tool_count']} tools){description}"
         if group["tool_count"] <= _INLINE_TOOL_LIMIT:

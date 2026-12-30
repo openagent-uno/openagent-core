@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 
+from .computer_target import DesktopEvidence
+
 
 @dataclass(frozen=True)
 class VerifiedToolRead:
@@ -29,6 +31,7 @@ class _Published:
 @dataclass
 class _ToolTurn:
     identity: tuple
+    desktop: DesktopEvidence = field(default_factory=DesktopEvidence)
     calls: dict[str, _Published | None] = field(default_factory=dict)
     obstacles: dict[str, str] = field(default_factory=dict)
     pending: dict[str, bytes | None] = field(default_factory=dict)
@@ -49,11 +52,23 @@ def verified_read_turn(runtime, context, run_id):
     if parent is not None and parent.identity == identity:
         yield
         return
-    token = _active.set(_ToolTurn(identity) if run_id is not None else None)
+    turn = _ToolTurn(identity) if run_id is not None else None
+    if (turn and parent and parent.identity[0] is runtime
+            and getattr(context, "parent_run_id", None) == parent.identity[2]
+            and context.initiator == parent.identity[1].initiator and not context.deferred):
+        # A delegation may change models, but must not replay an uncertain
+        # input on another computer. Keep only ephemeral destination evidence.
+        turn.desktop = parent.desktop
+    token = _active.set(turn)
     try:
         yield
     finally:
         _active.reset(token)
+
+
+def model_desktop(invocation):
+    state = _active.get()
+    return state.desktop if state is not None and invocation in state.pending else None
 
 
 def result_cursors():
