@@ -18,6 +18,7 @@ class Admission:
     text: str
     status: str
     envelope: str | None = None
+    stopped_session_id: str | None = None
 
 
 def text_part(value: Any) -> str:

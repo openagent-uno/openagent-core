@@ -62,6 +62,18 @@ helper still stops before an incomplete group. Run
 
 ## Cancellation checkpoint
 
+Some older sessions contain an empty provider record still marked `RUNNING`
+after a confirmed stop. Some retain a request envelope but no messages.
+The model reader may show the original plain user message and a warning
+that tool effects need verification. If a text envelope remains, the whole
+message must match it or its final paragraph exactly. This requires a
+visible, non-inferred request with the same run, session and authority and
+a terminal cancellation, interruption or timeout. A retained recap, managed
+history, redaction or missing provider record prevents reconstruction. The
+reader never copies a pending answer or invents tool results. The stored
+record remains untouched. See the stopped placeholder cases in
+[`test_history_continuity.py`](../tests/public/test_history_continuity.py).
+
 The runner captures matched results and any streamed answer before assigning
 a cancellation diagnostic. It marks an interrupted turn separately from the
 legacy provider storage status. The next request receives a warning if an
