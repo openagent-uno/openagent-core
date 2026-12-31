@@ -9,7 +9,7 @@ import time
 from uuid import uuid4
 
 from ..contracts import ResourceRef, RunRequest
-from . import plans
+from . import bounds, plans
 from .methods import clean, requires_number
 from .store import Conflict, Workroom
 
@@ -383,6 +383,22 @@ async def _save(room, row, **changes):
 
 
 async def _coordinate(room, row):
+    bound = bounds.check(row["title"], row["context"])
+    source = bound.annotate(row["context"]) if bound else row["context"]
+    if not row["tasks"] and bound:
+        # The source supplies a fixed comparison, so no generative plan is needed.
+        # Avoid letting a speculative plan reinterpret a hard requirement.
+        tasks = _fallback(row["title"])
+        tasks[0]["instruction"] = (
+            "Check numerical limits, then all other requirements. " + row["title"]
+        )
+        tasks[1]["instruction"] = (
+            "Check exclusions and missing features, then verify the quantities. "
+            + row["title"]
+        )
+        row = await _save(
+            room, row, tasks=tasks, state="running", strategy="independent"
+        )
     if not row["tasks"]:
         row = await _save(room, row, spent=row["spent"] + 1)
         try:
@@ -430,12 +446,27 @@ async def _coordinate(room, row):
                     attempt = t["attempts"][-1]
                     data = {
                         "task": t["instruction"],
-                        "data": row["context"],
+                        "data": source,
                         "previous": [tasks[i]["answer"] for i in t["needs"]],
                         "feedback": t["feedback"],
                     }
+                    work = data
+                    if (
+                        bound
+                        and bound.names
+                        and bound.remaining
+                        and t["feedback"].startswith("Option check failed:")
+                    ):
+                        # Do not anchor the replacement on the rejected label.
+                        # The reviewer below still sees every original alternative.
+                        work = dict(
+                            data,
+                            task=row["title"],
+                            data=bound.remaining,
+                            feedback="Check every requirement against the remaining options.",
+                        )
                     job = asyncio.create_task(
-                        _member(room, row, attempt["worker"], attempt["role"], data)
+                        _member(room, row, attempt["worker"], attempt["role"], work)
                     )
                     pending[job] = (t, data, None)
 
@@ -484,10 +515,18 @@ async def _coordinate(room, row):
                     passed = (
                         plans.confirms(answer, value) if numeric else value == "PASS"
                     )
-                    if passed:
+                    excluded = bound.conflict(answer) if bound else None
+                    if passed and not excluded:
                         task.update(state="checked", answer=answer, feedback="")
                         continue
-                    reason = "Recalculate independently." if numeric else value[:240]
+                    if excluded:
+                        reason = (
+                            f"Option check failed: {excluded}. Check the other options."
+                        )
+                    else:
+                        reason = (
+                            "Recalculate independently." if numeric else value[:240]
+                        )
                 except (ValueError, TimeoutError):
                     reason = "Worker unavailable or invalid response."
                 task.update(

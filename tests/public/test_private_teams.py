@@ -367,3 +367,71 @@ async def test_numeric_disagreement_never_reaches_join(board):
     assert done["state"] == "blocked" and done["spent"] == len(calls) == 9
     assert not done["tasks"][-1]["attempts"]
     assert all(t["state"] == "blocked" for t in done["tasks"][:2])
+
+
+def test_same_unit_comparison_has_no_domain_defaults():
+    from openagent_core.workroom import bounds
+
+    goal = "Choose a supplier"
+    source = (
+        "We need at most 90 credits. Beta costs 91 credits. Alpha costs 90 credits."
+    )
+    decision = bounds.check(goal, source)
+    assert decision.conflict("**BETA**.") and not decision.conflict("Alpha")
+    assert bounds.check("Choose an option below the minimum", source) is None
+    assert bounds.check(goal, source.replace("91 credits", "91 points")) is None
+    assert bounds.check(goal, source.replace("Beta", "Alpha")) is None
+    assert bounds.check(goal, source.replace("91 credits", "8.5 credits")) is None
+    assert bounds.check(goal, source.replace("at most 90", "exactly 90")) is None
+    assert (
+        bounds.check(
+            goal, "No criteria. Beta costs 91 credits. Alpha costs 90 credits."
+        )
+        is None
+    )
+    italian = bounds.check(
+        "Scegli una proposta",
+        "Servono almeno 7 unità. Alfa offre 6 unità. Beta offre 9 unità.",
+    )
+    assert italian.conflict("Alfa") and not italian.conflict("Beta")
+
+
+@pytest.mark.asyncio
+async def test_agreeing_models_cannot_approve_a_known_numeric_contradiction(board):
+    async def wrong(messages, system, tools, session_id):
+        content = messages[0]["content"]
+        if system.startswith("Recompute") and "remaining options" in content:
+            assert "Small" not in content and "Big has 12 liters" in content
+        else:
+            assert "Numeric check" in content and "Small has 8 liters" in content
+        return ModelResponse("PASS" if system.startswith("Independently") else "Small")
+
+    board.model.generate = wrong
+    row = await teams.start(
+        board.room,
+        "Select the suitable box. Return its name.",
+        "We need 10 liters. Small has 8 liters. Big has 12 liters.",
+        13,
+    )
+    done = await board.finish(row)
+    assert done["state"] == "blocked" and done["spent"] == 8
+    assert not done["tasks"][-1]["attempts"]
+    assert "8 < 10" in done["tasks"][0]["feedback"]
+
+
+def test_explicit_feature_conflicts_and_name_only_output():
+    from openagent_core.workroom import bounds
+
+    source = "We require 8 ports and a fan. Alpha has 9 ports without a fan. Beta has 6 ports and a fan. Gamma has 8 ports and a fan."
+    result = bounds.check("Choose a device. Return only the name.", source)
+    assert not result.conflict("Gamma")
+    assert result.conflict("Alpha") == "Alpha (missing fan)"
+    assert result.conflict("Beta") == "Beta (6 < 8 ports)"
+    assert result.conflict("Beta is my choice.")
+    assert result.conflict("Delta")
+    # Do not mark unrelated features or open prose as conflicts.
+    other = bounds.check(
+        "Choose a device.", source.replace("without a fan", "without a filter")
+    )
+    assert not other.conflict("Alpha")
+    assert not other.conflict("Compare Alpha with Gamma.")
