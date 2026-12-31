@@ -92,6 +92,8 @@ def select(text):
         )
     if not sep and ": " in goal:
         goal, _, context = goal.partition(": ")
+    # A question can precede a format instruction in the same request.
+    goal = goal.replace("? ", ". ")
     if not goal or len(goal) > 340 or _VETO.search(goal):
         return None
     try:

@@ -770,3 +770,28 @@ async def test_named_file_and_host_topic_discovery(board):
     assert await routing.topical(room, request + " and publish") is None
     tools["extra.csv"] = tools["actual.csv"]
     assert await routing.topical(room, request) is None
+
+
+def test_difference_compares_whole_sources_and_preserves_filters():
+    from openagent_core.workroom import evidence, routing
+
+    request = routing.select(
+        "Absolute difference of n between x.csv and y.csv where tag=yes"
+    )
+    left = evidence.aggregate(
+        "x.csv", "n,tag\n17,yes\n-2,yes\n1,yes\n8,no", request.query
+    )
+    right = evidence.aggregate("y.csv", "n,tag\n22,yes", request.query)
+    assert (left, right) == ("16", "22")
+    assert evidence.combine("gap", [left, right]) == "6"
+    assert evidence.combine("gap", [right, left]) == "6"
+
+
+def test_named_question_with_format_clause():
+    from openagent_core.workroom.routing import select
+
+    result = select(
+        "Compare first.md and second.md. Which item is common? Return only its name."
+    )
+    assert result.sources == ["first.md", "second.md"]
+    assert result.goal.endswith("Return only its name.")

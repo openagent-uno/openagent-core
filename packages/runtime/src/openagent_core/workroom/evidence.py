@@ -174,7 +174,10 @@ def aggregate(name, text, query):
         not re.fullmatch(r"-?[0-9]{1,14}(?:\.[0-9]{1,6})?", v) for v in values
     ):
         raise ValueError("Missing or invalid amount")
-    return combine(query["operation"], values)
+    # Differences are taken between complete source totals, never within rows.
+    return combine(
+        "total" if query["operation"] == "gap" else query["operation"], values
+    )
 
 
 def combine(operation, values):
