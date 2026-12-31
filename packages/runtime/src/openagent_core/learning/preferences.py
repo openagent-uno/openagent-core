@@ -381,6 +381,12 @@ async def prepare(agent, request, context, runtime, recent):
         if await store.paused(context):
             return "Apprendimento sospeso." if teaching else {}
         if workroom:
+            from ..workroom.routing import automatic
+
+            reply = await automatic(room, request)
+            if reply is not None:
+                recent.clear(context)
+                return reply
             await maintain(room)
         prior, turn = recent.advance(context, request)
         procedure = None

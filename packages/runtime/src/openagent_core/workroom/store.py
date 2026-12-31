@@ -22,6 +22,7 @@ LIMITS = {
     "file": (16, 524288),
     "reminder": (64, 2048),
     "brief": (1, 32768),
+    "automation": (1, 1024),
 }
 
 

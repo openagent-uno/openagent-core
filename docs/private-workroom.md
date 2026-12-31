@@ -1,6 +1,6 @@
 # Private workspace
 
-This is a development feature. Hosts opt in with `EngineExtensions(personal_workroom=True)` on an agent with MemoryDB, the [private preference policy](personal-learning.md) and a trusted direct execution context. The user must be the author, initiator, authority and sole recipient. A host-supplied procedure context further partitions the storage. The host can disable everything with `personal_learning=False`.
+Available with Core 1.2.12. Hosts opt in with `EngineExtensions(personal_workroom=True)` on an agent with MemoryDB, the [private preference policy](personal-learning.md) and a trusted direct execution context. The user must be the author, initiator, authority and sole recipient. A host-supplied procedure context further partitions the storage. The host can disable everything with `personal_learning=False`.
 
 ## Learning
 
@@ -54,7 +54,7 @@ Model-assisted drafting accepts a short example with up to 12 sentence-like segm
 
 ## Automatic teams
 
-A direct private chat can launch a team with `Avvia un team (13): Confronta le opzioni` followed by a newline and source data. The English form is `Start a team: Compare the proposals`. A missing budget defaults to 17. Without a separate source, the goal is also the input. The host can issue `coordinate` with an explicit input instead. Keep launch behind a user action. The agent cannot create a team from tool output, a delegated session or a scheduled run.
+A direct private chat can launch a team with `Avvia un team (13): Confronta le opzioni` followed by a newline and source data. The English form is `Start a team: Compare the proposals`. A missing budget defaults to 17. Without a separate source, the goal is also the input. The host can issue `coordinate` with an explicit input instead. Manual launches require a user action. The [automatic route](releases/v1.2.12.md) also recognizes direct requests with evidence. The agent cannot create a team from tool output, a delegated session or a scheduled run.
 
 The server submits one coordinator. For an open-ended task, it asks the configured model for a dependency graph, validates at least two independent roots, backward edges, distinct instructions, size and budget, then adds a final task for the original goal. Invalid plans use two independent perspectives. Up to eight proposed tasks and the final task are allowed. The scheduler launches up to three ready tasks concurrently. Finishing a review can unlock a dependent while an unrelated task is still running.
 
@@ -65,7 +65,7 @@ Start a team: Choose the suitable device. Return only the name.
 We require 8 ports and a fan. Alpha has 9 ports without a fan. Beta has 6 ports and a fan. Gamma has 8 ports and a fan.
 \`\`\`
 
-A worker and its reviewer each run in a separate native child session under the coordinator. They receive only the relevant instruction, supplied source and required results or feedback. Generation uses no tools. The coordinator and the children must remain authorized. The runtime records lineage and status. Private text stays in the workroom and is sent to the configured model. Hosts must authorize `run.delegate` in addition to the normal plan grants. The reserved run prefixes `private-team-v1-` and `private-member-v1-` are internal. A member must have a matching live registration in the same executor process.
+A worker and its reviewer each run in a separate native child session under the coordinator. They receive only the relevant instruction, supplied source and required results or feedback. The coordinator can obtain scoped data for the automatic route. Generation itself uses no tools. The coordinator and the children must remain authorized. The runtime records lineage and status. Treat private results as model input. Automatic answers also appear in the private chat. Hosts must authorize `run.delegate` in addition to the normal plan grants. The reserved run prefixes `private-team-v1-` and `private-member-v1-` are internal. A member must have a matching live registration in the same executor process.
 
 Scalar answers require agreement with an independent recalculation. Other answers require an exact PASS from a reviewer who sees the candidate. A rejection can trigger one specialist retry per task per dispatch. Only checked results flow forward. In review, only the user can accept. Two agents using the same model can share the same mistake.
 

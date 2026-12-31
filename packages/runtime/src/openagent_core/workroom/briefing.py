@@ -150,10 +150,30 @@ async def snapshot(room, *, now=None, signals=()):
     for row in docs:
         if row["watch"] and row["versions"][0]["id"] != row["baseline"]:
             add("changed", row["id"], row["versions"][0]["id"], row["name"])
+    from .evidence import validate
     from .plans import public
     from .teams import public as team_view
 
-    teams = [team_view(r, now) for r in await room.rows("team")]
+    teams = []
+    for row in await room.rows("team"):
+        try:
+            await validate(room, row)
+        except Exception:  # noqa: BLE001 - unavailable source must fail closed
+            teams.append(
+                {
+                    "id": row["id"],
+                    "revision": row["revision"],
+                    "title": "Source unavailable",
+                    "state": "unavailable",
+                    "tasks": [],
+                    "context": "",
+                    "strategy": "sources",
+                    "spent": row["spent"],
+                    "budget": row["budget"],
+                }
+            )
+        else:
+            teams.append(team_view(row, now))
     for item in teams:
         if item["state"] in {"interrupted", "blocked", "review", "exhausted"}:
             add(item["state"], item["id"], item["revision"], item["title"], 0)
@@ -165,8 +185,16 @@ async def snapshot(room, *, now=None, signals=()):
             add(item["state"], row["id"], row["revision"], row["title"], 0)
     for kind, key, revision, title in signals:
         add(kind, key, revision, title)
+    preferences = await room.rows("automation", "teams")
+    allowed = room.agent.config.get("automatic_teams", True) is True
     await room.require()
     return {
+        "automation": {
+            "enabled": allowed and (not preferences or preferences[0]["enabled"]),
+            "available": allowed,
+            "budget": room.agent.config.get("automatic_team_budget", 17),
+            "revision": preferences[0]["revision"] if preferences else "",
+        },
         "paused": paused,
         "generated": now,
         "inbox": sorted(inbox, key=lambda i: i["priority"])[:128],

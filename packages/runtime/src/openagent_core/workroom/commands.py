@@ -25,6 +25,10 @@ async def execute(room, body):
         and type(args["action"]) is str
     ):
         await methods.decide(room, **args)
+    elif op == "automation" and fields == {"enabled", "revision"}:
+        from .routing import configure
+
+        await configure(room, args["enabled"], args["revision"])
     elif op == "coordinate" and fields == {"goal", "context", "budget"}:
         from .teams import start
 

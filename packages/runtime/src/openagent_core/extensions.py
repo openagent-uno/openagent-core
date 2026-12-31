@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence
 
 if TYPE_CHECKING:
     from .contracts import ExecutionContext
+    from .workroom.evidence import AutomaticRead
     from .learning.preferences import Observation
     from .learning.procedure_signals import Procedure
     from .learning.procedure_feedback import ProcedureOutcome
@@ -40,3 +41,4 @@ class EngineExtensions:
     acknowledge_procedure_edits: bool = False
     # Requires an authorized personal storage surface and private users.
     personal_workroom: bool = False
+    team_reads: Mapping[str, AutomaticRead] | None = None

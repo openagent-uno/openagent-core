@@ -9,7 +9,7 @@ import time
 from uuid import uuid4
 
 from ..contracts import ResourceRef, RunRequest
-from . import bounds, plans
+from . import bounds, evidence, plans
 from .methods import clean, requires_number
 from .store import Conflict, Workroom
 
@@ -58,7 +58,11 @@ async def launch_from_chat(room, request):
 
 
 def public(row, now):
-    item = {k: v for k, v in row.items() if k not in {"expires", "session"}}
+    item = {
+        k: v
+        for k, v in row.items()
+        if k not in {"expires", "session", "hashes", "stamps", "query"}
+    }
     if row["state"] in ACTIVE and row["expires"] <= now:
         item["state"] = "interrupted"
     return item
@@ -185,7 +189,17 @@ async def _dispatch(room, key, revision, initial=None):
         ResourceRef("session", room.ctx.tenant_id, room.ctx.session_id),
         audience=room.ctx.audience,
     )
-    owner = PARENT + uuid4().hex
+    inline = initial is not None and initial.get("automatic") is True
+    if inline:
+        # A second top-level run in this session waits for the current turn.
+        # Use the admitted turn itself as coordinator and cancellation owner.
+        from ..runtime import current_execution_context, current_run_id
+
+        owner = current_run_id()
+        if not owner or current_execution_context() != room.ctx:
+            raise PermissionError("Automatic work requires the original chat run")
+    else:
+        owner = PARENT + uuid4().hex
 
     def claim(row):
         if initial is None:
@@ -210,6 +224,11 @@ async def _dispatch(room, key, revision, initial=None):
         return row
 
     row = await room.change("team", key, revision, claim, learning=True, from_chat=True)
+    if inline:
+        try:
+            return await _coordinate(room, row)
+        finally:
+            await _stop_if_owned(room, row)
     try:
         # Only an opaque reference enters the general run history.
         receipt = await room.runtime.submit(
@@ -232,7 +251,7 @@ async def _dispatch(room, key, revision, initial=None):
     return row
 
 
-async def start(room, goal, context, budget):
+async def start(room, goal, context, budget, *, routing=None):
     if (
         type(budget) is not int
         or not 7 <= budget <= 49
@@ -254,12 +273,15 @@ async def start(room, goal, context, budget):
             "budget": budget,
             "spent": 0,
             "strategy": "automatic",
+            **(routing or {}),
         },
     )
 
 
 async def decide(room, key, revision, action):
     row = await room.one("team", key, revision)
+    if action in ("resume", "accept"):
+        await evidence.validate(room, row)
     if action == "resume":
         return await _dispatch(room, key, revision)
     if action == "accept" and row["state"] == "review":
@@ -309,6 +331,7 @@ async def _member(room, row, run, role, data):
 
     async def perform(child):
         await _check(room, row)
+        await evidence.validate(room, row)
         model = await plans.preflight(room)
         route = getattr(model, "model", None) or "default"
         resource = ResourceRef("model", child.tenant_id, route)
@@ -385,6 +408,18 @@ async def _save(room, row, **changes):
 async def _coordinate(room, row):
     bound = bounds.check(row["title"], row["context"])
     source = bound.annotate(row["context"]) if bound else row["context"]
+    inputs, expected = [], []
+    if row.get("sources"):
+        generated, inputs, expected, hashes = await evidence.inputs(room, row, _card)
+        if not row["tasks"]:
+            row = await _save(
+                room,
+                row,
+                tasks=generated,
+                state="running",
+                strategy="sources",
+                hashes=hashes,
+            )
     if not row["tasks"] and bound:
         # The source supplies a fixed comparison, so no generative plan is needed.
         # Avoid letting a speculative plan reinterpret a hard requirement.
@@ -446,8 +481,10 @@ async def _coordinate(room, row):
                     attempt = t["attempts"][-1]
                     data = {
                         "task": t["instruction"],
-                        "data": source,
-                        "previous": [tasks[i]["answer"] for i in t["needs"]],
+                        "data": inputs[t["index"]] if inputs else source,
+                        "previous": []
+                        if expected
+                        else [tasks[i]["answer"] for i in t["needs"]],
                         "feedback": t["feedback"],
                     }
                     work = data
@@ -478,6 +515,7 @@ async def _coordinate(room, row):
                         "exhausted" if row["budget"] - row["spent"] < 2 else "blocked"
                     )
                 )
+                await evidence.validate(room, row)
                 return await _save(room, row, tasks=tasks, state=state)
             done, _ = await asyncio.wait(
                 pending, return_when=asyncio.FIRST_COMPLETED, timeout=90
@@ -516,10 +554,25 @@ async def _coordinate(room, row):
                         plans.confirms(answer, value) if numeric else value == "PASS"
                     )
                     excluded = bound.conflict(answer) if bound else None
+                    if expected:
+                        checked = expected[task["index"]]
+                        if not plans.confirms(checked, answer):
+                            # Only a complete, exact table operation and a matching
+                            # blind recalculation may replace a faulty model answer.
+                            if plans.confirms(checked, value):
+                                task["verification"] = "table+reviewer"
+                                answer, passed = checked, True
+                            else:
+                                excluded = "The independent table check disagrees"
+                        elif passed:
+                            task["verification"] = "table+both"
+                            answer = checked
                     if passed and not excluded:
                         task.update(state="checked", answer=answer, feedback="")
                         continue
-                    if excluded:
+                    if expected:
+                        reason = "Recalculate from checked values. Return one number."
+                    elif excluded:
                         reason = (
                             f"Option check failed: {excluded}. Check the other options."
                         )

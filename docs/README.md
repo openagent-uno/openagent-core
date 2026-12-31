@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.12](releases/v1.2.12.md) adds private workspaces and automatic team routing.
+
 [Core 1.2.11](releases/v1.2.11.md) adds contextual learning, review and delivery controls.
 
 [Core 1.2.7](releases/v1.2.7.md) masks explicitly labeled password literals in assistant prose.

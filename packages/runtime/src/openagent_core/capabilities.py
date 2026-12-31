@@ -696,6 +696,15 @@ class CapabilityCatalog:
         registration, definition, _ = await self._current_binding(tool_ref, context)
         return self._descriptor(tool_ref, registration, definition)
 
+    async def require_managed_read(self, tool_ref: str, executor: ToolExecutor, context: ExecutionContext) -> None:
+        """Only for host-attested reads. Never infer safety from a filtered effects set."""
+        registration, definition, _ = await self._current_binding(tool_ref, context)
+        if not registration.managed or registration.executor is not executor or definition.effects:
+            raise PermissionError("Unsupported automatic tool")
+        raw = [t for t in await registration.source.discover(context) if t.name == definition.name]
+        if len(raw) != 1 or raw[0] != definition or not self._available(registration, context):
+            raise PermissionError("The host read declaration changed")
+
     async def resolve_tool_ref(self, source_id: str, name: str, context: ExecutionContext) -> str:
         """Resolve an exact logical pair against the current authorized catalog."""
         matches = [
@@ -880,8 +889,18 @@ class CapabilityCatalog:
                 privacy_fenced=(registration.privacy_fenced.get(definition.name,False)
                     if isinstance(registration.privacy_fenced,Mapping) else registration.privacy_fenced))
         discover = getattr(registration.source, "discover_app", registration.source.discover) if surface == "app" else registration.source.discover
-        current = tuple(replace(d, effects=d.effects & (registration.trusted_effects.get(d.name, frozenset()) if isinstance(registration.trusted_effects, Mapping) else registration.trusted_effects))
-                        for d in await discover(context))
+        async def live_definitions():
+            raw = tuple(await discover(context))
+            if allowed_reads is not None and _repeatable_read_probe.get():
+                matches = [d for d in raw if d.name == definition.name]
+                if len(matches) != 1 or matches[0].effects:
+                    raise CapabilityUnavailable("An automatic read must remain unambiguous and effect-free")
+            return tuple(replace(d, effects=d.effects & (
+                registration.trusted_effects.get(d.name, frozenset())
+                if isinstance(registration.trusted_effects, Mapping) else registration.trusted_effects))
+                for d in raw)
+
+        current = await live_definitions()
         if not tool_visible(definition.metadata, surface):
             raise PermissionError("Tool is not visible to this presentation surface")
         if definition not in current or not self._available(registration, context):
@@ -895,10 +914,7 @@ class CapabilityCatalog:
             # Admission/provenance persistence and publication policy may await.
             # Revalidate the exact definition after them, not merely the source
             # registration: a reconnect can keep the same toolkit object.
-            latest = tuple(replace(d, effects=d.effects & (
-                registration.trusted_effects.get(d.name, frozenset())
-                if isinstance(registration.trusted_effects, Mapping) else registration.trusted_effects))
-                for d in await discover(context))
+            latest = await live_definitions()
             if definition not in latest or not self._available(registration, context):
                 raise CapabilityUnavailable("The exact tool binding changed during admission or execution")
 
