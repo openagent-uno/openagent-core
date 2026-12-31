@@ -13,6 +13,7 @@ from openagent_core.models.providers.base import Model
 from openagent_core.models.providers.message import Citations, DocumentCitation, Message, UrlCitation
 from openagent_core.models.providers.metrics import MessageMetrics
 from openagent_core.models.providers.response import ModelResponse
+from openagent_core.models.providers.truncation import cut_reason
 from openagent_core.core._run_state.agent import RunOutput
 from openagent_core.mcp._runtime.function import Function
 from openagent_core.core._runner.utils.log import log_debug, log_error, log_warning
@@ -1243,7 +1244,9 @@ class Claude(Model):
                     server_blocks.append(block.model_dump())
 
         # Extract tool calls from the response
-        if response.stop_reason == "tool_use":
+        # Keep the calls of a cut message so that each one gets an explicit result.
+        model_response.output_cut = cut_reason(response.stop_reason)
+        if response.stop_reason == "tool_use" or model_response.output_cut:
             for block in response.content:
                 if block.type == "tool_use":
                     tool_name = block.name
@@ -1372,6 +1375,8 @@ class Claude(Model):
             # Setting content here would cause duplication since _populate_stream_data accumulates with +=
             # Keep content empty to avoid duplication
             model_response.content = ""
+            # The SDK closes partial JSON itself: a cut call arrives as a valid object.
+            model_response.output_cut = cut_reason(response.message.stop_reason)  # type: ignore
             model_response.citations = Citations(raw=[], urls=[], documents=[])
 
             # Accumulate text content for structured output parsing (but don't set model_response.content)

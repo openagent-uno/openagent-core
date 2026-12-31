@@ -41,6 +41,7 @@ from openagent_core.core.runtime_errors import (
 )
 from openagent_core.stream.media import Audio, File, Image, Video
 from openagent_core.core.metrics import MessageMetrics, ModelType, ToolCallMetrics
+from openagent_core.models.providers import truncation
 from openagent_core.models.providers.message import Citations, Message
 from openagent_core.models.providers.response import ModelResponse, ModelResponseEvent, ToolExecution
 from openagent_core.models.providers.tool_previews import TOOL_PREVIEW_NOTICE, limit_tool_previews
@@ -129,6 +130,7 @@ class MessageData:
 
     extra: Optional[Dict[str, Any]] = None
     previous_message_end: str = ""
+    output_cut: bool = False
 
 
 def _log_messages(messages: List[Message]) -> None:
@@ -958,6 +960,8 @@ class Model(ABC):
                     continue
 
                 # No tool calls or finished processing them
+                if _functions:
+                    truncation.require_reply(assistant_message)
                 break
 
             log_debug(f"{self.get_provider()} Response End", center=True, symbol="-")
@@ -1233,6 +1237,8 @@ class Model(ABC):
                     continue
 
                 # No tool calls or finished processing them
+                if _functions:
+                    truncation.require_reply(assistant_message)
                 break
 
             log_debug(f"{self.get_provider()} Async Response End", center=True, symbol="-")
@@ -1416,6 +1422,8 @@ class Model(ABC):
             # Set time_to_first_token when we receive content if not already set
             if assistant_message.metrics is not None and assistant_message.metrics.time_to_first_token is None:
                 assistant_message.metrics.set_time_to_first_token()
+
+        assistant_message.output_cut = provider_response.output_cut
 
         # Add tool calls to assistant message
         if provider_response.tool_calls is not None and len(provider_response.tool_calls) > 0:
@@ -1734,6 +1742,8 @@ class Model(ABC):
                     continue
 
                 # No tool calls or finished processing them
+                if _functions:
+                    truncation.require_reply(assistant_message)
                 break
 
             log_debug(f"{self.get_provider()} Response Stream End", center=True, symbol="-")
@@ -2021,6 +2031,8 @@ class Model(ABC):
                     continue
 
                 # No tool calls or finished processing them
+                if _functions:
+                    truncation.require_reply(assistant_message)
                 break
 
             log_debug(f"{self.get_provider()} Async Response Stream End", center=True, symbol="-")
@@ -2047,6 +2059,7 @@ class Model(ABC):
         """
         Populate an assistant message with the stream data.
         """
+        assistant_message.output_cut = stream_data.output_cut
         if stream_data.response_role is not None:
             assistant_message.role = stream_data.response_role
         if stream_data.response_metrics is not None:
@@ -2083,6 +2096,8 @@ class Model(ABC):
         """Update the stream data and assistant message with the model response."""
 
         should_yield = False
+        if model_response_delta.output_cut:
+            stream_data.output_cut = True
         if model_response_delta.role is not None:
             stream_data.response_role = model_response_delta.role  # type: ignore
 
@@ -2218,6 +2233,24 @@ class Model(ABC):
         Prepare function calls for the assistant message.
         """
         function_calls_to_run: List[FunctionCall] = []
+        if truncation.is_cut(assistant_message):
+            # Check before decoding: tolerant parsers can turn partial JSON
+            # into a different, valid call. Refuse the group, not one call.
+            truncation.refuse(assistant_message)
+            for tool_call in assistant_message.tool_calls:
+                messages.append(
+                    Message(
+                        role=self.tool_message_role,
+                        tool_call_id=tool_call.get("id"),
+                        tool_name=tool_call.get("function", {}).get("name"),
+                        content=truncation.NOT_EXECUTED,
+                        tool_call_error=True,
+                    )
+                )
+            log_warning(f"Refused {len(assistant_message.tool_calls)} tool calls from an incomplete model response")
+            if truncation.consecutive_cuts(messages) >= truncation.MAX_CUT_ROUNDS:
+                raise truncation.output_limit()
+            return function_calls_to_run
         if assistant_message.tool_calls is not None:
             for tool_call in assistant_message.tool_calls:
                 _tool_call_id = tool_call.get("id")

@@ -18,6 +18,7 @@ from openagent_core.models.providers.base import Model
 from openagent_core.models.providers.message import Message
 from openagent_core.models.providers.metrics import MessageMetrics
 from openagent_core.models.providers.response import ModelResponse
+from openagent_core.models.providers.truncation import cut_reason
 from openagent_core.core._run_state.agent import RunOutput
 from openagent_core.core._run_state.team import TeamRunOutput
 from openagent_core.core._runner.utils.log import log_debug, log_error, log_warning
@@ -937,6 +938,7 @@ class OpenAIChat(Model):
 
         # Get response message
         response_message = response.choices[0].message
+        model_response.output_cut = cut_reason(response.choices[0].finish_reason)
 
         # Add role
         if response_message.role is not None:
@@ -1016,6 +1018,7 @@ class OpenAIChat(Model):
 
         if response_delta.choices and len(response_delta.choices) > 0:
             choice_delta: ChoiceDelta = response_delta.choices[0].delta
+            model_response.output_cut = cut_reason(response_delta.choices[0].finish_reason)
             if choice_delta:
                 # Add content
                 if choice_delta.content is not None:

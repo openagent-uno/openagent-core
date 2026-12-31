@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import itertools
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..learning.preferences import private
 from ..runtime import guard_current_publication
-from . import bounds, evidence, plans
-from .methods import clean
+from . import bounds, claims, documents, evidence, pages, plans
+from .methods import clean, requires_number
 
 _NAME = r"[\w][\w-]{0,63}\.(?:csv|tsv|json|txt|md|log)"
 _FILE = re.compile(r"(?<![\w./\\-])" + _NAME + r"(?![\w/\\-]|\.\w)", re.IGNORECASE)
@@ -94,7 +94,8 @@ def select(text):
         goal, _, context = goal.partition(": ")
     # A question can precede a format instruction in the same request.
     goal = goal.replace("? ", ". ")
-    if not goal or len(goal) > 340 or _VETO.search(goal):
+    # A source can be called "schedule.md" without asking to schedule anything.
+    if not goal or len(goal) > 340 or _VETO.search(_FILE.sub(" ", goal)):
         return None
     try:
         clean(goal.rstrip("?"), 340)
@@ -259,21 +260,23 @@ async def automatic(room, request):
             await room.require(learning=True)
             await evidence.resolve(room, route.sources, stamps)
 
+        data = []
         if len(route.sources) == 1:
             if not route.query:
                 await plans.preflight(room)
             _, data = await evidence.resolve(room, route.sources, stamps, read=True)
+        if data and (
+            route.query or requires_number(route.goal) or not pages.is_long(data[0])
+        ):
             if route.query:
                 answer = evidence.aggregate(route.sources[0], data[0], route.query)
             else:
-                answer = await plans.infer(
-                    room, "analyst", {"task": route.goal, "data": excerpt(data[0])}
-                )
-                answer = plain(answer)
+                answer = plain(await _single(room, route, excerpt(data[0])))
             await live()
             guard_current_publication(live)
             return answer
-        budget = room.agent.config.get("automatic_team_budget", 17)
+        chosen = room.agent.config.get("automatic_team_budget")
+        budget = 17 if chosen is None else chosen
         if (
             type(budget) is not int
             or not max(7, 2 * (len(route.sources) + 1)) <= budget <= 49
@@ -289,6 +292,7 @@ async def automatic(room, request):
                 "sources": route.sources,
                 "stamps": stamps,
                 "query": route.query,
+                "flexible": chosen is None,
             },
         )
         if done["state"] != "review":
@@ -305,6 +309,12 @@ async def automatic(room, request):
         await current()
         guard_current_publication(current)
         return plain(done["tasks"][-1]["answer"])
+    except pages.TooLarge:
+        return (
+            "Documenti troppo lunghi per un'analisi verificata. Usa meno file o una domanda più precisa."
+            if it
+            else "The documents are too long for a verified analysis. Use fewer files or a narrower question."
+        )
     except Exception:  # noqa: BLE001 - unavailable source must fail closed
         return (
             "Non posso verificare l'analisi. Controlla fonti, permessi e team in Memoria."
@@ -313,9 +323,51 @@ async def automatic(room, request):
         )
 
 
+async def _single(room, route, text):
+    """One short source. An open answer needs a passage for each of its claims."""
+    data = {"task": route.goal, "data": text}
+    decision = documents.prepare(route.goal, route.sources, [text])
+    if not decision or decision.field or requires_number(route.goal):
+        return await plans.infer(room, "analyst", data)
+    problems, supported = (), None
+    for retry in (False, True):
+        try:
+            answer = await plans.infer(
+                room,
+                "specialist" if retry else "analyst",
+                dict(data, feedback=" ".join(problems[:4])),
+            )
+            request = decision.request(1, [{"answer": ""}], retry)
+            reply = await plans.infer(
+                room, "reviewer", {"document": request, "candidate": answer}
+            )
+            verdict = decision.verify(request, answer, reply)
+            if not verdict.problems and not claims.concluded(
+                await plans.infer(
+                    room,
+                    "reviewer",
+                    {"document": {**request, "conclusion": True}, "candidate": answer},
+                )
+            ):
+                verdict = replace(verdict, problems=(claims.WRONG_CONCLUSION,))
+        except (ValueError, TimeoutError):
+            if supported:
+                return supported
+            if retry:
+                raise
+            continue
+        if not verdict.problems:
+            supported = answer
+        # Only the length was wrong. A failed rewrite cannot discard this draft.
+        if supported and (retry or not verdict.style):
+            return supported
+        problems = verdict.problems + verdict.style
+    raise ValueError("Unsupported claims")
+
+
 def excerpt(text):
     if len(text) > 4000:
-        raise ValueError("Use a smaller document or a tabular query")
+        raise pages.TooLarge("Use a smaller document or a tabular query")
     return text
 
 

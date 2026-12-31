@@ -74,3 +74,63 @@ The minimum budget is seven logical calls and the maximum is 49. A generated pla
 ## Answer fidelity
 
 The prompt preserves the approved text. A separate final step specifying a single number or uppercase word gets explicit output instructions. For simple missing-field decisions both labels stay visible. A compact private summary of one inline fact falls back to the supplied sentence if its date, quantity or definite subject is lost. For self-contained report requests, label and value pairs remain usable when learning is paused. These heuristics have limited language coverage and cannot verify arbitrary prose. See [team and recall qualification](qualification/private-teams.md).
+
+## Long documents (1.2.16)
+
+A private document question accepts sources up to the 32 KiB file limit. A
+source above 4,000 characters or 80 passages is read in pages.
+
+- Every passage appears on at least one page. Consecutive pages repeat one
+  passage. A page holds up to 4,000 characters and 60 passages, and a
+  question can use up to 22 pages in total.
+- Two readers check each page. A page can contain nothing useful, so both can
+  answer NONE. If only one reader selects a passage, the passage stays. An
+  unusable reply keeps the whole page.
+- The final answer receives the selected passages, the passages next to them
+  and other passages of the long source that share a rare name, code or word
+  with them or with the question, up to 16,000 characters. Short sources remain complete. Added context
+  can be dropped to respect the limit. A selected passage cannot.
+- The page position is internal. The board pins the version and the content
+  hash of every source. Permissions and versions are checked before every call,
+  and all contents are read again before the answer is accepted. A change in
+  any source invalidates every page, and the old board cannot be resumed.
+- The default budget grows to the calls that the pages need, up to 49. A value
+  that the host sets in `automatic_team_budget` is never raised.
+- When a question exceeds a limit the user receives an explicit message. There
+  is no partial answer and no fallback to a shell or another tool.
+
+A question that asks for a number still needs a table, or a short document.
+
+## Claims and passages (1.2.16)
+
+An open answer passes two checks before delivery.
+
+1. **Each sentence against exact passages.** The reviewer maps every claim to
+   passage numbers, or marks it as unsupported. Core then compares numbers,
+   dates, names and cited files with the literal text of those passages. A
+   reviewer cannot approve a detail that the text does not contain. A valid
+   file name alone proves nothing. Core accepts a number that the claim derives
+   from its passages: a half, a double, a percentage, or a sum, difference or
+   product with both operands shown. It recomputes comparisons and "within N
+   days" between two dates.
+2. **The whole answer.** Every sentence can repeat a passage while the
+   conclusion contradicts them. A second call answers RIGHT or WRONG. Anything
+   but a clear RIGHT rejects the draft.
+
+After a rejection the writer gets another attempt with the reasons and without
+the rejected draft. When no attempt passes, the task stops without an answer.
+Style is separate from truth: a missing citation or a sentence over the
+requested length causes one correction, and if the rewrite fails, the supported
+draft is delivered.
+
+The board keeps the references, for example `crew.md:2`, in `support`. It never
+stores rejected text. `verification` reads `documents+claims+conclusion`, or
+`documents+claims` when the budget has no call left for the second check. The
+same checks apply to an open question about a single document, which previously
+had no review.
+
+These checks find errors. They do not prove an answer. The second check uses the
+configured model, which can repeat its own mistake. A real name in the wrong
+role can pass when the sources describe both roles in similar words, and one
+wrong half of a sentence can pass beside a right one. The
+[qualification report](qualification/verified-work.md) gives the measured rates.

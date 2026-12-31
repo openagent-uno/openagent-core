@@ -144,3 +144,54 @@ execution scope can record a transient tool failure as `effects: none` and
 `retry_allowed: true`. Outside that scope, including an ordinary write, a lost
 transport response retains `effects: unknown` and `retry_allowed: false`.
 The runtime never automatically retries an uncertain write.
+
+## External events and parallel stages (1.2.16)
+
+A definition can declare up to 16 named events, each with a JSON Schema for
+its value. `SignalStep` waits for one of them.
+
+```python
+from openagent_core.operations import (
+    CompleteOperation, ParallelSteps, SignalStep, StagedOperation, ToolStep,
+)
+
+def next_step(state):
+    if 'approval' not in state.results:
+        return SignalStep('approval', timeout_seconds=86400)
+    if state.results['approval']['status'] != 'delivered':
+        return CompleteOperation('No decision arrived in time.')
+    children = tuple(
+        ToolStep(f'send-{name}', 'mail', 'send', {
+            'to': name, 'key': state.idempotency_key(f'send-{name}'),
+        }, idempotent=True)
+        for name in state.inputs['recipients']
+    )
+    if any(child.key not in state.results for child in children):
+        return ParallelSteps(children, max_parallel=4)
+    return CompleteOperation('All messages were accepted.')
+
+operation = StagedOperation('notify', 1, next_step, signals={
+    'approval': {'type': 'object', 'required': ['approved'],
+                 'properties': {'approved': {'type': 'boolean'}}},
+})
+```
+
+- The checkpoint of a `SignalStep` is `{"status": "delivered", "value": ...}`
+  or `{"status": "expired"}`. The deadline is at most 48 hours and is fixed
+  when the wait first starts. A restart or a later segment never extends it.
+- An event can arrive before the operation reaches its wait. It counts once.
+- `ParallelSteps` runs 1 to 16 ordinary stages, up to 8 at a time. Each child
+  has its own key, checkpoint, idempotency key and approval. If one child
+  fails or the segment stops, completed children keep their results. Only a
+  child without a result can run again, under the same rules as any stage: a
+  tool with an unknown outcome repeats only if the host declared it idempotent.
+- A group can mix tools, waits, completions and events. Children that can
+  progress finish before the operation parks for the missing events.
+- Groups cannot be nested. A group cannot be the first stage of a
+  [requirements continuation](durable-operations.md), which binds one exact stage.
+
+Waiting for an event requires the
+[durable runner](durable-operations.md#waiting-for-an-external-event-1216), which
+releases the process while it waits. An ordinary run stops with an
+error at a `SignalStep` or a group that contains one, before any part of that
+stage runs. `ParallelSteps` works in both.

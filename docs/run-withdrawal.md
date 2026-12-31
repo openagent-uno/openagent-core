@@ -29,7 +29,16 @@ had accepted with the same identity: the work accepted and never started runs
 exactly once at the destination, and work that had started is reported
 interrupted without being replayed.
 
-Tests: `tests/public/test_run_withdrawal.py` (close with a run executing and
+The durable operation runner does this by itself for its own segments (1.2.16).
+A segment that was admitted and never started runs again under the same
+identity, uses no further segment of the policy and is reported as `running`,
+never as a cancelled operation. Its replay shows
+`run.operation.segment.cancelled`. A cancellation by a person still wins, and
+an expired or revoked grant still stops the operation. Earlier releases ended
+the whole operation as `cancelled` in this case.
+
+Tests: `tests/public/test_operation_signals.py` (durable segments),
+`tests/public/test_run_withdrawal.py` (close with a run executing and
 one waiting; a lost runtime; another request under a withdrawn key) and, with
 a disposable PostgreSQL, `tests/public/test_postgres_runtime.py`
 (`test_a_lost_workers_never_started_run_is_withdrawn_and_admitted_again_by_another`).

@@ -9,6 +9,7 @@ import inspect
 import json
 import math
 import re
+import time
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Protocol
 
@@ -19,6 +20,8 @@ STARTED = 'run.operation.started'
 STEP_STARTED = 'run.operation.step.started'
 STEP_COMPLETED = 'run.operation.step.completed'
 CHECKPOINT_EVENTS = (STARTED, STEP_STARTED, STEP_COMPLETED)
+SIGNAL = 'run.operation.signal'
+PARKED = 'operation_parked'
 _MAX_STEPS = 256
 _MAX_RESUMES = 8
 _MAX_POLLS = 128
@@ -30,6 +33,10 @@ _MAX_VALUE_BYTES = 256 * 1024
 _MAX_RESULTS_BYTES = 4 * 1024**2
 _MAX_PROMPT_BYTES = 64 * 1024
 _RESUMABLE = frozenset({'failed', 'interrupted', 'timed_out'})
+_MAX_SIGNAL_WAIT_SECONDS = 48 * 3600
+_MAX_SIGNALS = 16
+_MAX_SIGNAL_BYTES = 64 * 1024
+_MAX_CHILDREN = 16
 _KEY = re.compile(r'[A-Za-z0-9_.:-]{1,120}')
 
 
@@ -54,6 +61,14 @@ class OperationPending(TimeoutError):
             raise ValueError('A pending observation requires a bounded retry delay')
         self.retry_after_seconds = retry_after_seconds
         super().__init__('A read-only operation is still pending')
+
+
+class OperationParked(Exception):
+    """Release the segment until every named signal arrives or its deadline passes."""
+
+    def __init__(self, signals: Mapping[str, float]):
+        self.signals = dict(signals)
+        super().__init__('The operation is waiting for an external signal')
 
 
 class StagedOperationStore(Protocol):
@@ -129,11 +144,47 @@ class CompletionStep:
 
 
 @dataclass(frozen=True, slots=True)
+class SignalStep:
+    """Wait for one event declared in StagedOperation.signals, holding no process.
+
+    The checkpoint is {'status': 'delivered', 'value': ...} or
+    {'status': 'expired'}. The deadline is fixed when the wait first starts;
+    a restart or another segment never extends it.
+    """
+
+    key: str
+    timeout_seconds: float = 86400
+
+
+@dataclass(frozen=True, slots=True)
+class ParallelSteps:
+    """Independent stages, each with its own key, checkpoint and replay contract.
+
+    Completed children are kept when a sibling fails or the segment is
+    interrupted, so only children without a result can run again.
+    """
+
+    steps: tuple['ToolStep | WaitStep | CompletionStep | SignalStep', ...]
+    max_parallel: int = 4
+
+    def __post_init__(self):
+        steps = tuple(self.steps)
+        object.__setattr__(self, 'steps', steps)
+        if not 1 <= len(steps) <= _MAX_CHILDREN or any(not isinstance(step, _STAGES) for step in steps):
+            raise ValueError('A parallel stage requires one to sixteen declared stages')
+        if len({step.key for step in steps}) != len(steps):
+            raise ValueError('Parallel stages require distinct keys')
+        if type(self.max_parallel) is not int or not 1 <= self.max_parallel <= 8:
+            raise ValueError('A parallel stage runs one to eight children at a time')
+
+
+@dataclass(frozen=True, slots=True)
 class CompleteOperation:
     output: str
 
 
-OperationStep = ToolStep | WaitStep | CompletionStep | CompleteOperation
+_STAGES = (ToolStep, WaitStep, CompletionStep, SignalStep)
+OperationStep = ToolStep | WaitStep | CompletionStep | SignalStep | ParallelSteps | CompleteOperation
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,9 +193,17 @@ class StagedOperation:
     version: int
     next_step: Callable[[OperationState], OperationStep]
     completed_resume_revision: str | None = None
+    # Event name -> JSON Schema of its value. Undeclared events are refused.
+    signals: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self):
         _check_key(self.name)
+        if not isinstance(self.signals, Mapping) or len(self.signals) > _MAX_SIGNALS:
+            raise ValueError('An operation declares at most sixteen signals')
+        for key, schema in self.signals.items():
+            _check_key(key)
+            if not isinstance(schema, Mapping):
+                raise TypeError('A signal requires a JSON schema')
         if type(self.version) is not int or self.version < 1 or not callable(self.next_step):
             raise ValueError('An operation requires a positive version and a stage selector')
         if self.completed_resume_revision is not None:
@@ -180,8 +239,11 @@ def _exact_tool(step: ToolStep | WaitStep) -> list:
     return [step.source_id, step.tool_name, dict(step.args)]
 
 
-def _step_digest(step: ToolStep | WaitStep | CompletionStep) -> str:
+def _step_digest(step: ToolStep | WaitStep | CompletionStep | SignalStep) -> str:
     _check_key(step.key)
+    if isinstance(step, SignalStep):
+        _seconds(step.timeout_seconds, max_seconds=_MAX_SIGNAL_WAIT_SECONDS)
+        return _digest(['signal', step.timeout_seconds])
     max_seconds = _MAX_RECEIPT_WAIT_SECONDS if isinstance(step, WaitStep) else _MAX_STEP_SECONDS
     _seconds(step.timeout_seconds, max_seconds=max_seconds)
     if isinstance(step, ToolStep):
@@ -212,13 +274,41 @@ def _step_digest(step: ToolStep | WaitStep | CompletionStep) -> str:
     return _digest(data)
 
 
-def _safe_to_retry(step: ToolStep | WaitStep | CompletionStep) -> bool:
+def _safe_to_retry(step: ToolStep | WaitStep | CompletionStep | SignalStep) -> bool:
     if isinstance(step, ToolStep):
         return step.idempotent
     if isinstance(step, CompletionStep):
         evidence = step.video_tool or step.image_tool
         return evidence is None or evidence.idempotent
     return True
+
+
+def _stages(step) -> tuple:
+    return step.steps if isinstance(step, ParallelSteps) else (step,)
+
+
+def _continues_safely(step, started, results) -> bool:
+    """Every intent without a result must be selected again, unchanged and repeatable."""
+    unfinished = set(started) - set(results)
+    if isinstance(step, CompleteOperation):
+        return not unfinished
+    if not isinstance(step, (*_STAGES, ParallelSteps)):
+        return False
+    selected = {item.key: item for item in _stages(step) if item.key not in results}
+    return bool(selected) and unfinished <= selected.keys() and all(
+        _safe_to_retry(selected[key]) and _step_digest(selected[key]) == started[key] for key in unfinished)
+
+
+def signal_value(operation: StagedOperation, key: str, value: Any) -> Any:
+    """Validate one event value against the registered definition."""
+    from jsonschema import Draft202012Validator
+
+    schema = dict(operation.signals[key])
+    Draft202012Validator.check_schema(schema)
+    encoded = _encode(value, _MAX_SIGNAL_BYTES)
+    if not Draft202012Validator(schema).is_valid(value):
+        raise ValueError('The signal value does not match its declared schema')
+    return json.loads(encoded)
 
 
 async def _call(runtime, step: ToolStep | WaitStep) -> Any:
@@ -399,7 +489,7 @@ async def resolve_operation(selector, request: RunRequest, context: ExecutionCon
 
 
 async def _resume(runtime, store, request, context, operation, invocation, selector, *,
-                  completed_source=None, requirement_plans=None):
+                  completed_source=None, requirement_plans=None, signal_deadlines=None):
     chain, seen = [], {request.run_id}
     durable_origin = None
     previous = invocation.resume_run_id
@@ -467,6 +557,8 @@ async def _resume(runtime, store, request, context, operation, invocation, selec
                 raise OperationError('Operation checkpoint history is inconsistent')
             if event.kind == STEP_STARTED:
                 started[key] = step_digest
+                if signal_deadlines is not None and 'expires_at' in event.payload:
+                    signal_deadlines.setdefault(key, event.payload['expires_at'])
             elif event.kind == STEP_COMPLETED and key in started:
                 results[key] = event.payload['output']
                 result_run_ids[key] = event.run_id
@@ -481,14 +573,15 @@ def _input_object(value) -> dict[str, Any]:
     return json.loads(_encode(dict(value)))
 
 
-async def run_operation(runtime, request, context, operation, invocation, selector, inference, *, definition_provider=None) -> str:
+async def run_operation(runtime, request, context, operation, invocation, selector, inference, *, definition_provider=None,
+                        now=time.time) -> str:
     """Run the selected, versioned definition inside its admitted chat run."""
     from .runtime import current_execution_context, current_run_id, current_runtime
 
     if current_runtime() is not runtime or current_execution_context() != context or current_run_id() != request.run_id:
         raise PermissionError('A staged operation requires its exact admitted run')
     store = runtime.services.store
-    requirement_plans = []
+    requirement_plans, signal_deadlines = [], {}
     if not callable(getattr(store, 'start_operation', None)) or not callable(getattr(store, 'operation_events', None)):
         raise OperationError('The runtime store does not support operation checkpoints')
     if invocation.resume_run_id is None:
@@ -497,7 +590,7 @@ async def run_operation(runtime, request, context, operation, invocation, select
     else:
         origin_run_id, inputs, started, results, result_run_ids = await _resume(
             runtime, store, request, context, operation, invocation, selector,
-            requirement_plans=requirement_plans,
+            requirement_plans=requirement_plans, signal_deadlines=signal_deadlines,
         )
     if any(proof['input_digest'] != _digest(inputs) for proof in requirement_plans):
         raise OperationRequirementsChanged('Requirements input no longer matches its checkpoint')
@@ -508,6 +601,39 @@ async def run_operation(runtime, request, context, operation, invocation, select
         'name': operation.name, 'version': operation.version, 'input_digest': _digest(inputs),
         'origin_run_id': origin_run_id, 'resume_run_id': invocation.resume_run_id,
     })
+
+    async def advance(step, state):
+        """Run one stage between its durable intent and its durable result."""
+        nonlocal result_bytes
+        digest = _step_digest(step)
+        await runtime.authorize(context, 'run.execute', session, audience=context.audience)
+        if requirement_plans:
+            current_definition = definition_provider() if definition_provider else operation
+            _check_requirements(current_definition, current_definition.next_step(state), started, results, requirement_plans)
+        stamp = {'key': step.key, 'step_digest': digest}
+        intent = stamp
+        if isinstance(step, SignalStep):
+            expires = signal_deadlines.setdefault(step.key, now() + step.timeout_seconds)
+            intent = {**stamp, 'expires_at': expires}
+        await store.append_event(request.run_id, STEP_STARTED, intent)
+        if requirement_plans:
+            started[step.key] = digest
+            await runtime.authorize(context, 'run.execute', session, audience=context.audience)
+            current_definition = definition_provider() if definition_provider else operation
+            _check_requirements(current_definition, current_definition.next_step(state), started, results, requirement_plans)
+        if isinstance(step, SignalStep):
+            output = await _receive(store, request.continuation.origin_run_id, step.key, expires, now)
+        else:
+            output = await _execute_step(runtime, inference, step)
+        encoded = _encode(output)
+        result_bytes += len(encoded)
+        if result_bytes > _MAX_RESULTS_BYTES:
+            raise OperationError('Operation checkpoints exceed their total byte limit')
+        await runtime.authorize(context, 'run.publish', session, audience=context.audience)
+        results[step.key] = json.loads(encoded)
+        result_run_ids[step.key] = request.run_id
+        await store.append_event(request.run_id, STEP_COMPLETED, {**stamp, 'output': results[step.key]})
+
     while True:
         record = await store.get(request.run_id)
         if record.cancel_requested:
@@ -521,33 +647,77 @@ async def run_operation(runtime, request, context, operation, invocation, select
             if not isinstance(step.output, str) or not step.output.strip() or len(step.output.encode()) > _MAX_VALUE_BYTES:
                 raise OperationError('The operation did not produce a bounded final answer')
             return step.output
-        if not isinstance(step, (ToolStep, WaitStep, CompletionStep)):
+        if not isinstance(step, (*_STAGES, ParallelSteps)):
             raise TypeError('The operation must select a declared stage')
-        if step.key in results or len(results) >= _MAX_STEPS:
+        stages = [item for item in _stages(step) if item.key not in results]
+        if not stages or len(results) + len(stages) > _MAX_STEPS:
             raise OperationError('Operation stage was repeated or the step limit was reached')
-        digest = _step_digest(step)
-        if step.key in started and (started[step.key] != digest or not _safe_to_retry(step)):
-            raise OperationError('A previous operation stage has an uncertain effect; reconcile it before retrying')
-        await runtime.authorize(context, 'run.execute', session, audience=context.audience)
-        if requirement_plans:
-            current_definition = definition_provider() if definition_provider else operation
-            _check_requirements(current_definition, current_definition.next_step(state), started, results, requirement_plans)
-        stamp = {'key': step.key, 'step_digest': digest}
-        await store.append_event(request.run_id, STEP_STARTED, stamp)
-        if requirement_plans:
-            started[step.key] = digest
-            await runtime.authorize(context, 'run.execute', session, audience=context.audience)
-            current_definition = definition_provider() if definition_provider else operation
-            _check_requirements(current_definition, current_definition.next_step(state), started, results, requirement_plans)
-        output = await _execute_step(runtime, inference, step)
-        encoded = _encode(output)
-        result_bytes += len(encoded)
-        if result_bytes > _MAX_RESULTS_BYTES:
-            raise OperationError('Operation checkpoints exceed their total byte limit')
-        await runtime.authorize(context, 'run.publish', session, audience=context.audience)
-        results[step.key] = json.loads(encoded)
-        result_run_ids[step.key] = request.run_id
-        await store.append_event(request.run_id, STEP_COMPLETED, {**stamp, 'output': results[step.key]})
+        # Check the whole group first: an uncertain child stops it before any new effect.
+        for item in stages:
+            if item.key in started and (started[item.key] != _step_digest(item) or not _safe_to_retry(item)):
+                raise OperationError('A previous operation stage has an uncertain effect; reconcile it before retrying')
+            if isinstance(item, SignalStep):
+                _check_signal(request, store, operation, item)
+        if isinstance(step, ParallelSteps):
+            await _advance_together(advance, stages, state, step.max_parallel)
+        else:
+            await advance(step, state)
+
+
+def _check_signal(request, store, operation, step):
+    if step.key not in operation.signals:
+        raise OperationError('An operation can only wait for a declared signal')
+    if getattr(request, 'continuation', None) is None or any(
+            not callable(getattr(store, name, None)) for name in ('operation_signals', 'record_operation_signal')):
+        raise OperationError('A signal wait requires the durable operation runner')
+
+
+async def _receive(store, origin, key, expires, now):
+    event = (await store.operation_signals(origin)).get(key)
+    if event is None and now() >= expires:
+        # Claim the deadline in the same unique slot, so that a late event is refused.
+        event, _ = await store.record_operation_signal(origin, key, {'status': 'expired', 'at': expires})
+        if event is None:
+            raise OperationError('The operation closed while waiting for its signal')
+    if event is None:
+        raise OperationParked({key: expires})
+    if event['status'] == 'expired' or event['at'] > expires:
+        return {'status': 'expired'}
+    return {'status': 'delivered', 'value': event['output']}
+
+
+async def _advance_together(advance, stages, state, limit):
+    """Let started children finish, then report the most serious outcome.
+
+    Cancelling a sibling mid-call would turn its effect into an unknown one.
+    Children that have not started when a sibling fails stay unstarted.
+    """
+    slots, failed = asyncio.Semaphore(limit), False
+
+    async def child(step):
+        nonlocal failed
+        async with slots:
+            if failed:
+                return
+            try:
+                await advance(step, state)
+            except (OperationParked, OperationPending):
+                raise
+            except Exception:
+                failed = True
+                raise
+
+    outcomes = await asyncio.gather(*(child(step) for step in stages), return_exceptions=True)
+    errors = [item for item in outcomes if isinstance(item, BaseException)]
+    parked = [item for item in errors if isinstance(item, OperationParked)]
+    pending = [item for item in errors if isinstance(item, OperationPending)]
+    for error in errors:
+        if error not in parked and error not in pending:
+            raise error
+    if pending:
+        raise min(pending, key=lambda item: item.retry_after_seconds)
+    if parked:
+        raise OperationParked({key: until for item in parked for key, until in item.signals.items()})
 
 
 def _check_requirements(operation, step, started, results, proofs):
@@ -558,6 +728,6 @@ def _check_requirements(operation, step, started, results, proofs):
                 raise OperationRequirementsChanged('Completed requirements checkpoint changed')
             continue
         if (operation.completed_resume_revision != proof['revision']
-                or not isinstance(step, (ToolStep, WaitStep, CompletionStep))
+                or not isinstance(step, _STAGES)
                 or step.key != key or _step_digest(step) != proof['next_step_digest']):
             raise OperationRequirementsChanged('Reserved requirements changed before their first effect')

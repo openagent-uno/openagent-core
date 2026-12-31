@@ -21,6 +21,7 @@ from openagent_core.models.providers.google.utils import MALFORMED_FUNCTION_CALL
 from openagent_core.models.providers.message import Citations, Message, UrlCitation
 from openagent_core.models.providers.metrics import MessageMetrics
 from openagent_core.models.providers.response import ModelResponse
+from openagent_core.models.providers.truncation import cut_reason
 from openagent_core.core._run_state.agent import RunOutput
 from openagent_core.mcp._runtime.function import Function
 from openagent_core.core._runner.utils.gemini import (
@@ -1177,6 +1178,7 @@ class Gemini(Model):
         response_message = Content(role="model", parts=[])
         if response.candidates and len(response.candidates) > 0:
             candidate = response.candidates[0]
+            model_response.output_cut = cut_reason(candidate.finish_reason)
 
             # Raise if the request failed because of a malformed function call
             if hasattr(candidate, "finish_reason") and candidate.finish_reason:
@@ -1340,6 +1342,7 @@ class Gemini(Model):
 
         if response_delta.candidates and len(response_delta.candidates) > 0:
             candidate = response_delta.candidates[0]
+            model_response.output_cut = cut_reason(candidate.finish_reason)
             candidate_content = candidate.content
 
             # Raise if the request failed because of a malformed function call

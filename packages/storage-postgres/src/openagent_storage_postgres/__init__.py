@@ -592,11 +592,8 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
         await self._event(db, row["id"], "run." + status, dict(status=status, output=output))
         continuation = row["request"].get("continuation")
         if continuation:
-            delay = 0
-            if status in {"interrupted", "timed_out"} and isinstance(output, dict) and output.get("reason") == "operation_pending":
-                delay = output.get("retry_after_seconds", 0)
-            finished = updated["finished_at"].timestamp()
-            due = min(finished + delay, continuation["expires_at"]) if delay else 0
+            due = await self._segment_due(db, continuation, status, output,
+                                          updated["finished_at"].timestamp())
             await db.execute(
                 "UPDATE operations SET due_at=%s WHERE agent=%s AND current_run_id=%s AND state='active'",
                 (due, self.agent_id, row["id"]),
@@ -727,6 +724,10 @@ class PostgresRuntimeStore(Sessions, Operations, ProviderSlots):
             cur = await db.execute(
                 "UPDATE runs SET status='queued',output=NULL,finished_at=NULL,worker=%s WHERE agent=%s AND id=%s RETURNING *",
                 (self._worker, self.agent_id, ident),
+            )
+            await db.execute(
+                "UPDATE operations SET due_at=NULL WHERE agent=%s AND current_run_id=%s AND state='active'",
+                (self.agent_id, ident),
             )
             await self._event(db, ident, "run.readmitted", {"status": "queued", "request_digest": request_digest})
             await self._notices.publish(db, "run", ident)

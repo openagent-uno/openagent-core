@@ -120,3 +120,49 @@ into several turns based on blank lines.
 When the same question occurs on both sides of a compaction, a recent journal
 witness matching a retained turn does not reopen a folded occurrence. The
 older admission remains available in the operational history.
+
+## Sources after compaction (1.2.16)
+
+A summary can mention a file, but it does not say that a precise version was
+read. Compaction records up to 24 pointers beside the recap: the source name,
+the exact tool, whether the call changed it, a digest of the result and the
+time. It never records source text or other arguments. A name with a line
+break, a query string or user information is not recorded.
+
+- Only a successful call through a catalog tool creates a pointer.
+- Every later compaction checks that the current identity can still discover
+  and call that tool, before and after the summary call. Otherwise the pointer
+  is dropped, and a new grant does not bring it back.
+- A pointer expires 72 hours after the source was seen. Another compaction does
+  not extend it. The notice is generated when the history is replayed, so an
+  expired pointer disappears without a rewrite.
+- Privacy erasure of the folded runs also erases the pointers.
+
+The notice tells the model to read the source again before it relies on a
+detail. It grants no access.
+
+### When access ends
+
+A recap can repeat what a source said. Each pointer also lists the recap lines
+that may come from its source. If the host authorizer denies the source, the
+next compaction does two things before the summary model sees any text:
+
+1. It replaces the original results of that source with a short notice.
+2. It removes the listed lines from the previous recap and says that details
+   were removed.
+
+A denial that arrives during the summary call has the same effect on the new
+recap. A failed check, for example an unavailable tool server, is not a denial.
+The pointer is dropped and no text is removed.
+
+Limits:
+
+- The change takes effect at the next compaction. Until then the history that
+  is not compacted, and the current recap, stay as they were.
+- Lines are linked only while the pointer exists. After its expiry, or after an
+  outage dropped it, a later denial cannot find them.
+- A line that shares words with a denied source can be removed even when the
+  user wrote the same fact. What the user or the assistant said in messages
+  that are not compacted is not bound to a source.
+
+Run `python -m pytest -q tests/public/test_source_references.py`.

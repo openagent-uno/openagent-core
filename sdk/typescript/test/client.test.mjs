@@ -127,3 +127,29 @@ test('final answer uses the origin and preserves the completion segment, order a
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('an event is sent once; a lost response is uncertain and a refusal keeps its status', async () => {
+  const seen = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    seen.push([request.method, request.url, JSON.parse(body)]);
+    if (seen.length === 2) { request.socket.destroy(); return; }
+    response.writeHead(seen.length === 3 ? 403 : 202, {'Content-Type': 'application/json'});
+    response.end(JSON.stringify(seen.length === 3 ? {error: 'forbidden'}
+      : {run_id: 'origin/a', key: 'approval', status: 'delivered'}));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const client = new RunClient(`http://127.0.0.1:${server.address().port}`, () => ({}));
+    const send = () => client.signal('origin/a', 'session-a', 'approval', {approved: true});
+    assert.equal((await send()).status, 'delivered');
+    await assert.rejects(send, AcceptanceUncertain);
+    await assert.rejects(send, error => !(error instanceof AcceptanceUncertain) && error.status === 403);
+    assert.deepEqual(seen[0], ['POST', '/api/v1/runs/origin%2Fa/signals/approval',
+      {session_id: 'session-a', value: {approved: true}}]);
+    assert.equal(seen.length, 3);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

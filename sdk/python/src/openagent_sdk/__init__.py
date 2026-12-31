@@ -13,7 +13,7 @@ from typing import Callable, Mapping, Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
-from openagent_core import RunAdmissionPending, RunRequest, RunRecord, RunEvent, RunEventPage, RunFinalAnswer, OperationResumeOptions
+from openagent_core import RunAdmissionPending, RunRequest, RunRecord, RunEvent, RunEventPage, RunFinalAnswer, OperationResumeOptions, OperationSignal
 
 
 class RunHTTPError(RuntimeError):
@@ -171,6 +171,19 @@ class RunClient(_HTTPClient):
             raise AcceptanceUncertain(run_id) from exc
         return _record(result)
 
+    async def signal(self, run_id: str, session_id: str, key: str, value) -> OperationSignal:
+        """Deliver one declared event. Repeating the same value is safe after an uncertain response."""
+        try:
+            return OperationSignal(**await self._request(
+                'POST', '/' + quote(run_id, safe='') + '/signals/' + quote(key, safe=''),
+                {'session_id': session_id, 'value': value}))
+        except RunHTTPError as exc:
+            if exc.status >= 500:
+                raise AcceptanceUncertain(run_id) from exc
+            raise
+        except (URLError, OSError, IncompleteRead, json.JSONDecodeError) as exc:
+            raise AcceptanceUncertain(run_id) from exc
+
     async def cancel(self,run_id: str, *, session_id: str | None = None) -> RunRecord:
         body = {"session_id": session_id} if session_id is not None else None
         return _record(await self._request('POST','/'+quote(run_id,safe='')+'/cancel',body))
@@ -191,4 +204,4 @@ class RunClient(_HTTPClient):
             await asyncio.sleep(interval)
 
 
-__all__=['PersonalClient','RunClient','RunRequest','RunRecord','RunEvent','RunEventPage','RunFinalAnswer','RunHTTPError','RunAdmissionPending','AcceptanceUncertain']
+__all__=['PersonalClient','RunClient','RunRequest','RunRecord','RunEvent','RunEventPage','RunFinalAnswer','RunHTTPError','RunAdmissionPending','AcceptanceUncertain','OperationSignal']

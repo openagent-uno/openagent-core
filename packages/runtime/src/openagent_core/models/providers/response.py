@@ -160,6 +160,9 @@ class ModelResponse:
 
     updated_session_state: Optional[Dict[str, Any]] = None
 
+    # The provider ended this generation at a limit, before the message was complete.
+    output_cut: bool = False
+
     # Compression stats
     compression_stats: Optional[Dict[str, Any]] = None
 

@@ -79,6 +79,11 @@ PUBLIC_MESSAGES: dict[str, str] = {
         "This conversation exceeds the AI model's context limit. Start a new "
         "conversation or use a model with a larger context window."
     ),
+    "output_limit": (
+        "The AI model's output stopped before a reply or an action was complete. "
+        "Nothing from the incomplete output was executed. Ask for a smaller step "
+        "or select another model, for example one with a larger output limit."
+    ),
     "request_too_large": (
         "The conversation is too large for this model endpoint's request size "
         "limit. Start a new conversation, remove large attachments or choose "
@@ -133,6 +138,7 @@ NON_RETRYABLE_CODES: frozenset[str] = frozenset({
     "request_too_large",
     "locality_refused",
     # Repeating it could do the same work twice.
+    "output_limit",
     "outcome_unknown",
     "incomplete_after_tools",
 })

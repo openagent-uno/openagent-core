@@ -161,11 +161,18 @@ def test_explicit_citations_require_real_sources_even_after_a_pass():
         ["a.md", "b.md"],
         ["Confirmed.", "Agreed."],
     )
-    assert doc.reconcile(2, "Confirmed.", "PASS") is None
-    assert doc.reconcile(2, "Confirmed (a.md).", "PASS") is None
-    assert doc.reconcile(2, "Confirmed (a.md, b.md, other.md).", "PASS") is None
-    assert doc.reconcile(2, "Confirmed (a.md, b.md).", "PASS")
-    assert doc.reconcile(2, "Confirmed (a.md, b.md).", "FAIL") is None
+    req = doc.request(2, [{"answer": "1"}] * 2, False)
+    for answer in ("Confirmed.", "Confirmed (a.md, b.md, other.md)."):
+        assert doc.verify(req, answer, "1: 1, 2").problems
+    # One missing name asks for a rewrite, but it does not make the answer false.
+    partial = doc.verify(req, "Confirmed (a.md).", "1: 1, 2")
+    assert partial.style and not partial.problems
+    good = "Confirmed (a.md, b.md)."
+    assert not doc.verify(req, good, "1: 1, 2").problems
+    assert doc.verify(req, good, "1: NONE").problems
+    # The old verdict names no passage, so it can no longer approve anything.
+    assert doc.verify(req, good, "PASS").problems
+    assert doc.reconcile(2, good, "PASS") is None
 
 
 def test_long_evidence_keeps_linked_passages_adjacent_context_and_full_text():

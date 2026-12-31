@@ -252,6 +252,9 @@ class SqliteEngineContentPrivacy:
         paths=[('content',)]
         paths.extend(('messages',index,'content') for index,value in enumerate(recap.get('messages') or [])
                      if isinstance(value,dict) and value.get('role')=='assistant' and value.get('content') is not None)
+        if (recap.get('metadata') or {}).get('sources'):
+            # File names can identify a person. Erase them with the recap text.
+            paths.append(('metadata','sources'))
         for path in paths:
             artifact=base64.urlsafe_b64encode(_encoded([session_id,recap_id,list(path)])).decode().rstrip('=')
             digest=hashlib.sha256(_encoded(_get(recap,path))).hexdigest()

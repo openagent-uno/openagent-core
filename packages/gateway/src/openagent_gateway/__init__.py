@@ -134,6 +134,22 @@ def create_app(runtime, resolve_context, *, resolve_attachments=None, manage_lif
                 raise PermissionError('Session mismatch')
             return web.json_response(asdict(await inspect(run_id, context)), headers={'Cache-Control': 'no-store'})
 
+    async def signal(request):
+        run_id, key = _id(request.match_info['run_id']), _id(request.match_info['key'])
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {'session_id', 'value'}:
+            raise ValueError('A signal requires its session and value')
+        session = _id(body['session_id'])
+        deliver = getattr(durable_operations, 'signal', None)
+        if not callable(deliver):
+            raise ValueError('This host does not expose operation signals')
+        async with resolve_context(request, 'operation.signal', run_id, session) as context:
+            if context.session_id != session:
+                raise PermissionError('Session mismatch')
+            outcome = await deliver(run_id, key, body['value'], context)
+            return web.json_response(asdict(outcome), status=202 if outcome.status == 'delivered' else 200,
+                                     headers={'Cache-Control': 'no-store'})
+
     async def cancel(request):
         run_id=_id(request.match_info['run_id'])
         body = await request.json() if request.can_read_body else {}
@@ -170,6 +186,7 @@ def create_app(runtime, resolve_context, *, resolve_attachments=None, manage_lif
         web.post(prefix+'/{run_id}/cancel',cancel),
         web.post(prefix+'/{run_id}/resume',resume),
         web.get(prefix+'/{run_id}/resume',resume_options),
+        web.post(prefix+'/{run_id}/signals/{key}',signal),
         web.post(prefix+'/{run_id}/cancel-unadmitted',cancel_unadmitted),
         web.get(prefix+'/{run_id}/children',children)])
     if resolve_artifact_context is not None:

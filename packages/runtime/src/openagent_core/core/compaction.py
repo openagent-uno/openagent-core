@@ -2016,7 +2016,11 @@ async def compact(
 
     tagged = [{**run, "_fold": i < len(old_runs)} for i, run in enumerate(runs)]
     summary_source = [run for run in conversation_view(tagged) if run["_fold"]]
-    summary = await _summarize_runs(summary_source, model, agent)
+    from .source_references import Review, notice
+
+    # The model must not see results or recap lines of a source that is denied now.
+    review = await Review(old_runs).check()
+    summary = await _summarize_runs(review.withhold(summary_source), model, agent)
     if summary:
         summary = _reinject_skill_notice(summary, skills_folded)
     if not summary:
@@ -2032,7 +2036,9 @@ async def compact(
         await _emit_compaction_status(on_status, session_id, {"phase": "error"})
         return None
 
-    tokens_after = _estimate_text_tokens(summary, model_id)
+    # Check live access after the model call: a grant can end while it runs.
+    summary, pointers = (await Review(old_runs).check()).finish(summary, review)
+    tokens_after = _estimate_text_tokens(summary + notice({"sources": pointers}), model_id)
 
     recap_run: dict[str, Any] = {
         "run_id": f"compaction-{uuid.uuid4().hex}",
@@ -2056,6 +2062,9 @@ async def compact(
             "summary_chars": len(summary),
             "tokens_before": tokens_before,
             "tokens_after": tokens_after,
+            # Data, not recap text: the next summary cannot rewrite it, and an
+            # expired pointer disappears when the history is replayed.
+            **({"sources": pointers} if pointers else {}),
         },
         "created_at": int(time.time()),
     }

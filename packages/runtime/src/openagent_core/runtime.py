@@ -1074,7 +1074,7 @@ class Runtime:
 
     async def _execute(self, request: RunRequest, context: ExecutionContext, executor: AgentExecutor,
                        graph: _ActiveGraph, capability_revision: int) -> None:
-        from .operations import OperationPending
+        from .operations import OperationParked, OperationPending, PARKED
         try:
             with execution_scope(self,context,request.run_id,
                                  module_generation=graph.profile.generation,
@@ -1149,6 +1149,10 @@ class Runtime:
                         return
                     except Exception as exc:  # noqa: BLE001 - post-commit observation only
                         logging.getLogger(__name__).debug("Result observation skipped (%s)", type(exc).__name__)
+        except OperationParked as parked:
+            await self._finish_owned_run(request.run_id,'timed_out',
+                                                  output={'reason':PARKED,'retry_allowed':True,
+                                                          'signals':parked.signals})
         except OperationPending as pending:
             await self._finish_owned_run(request.run_id,'timed_out',
                                                   output={'reason':'operation_pending','retry_allowed':True,

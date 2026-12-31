@@ -10,9 +10,19 @@ from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 from uuid import NAMESPACE_URL, uuid5
 
-from .contracts import ExecutionContext, ResourceRef, RunEvent, RunEventPage, RunFinalAnswer, RunRecord, RunRequest
-from .operations import STARTED, OperationError, OperationInvocation, StagedOperation, OperationState, CompleteOperation, ToolStep, WaitStep, CompletionStep, _check_requirements, _digest, _resume, _safe_to_retry, _step_digest, resolve_operation, run_operation
-from .operation_requirements import OperationResumeOptions, REQUIREMENT_IDENTITY_FIELDS, requirements_fingerprint
+from .contracts import WITHDRAWN_BEFORE_START, ExecutionContext, ResourceRef, RunEvent, RunEventPage, RunFinalAnswer, RunRecord, RunRequest
+from .operations import (
+    PARKED, STARTED, CompleteOperation, OperationError, OperationInvocation, OperationState, StagedOperation,
+    ParallelSteps, _STAGES, _check_requirements, _continues_safely, _digest, _resume, _step_digest,
+    resolve_operation, run_operation, signal_value,
+)
+from .operation_requirements import OperationResumeOptions, OperationSignal, REQUIREMENT_IDENTITY_FIELDS, requirements_fingerprint
+
+
+def _withdrawn(record) -> bool:
+    """A segment that a closing or lost runtime accepted and never started. Nobody cancelled it."""
+    return (record.status == 'cancelled' and not record.cancel_requested and isinstance(record.output, dict)
+            and record.output.get('reason') == WITHDRAWN_BEFORE_START['reason'])
 
 
 class _RecoveryUnavailable(Exception):
@@ -145,7 +155,8 @@ class _SegmentExecutor:
                       if previous else selected)
         return await run_operation(runtime, request, context, operation, invocation,
                                    self.runner.resolve_operation, self.runner.operation_inference,
-                                   definition_provider=lambda: self.runner.definition(descriptor))
+                                   definition_provider=lambda: self.runner.definition(descriptor),
+                                   now=self.runner.now)
 
 
 class DurableOperationRunner:
@@ -390,20 +401,14 @@ class DurableOperationRunner:
             _check_requirements(operation, step, started, results, requirement_plans)
         except OperationError:
             raise _RecoveryUnavailable('requirements_changed') from None
-        unfinished = set(started) - set(results)
         if requirements:
-            if unfinished:
+            if set(started) - set(results):
                 raise _RecoveryUnavailable('unsafe_checkpoint')
             if isinstance(step, CompleteOperation) or getattr(step, 'key', None) in results:
                 raise _RecoveryUnavailable('requirements_unchanged')
-            if not isinstance(step, (ToolStep, WaitStep, CompletionStep)):
+            if not isinstance(step, _STAGES):
                 raise _RecoveryUnavailable('unsafe_checkpoint')
-        elif isinstance(step, CompleteOperation):
-            if unfinished:
-                raise _RecoveryUnavailable('unsafe_checkpoint')
-        elif (not isinstance(step, (ToolStep, WaitStep, CompletionStep)) or step.key in results
-                or unfinished and (unfinished != {step.key} or not _safe_to_retry(step)
-                                   or _step_digest(step) != started[step.key])):
+        elif not _continues_safely(step, started, results):
             raise _RecoveryUnavailable('unsafe_checkpoint')
         return current, source, delegated, operation, inputs, step
 
@@ -543,14 +548,11 @@ class DurableOperationRunner:
             except OperationError:
                 from .contracts import IdempotencyConflict
                 raise IdempotencyConflict('Reserved requirements changed') from None
-            unfinished = set(started) - set(results)
-            if isinstance(step, CompleteOperation):
-                if unfinished:
+            if not _continues_safely(step, started, results):
+                if isinstance(step, CompleteOperation):
                     raise PermissionError('A failed intent cannot be skipped to declare completion')
-            elif not isinstance(step, (ToolStep, WaitStep, CompletionStep)) or step.key in results:
-                raise PermissionError('The failed checkpoint no longer selects a valid next stage')
-            elif unfinished and (unfinished != {step.key} or not _safe_to_retry(step)
-                                or _step_digest(step) != started[step.key]):
+                if not isinstance(step, (*_STAGES, ParallelSteps)) or getattr(step, 'key', None) in results:
+                    raise PermissionError('The failed checkpoint no longer selects a valid next stage')
                 raise PermissionError('The failed checkpoint contains an unconfirmed non-repeatable effect')
             # Authorization is checked again after definition/checkpoint reads;
             # the store atomically fences cancel, competing requests and limits.
@@ -558,6 +560,54 @@ class DurableOperationRunner:
             await self._authorize_recovery_delegation(run_id, delegated, session)
             await store.request_operation_resume(run_id, current.run_id, idempotency_key, fingerprint, now=self.now())
             return await self.get_run(run_id, context)
+
+    async def signal(self, run_id, key, value, context) -> OperationSignal:
+        """Record one declared external event, exactly once, and wake its operation.
+
+        The host authorizes `operation.signal` separately from reading or
+        continuing. An event may arrive before the operation reaches its wait.
+        It grants no lifetime: continuation still validates the original
+        delegation and its fixed expiry before any stage runs.
+        """
+        store = self.runtime.services.store
+        if any(not callable(getattr(store, name, None)) for name in ('operation_signals', 'record_operation_signal')):
+            raise ValueError('This store does not support operation signals')
+        await self.runtime.get_run(run_id, context)
+        await self.runtime.authorize(context, 'operation.signal',
+                                     ResourceRef('session', context.tenant_id, context.session_id), audience=context.audience)
+        row = await store.durable_operation(run_id)
+        if row is None or row['origin_run_id'] != run_id:
+            raise LookupError(run_id)
+        accepted = await store.accepted_request(run_id)
+        operation = self.definition(accepted.request.continuation)
+        if key not in operation.signals:
+            return OperationSignal(run_id, str(key)[:120], 'not_found')
+        try:
+            value = signal_value(operation, key, value)
+        except (ValueError, TypeError, RecursionError, OperationError):
+            return OperationSignal(run_id, key, 'invalid')
+        event = (await store.operation_signals(run_id)).get(key)
+        if event is None:
+            current = await store.get(row['current_run_id'])
+            now, deadline = self.now(), self._parked(current).get(key)
+            if (row['state'] != 'active' or current.cancel_requested
+                    or current.terminal and current.status not in {'timed_out', 'interrupted'} and not _withdrawn(current)
+                    or now >= accepted.request.continuation.expires_at or deadline is not None and now >= deadline):
+                return OperationSignal(run_id, key, 'closed')
+            event, created = await store.record_operation_signal(
+                run_id, key, {'status': 'delivered', 'output': value, 'at': now, 'sender': context.initiator.key})
+            if event is None:
+                return OperationSignal(run_id, key, 'closed')
+            if created:
+                return OperationSignal(run_id, key, 'delivered')
+        if event['status'] == 'expired':
+            return OperationSignal(run_id, key, 'closed')
+        return OperationSignal(run_id, key, 'duplicate' if event['output'] == value else 'conflict')
+
+    @staticmethod
+    def _parked(record) -> Mapping[str, float]:
+        output = record.output if record.terminal else None
+        return output['signals'] if isinstance(output, dict) and output.get('reason') == PARKED else {}
 
     async def _authorize_recovery_delegation(self, origin, context, session, *, completed_requirements=False):
         try:
@@ -599,7 +649,7 @@ class DurableOperationRunner:
                     return await self.get_run(run_id, context)
             elif recovery:
                 state = 'running'
-        if row['state'] == 'active' and state in {'timed_out', 'interrupted'}:
+        if row['state'] == 'active' and (state in {'timed_out', 'interrupted'} or _withdrawn(current)):
             state = 'running'
         elif row['state'] == 'cancelled':
             state = 'cancelled'
@@ -640,7 +690,8 @@ class DurableOperationRunner:
                 lookup = getattr(self.runtime.services.store, 'pending_operation_resume', None)
                 pending = await lookup(row['origin_run_id'], current.run_id) if callable(lookup) else None
                 completed = completed or bool(pending and pending.get('requirements'))
-            if current.terminal and current.status not in {'timed_out', 'interrupted', 'failed'} and not completed:
+            if (current.terminal and current.status not in {'timed_out', 'interrupted', 'failed'}
+                    and not _withdrawn(current) and not completed):
                 return await self.get_run(row['origin_run_id'], context)
             options = {'completed_requirements': True} if completed else {}
             await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], 'cancelled', **options)
@@ -678,7 +729,9 @@ class DurableOperationRunner:
         result = []
         for event in events:
             kind = event.kind
-            if kind in {'run.timed_out', 'run.interrupted'}:
+            output = event.payload.get('output') if kind == 'run.cancelled' else None
+            withdrawn = isinstance(output, dict) and output.get('reason') == WITHDRAWN_BEFORE_START['reason']
+            if kind in {'run.timed_out', 'run.interrupted'} or withdrawn:
                 kind = 'run.operation.segment.' + kind.removeprefix('run.')
             elif kind == 'run.operation.finished':
                 kind = 'run.' + event.payload['status']
@@ -709,20 +762,27 @@ class DurableOperationRunner:
                 pending = getattr(store, 'pending_operation_resume', None)
                 resumed_failure = (current.status in {'failed', 'success'} and pending is not None
                                    and await pending(row['origin_run_id'], current.run_id))
-                if current.status not in {'timed_out', 'interrupted'} and not resumed_failure:
+                # Admit the same segment again under its own key. Nothing of it
+                # ran, so it uses no further segment of the policy.
+                withdrawn = _withdrawn(current) and callable(getattr(store, 'readmit_withdrawn', None))
+                if current.status not in {'timed_out', 'interrupted'} and not resumed_failure and not withdrawn:
                     await self.runtime.services.store.stop_durable_operation(row['origin_run_id'], current.status)
                     continue
                 accepted = await self.runtime.services.store.accepted_request(current.run_id)
                 descriptor = accepted.request.continuation
                 remaining = descriptor.expires_at - self.now()
-                if remaining <= 0 or row['segment'] + 1 >= descriptor.max_segments:
+                if remaining <= 0 or not withdrawn and row['segment'] + 1 >= descriptor.max_segments:
                     await self.runtime.services.store.stop_durable_operation(row['origin_run_id'],
                                                                              'expired' if remaining <= 0 else 'exhausted')
                     continue
                 if (isinstance(current.output, dict) and current.output.get('reason') == 'operation_pending'
                         and self.now() < row['segment_finished_at_ms'] / 1000 + current.output['retry_after_seconds']):
                     continue
-                request = self._next_request(row, accepted, remaining)
+                waits = self._parked(current)
+                if (waits and self.now() < max(waits.values())
+                        and not waits.keys() <= (await store.operation_signals(row['origin_run_id'])).keys()):
+                    continue
+                request = accepted.request if withdrawn else self._next_request(row, accepted, remaining)
                 context = self._context(accepted, self.runtime.settings.agent_id)
                 try:
                     self.definition(descriptor)

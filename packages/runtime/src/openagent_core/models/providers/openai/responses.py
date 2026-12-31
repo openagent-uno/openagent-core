@@ -1172,6 +1172,8 @@ class OpenAIResponses(Model):
                 model_response.provider_data = {}
             model_response.provider_data["response_id"] = response.id
 
+        model_response.output_cut = response.status == "incomplete"
+
         # Add role
         model_response.role = "assistant"
         reasoning_summary: Optional[str] = None
@@ -1332,8 +1334,14 @@ class OpenAIResponses(Model):
             tool_use = {}
 
         # 5. Add metrics
-        elif stream_event.type == "response.completed":
+        elif stream_event.type in ("response.completed", "response.incomplete"):
             model_response = ModelResponse()
+            if stream_event.type == "response.incomplete":
+                model_response.output_cut = True
+                if tool_use:
+                    # Its closing event never arrived. Report the call, never run it.
+                    model_response.tool_calls = [tool_use]
+                    tool_use = {}
 
             # Handle reasoning output items for ZDR mode (store=False)
             if self.store is False:

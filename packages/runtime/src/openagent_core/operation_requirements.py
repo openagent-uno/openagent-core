@@ -50,3 +50,16 @@ class OperationResumeOptions:
     intent: str | None = None
     requirements_revision: str | None = None
     reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OperationSignal:
+    """Outcome of one event delivery. Only `delivered` stored a new value.
+
+    `duplicate` is the same value again and `conflict` a different one for an
+    event already received. Neither replaces the first value.
+    """
+
+    run_id: str
+    key: str
+    status: str

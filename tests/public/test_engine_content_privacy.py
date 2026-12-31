@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -409,19 +410,25 @@ class EnginePrivacy(unittest.IsolatedAsyncioTestCase):
         async def summarize(*args): return 'PRIVATE COMPACTED RECAP'
         agent=SimpleNamespace(_db=SimpleNamespace(db_path=str(self.store.path)))
         model=SimpleNamespace(model='fixture')
-        with runtime_scope(self.runtime),patch('openagent_core.core.compaction._summarize_runs',summarize):
+        pointer=dict(source_id='files',tool='read',source='PRIVATE NAME.md',digest='d',changed=False,
+                     seen_at=int(time.time()),expires_at=int(time.time())+60)
+        def finish(review,summary,before): return summary,[pointer]
+        with (runtime_scope(self.runtime),patch('openagent_core.core.compaction._summarize_runs',summarize),
+              patch('openagent_core.core.source_references.Review.finish',finish)):
             result=await compact('session',model,agent,keep=0)
         self.assertIsNotNone(result)
+        self.assertIn('PRIVATE NAME',str(self.db.get_session('session',deserialize=False)))
         self.assertIn('PRIVATE COMPACTED RECAP',str(self.db.get_session('session',deserialize=False)))
         request=PrivacyRequest('compaction-event','tenant','shopify/app','group',10,'redact')
         await self.ledger.enqueue(request)
         nodes=self.store.connection.execute("SELECT r.* FROM privacy_targets t JOIN privacy_revisions r ON t.tenant=r.tenant AND t.artifact=r.artifact AND t.revision=r.revision WHERE t.request_id=? AND r.sink='engine-history' ORDER BY r.rowid DESC",('compaction-event',)).fetchall()
-        self.assertEqual(len(nodes),7)
+        self.assertEqual(len(nodes),8)
         for node in nodes:
             revision=ContentRevision(node['tenant'],node['artifact'],node['revision'],node['sink'],node['digest'])
             self.assertEqual(await self.sink.apply(request,revision),'complete')
         source=self.db.get_session('session',deserialize=False)
         self.assertNotIn('PRIVATE COMPACTED RECAP',str(source))
+        self.assertNotIn('PRIVATE NAME',str(source))
         compatibility=self.store.connection.execute('SELECT raw_envelope_json FROM session_runs WHERE id=?',('run',)).fetchone()[0]
         self.assertNotIn('PRIVATE SHOP RESULT',compatibility)
         self.assertIn('HUMAN INPUT',compatibility)

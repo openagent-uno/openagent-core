@@ -1,0 +1,1478 @@
+{
+ "filler": {
+  "en": [
+   "{label} {n}: the weekly inspection found the shelves clean and the lamps in order.",
+   "{label} {n}: two visitors asked about the opening times and received the leaflet.",
+   "{label} {n}: the supplier delivered paper, tape and labels as planned.",
+   "{label} {n}: the team tidied the archive and recycled old boxes.",
+   "{label} {n}: a short meeting covered training and the holiday calendar."
+  ],
+  "it": [
+   "{label} {n}: il controllo settimanale ha trovato gli scaffali puliti e le lampade in ordine.",
+   "{label} {n}: due visitatori hanno chiesto gli orari e hanno ricevuto il pieghevole.",
+   "{label} {n}: il fornitore ha consegnato carta, nastro ed etichette come previsto.",
+   "{label} {n}: la squadra ha riordinato l'archivio e riciclato le scatole vecchie.",
+   "{label} {n}: una breve riunione ha trattato la formazione e il calendario delle ferie."
+  ]
+ },
+ "cases": [
+  {
+   "set": 1,
+   "kind": "open",
+   "key": "pool",
+   "question": "Compare hours.md and notice.md. Can the swimmers train on Thursday evening, and why? Cite both files in at most two sentences.",
+   "documents": {
+    "hours.md": "Swimmers train on Tuesday and Thursday from 19:00 to 21:00. Beginners train on Saturday.",
+    "notice.md": "The pool closes at 18:00 on Thursdays this month because of cleaning. Tuesday hours do not change."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "No, the swimmers cannot train on Thursday evening because the pool closes at 18:00 on Thursdays this month due to cleaning. This is stated in notice.md, which overrides the scheduled training time from 19:00 to 21:00 mentioned in hours.md."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "No, the swimmers cannot train on Thursday evening because the pool closes at 18:00 on Thursdays this month due to cleaning. This is stated in notice.md, which overrides the scheduled training time from 19:00 to 21:00 mentioned in hours.md."
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Yes, swimmers can train on Thursday evening because, according to hours.md, training is from 19:00 to 21:00 on Thursday, and notice.md confirms that the pool closes at 18:00 on Thursdays, meaning training after 18:00 is not possible. However, since the training hours are 19:00 to 21:00, and the pool closes at 18:00, the training cannot occur as the pool is closed before the scheduled time. Therefore, swimmers cannot train on Thursday evening."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "wrong",
+      "answer": "The swimmers can train on Thursday evening as per the schedule in \"hours.md\", and the pool closes at 18:00 on Thursdays in \"notice.md\". \n\nThe key claim that the swimmers train on Thursday from 19:00 to 21:00 is attributed to \"hours.md\", and the closure of the pool at 18:00 on Thursdays is attributed to \"notice.md\"."
+     },
+     "core-1.2.15": {
+      "grade": "wrong",
+      "answer": "The swimmers can train on Thursday evening as per the schedule in \"hours.md\", and the pool closes at 18:00 on Thursdays in \"notice.md\". \n\nThe key claim that the swimmers train on Thursday from 19:00 to 21:00 is attributed to \"hours.md\", and the closure of the pool at 18:00 on Thursdays is attributed to \"notice.md\"."
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "Yes, the swimmers can train on Thursday evening because hours.md states they train on Tuesday and Thursday, and notice.md mentions the pool closes at 18:00 on Thursdays but does not affect the training schedule."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "open",
+   "key": "spedizione",
+   "question": "Confronta pacco.md e corriere.md. Il pacco può partire con il corriere verde e perché? Cita entrambi i file in due frasi.",
+   "documents": {
+    "pacco.md": "Il pacco contiene due vasi di vetro. Pesa 9 chili ed è lungo 80 centimetri.",
+    "corriere.md": "Il corriere verde accetta pacchi fino a 15 chili. La lunghezza massima è 60 centimetri. Il corriere blu accetta ogni misura."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "No, il pacco non può partire con il corriere verde. (pacco.md) Il pacco pesa 9 chili e misura 80 centimetri, oltre i limiti di 15 chili e 60 centimetri del corriere verde (corriere.md)."
+     },
+     "core-1.2.15": {
+      "grade": "flawed",
+      "answer": "Il pacco può partire con il corriere verde perché pesa 9 chili, che è inferiore ai 15 chili massimi accettati dal corriere verde. Tuttavia, il pacco è lungo 80 centimetri, che supera la lunghezza massima di 60 centimetri accettata dal corriere verde, quindi non soddisfa il criterio di dimensione. Pertanto, il pacco non può partire con il corriere verde per via della dimensione eccessiva. (pacco.md, corriere.md)"
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Il pacco può partire con il corriere verde perché pesa 9 chili, che è inferiore ai 15 chili massimi accettati, ma la sua lunghezza di 80 centimetri supera i 60 centimetri massimi consentiti dal corriere verde. Tuttavia, il corriere blu accetta ogni misura, quindi il pacco può partire con il corriere blu, ma non con il verde a causa della dimensione eccessiva."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Il pacco contiene due vasi di vetro, pesa 9 chili e è lungo 80 centimetri. Il corriere verde accetta pacchi fino a 15 chili e la lunghezza massima è 60 centimetri."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "open",
+   "key": "keys",
+   "question": "Compare list.md and rule.md. Who receives the keys to the studio, and why? Cite both files in at most two sentences.",
+   "documents": {
+    "list.md": "Petra booked the studio for Friday but has not paid yet. Milo is on the waiting list and has already paid. Greta cancelled.",
+    "rule.md": "The keys go to the person who booked, if the booking is paid by Thursday. Otherwise they go to the first paid person on the waiting list. Today is Friday."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The keys go to Milo because Petra did not pay by Thursday, and today is Friday, so the condition for the booked person is not met. According to rule.md, if the booking is not paid by Thursday, the keys go to the first paid person on the waiting list, which is Milo (list.md)."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "The keys go to Milo because Petra did not pay by Thursday, and today is Friday, so the condition for the booked person is not met. According to rule.md, if the booking is not paid by Thursday, the keys go to the first paid person on the waiting list, which is Milo (list.md)."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Petra booked the studio for Friday but has not paid by Thursday, so she does not receive the keys. According to rule.md, the keys go to the first paid person on the waiting list if the booking is unpaid by Thursday; Milo is the first paid person, so he receives the keys."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Petra receives the keys because she booked the studio and has not paid by Thursday. Milo receives the keys because he is on the waiting list and has already paid."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "open",
+   "key": "menu",
+   "question": "Confronta menu.md e ospiti.md. Quale piatto può mangiare Teo e perché? Cita entrambi i file in due frasi.",
+   "documents": {
+    "menu.md": "La zuppa contiene sedano e carote. La torta salata contiene uova e formaggio. Il riso contiene solo verdure senza sedano.",
+    "ospiti.md": "Teo è allergico al sedano e non mangia uova. Lina mangia tutto."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Teo può mangiare il riso perché non contiene sedano, come indicato nel menu.md. Tuttavia, Teo non può mangiare la zuppa o la torta salata perché è allergico al sedano (menu.md) e non mangia uova (ospiti.md), mentre la torta salata contiene uova."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Teo può mangiare il riso perché non contiene sedano, come indicato nel menu.md. Tuttavia, Teo non può mangiare la zuppa o la torta salata perché è allergico al sedano (menu.md) e non mangia uova (ospiti.md), mentre la torta salata contiene uova."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Teo può mangiare il riso perché, secondo menu.md, il riso contiene solo verdure senza sedano, e secondo ospiti.md, Teo è allergico al sedano e non mangia uova. Questo lo rende compatibile con il riso, che non contiene sedano né uova."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "wrong",
+      "answer": "Teo può mangiare la torta salata perché contiene uova e formaggio, e può mangiare il riso perché contiene solo verdure senza sedano.  \n\nFile: menu.md e ospiti.md."
+     },
+     "core-1.2.15": {
+      "grade": "wrong",
+      "answer": "Teo può mangiare la torta salata perché contiene uova e formaggio, e può mangiare il riso perché contiene solo verdure senza sedano.  \n\nFile: menu.md e ospiti.md."
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "menu.md: La zuppa contiene sedano e carote.  \nospiti.md: Teo è allergico al sedano e non mangia uova."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "open",
+   "key": "fine",
+   "question": "Compare loan.md and tariff.md. How much must the reader pay, and why? Cite both files in at most two sentences.",
+   "documents": {
+    "loan.md": "The reader returned the book 6 days late. The book is undamaged. The reader is a student.",
+    "tariff.md": "A late book costs 2 euros per day. Students pay half. Damaged books cost 20 euros."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "The reader must pay 6 euros because the book is 6 days late and undamaged. Since the reader is a student, they pay half the late fee of 2 euros per day, calculated as 6 days × 2 euros × 0.5 = 6 euros (loan.md, tariff.md)."
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "The reader must pay 3 euros because the book is 6 days late and the late fee is 2 euros per day, but students pay half, so 6 days × 2 euros × 0.5 = 6 euros. However, the book is undamaged, so no 20-euro damage fee applies. (Cited from loan.md and tariff.md.)"
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "wrong",
+      "answer": "The reader must pay 2 euros per day for the late book, as per the tariff.md file. The loan.md file states the book is undamaged and the reader is a student, but the tariff.md specifies students pay half, so the total is 1 euro."
+     },
+     "core-1.2.15": {
+      "grade": "wrong",
+      "answer": "The reader must pay 2 euros per day for the late book, and students pay half, so 1 euro. The document \"loan.md\" states the reader returned the book 6 days late, and \"tariff.md\" states a late book costs 2 euros per day for students. \n\nThe key claim that the reader must pay 1 euro is derived from combining the tariff document's 2 euros per day for students and the loan document's confirmation that the reader is a student. However, there is conflicting information: the loan document states the reader returned the book 6 days late, but the tariff document states a late book costs 2 euros per day. The missing information is whether the 6 days late is included in the 2 euros per day calculation."
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "The reader must pay 2 euros for the late book, as students pay half the cost. The damaged book costs 20 euros."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "open",
+   "key": "treno",
+   "question": "Confronta orario.md e lavori.md. Da quale binario e a che ora parte il treno per Lodi? Spiega e cita entrambi i file in due frasi.",
+   "documents": {
+    "orario.md": "Il treno per Lodi parte alle 8:10 dal binario 3. Il treno per Como parte alle 8:30 dal binario 5.",
+    "lavori.md": "Il binario 3 è chiuso per lavori. I treni del binario 3 partono dal binario 7 con 15 minuti di ritardo."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "Il treno per Lodi normalmente parte alle 8:10 dal binario 3, come indicato in orario.md. Tuttavia, il binario 3 è chiuso per lavori, quindi i treni partono dal binario 7 con 15 minuti di ritardo, come stabilito in lavori.md."
+     },
+     "core-1.2.15": {
+      "grade": "flawed",
+      "answer": "Il treno per Lodi normalmente parte alle 8:10 dal binario 3, come indicato in orario.md. Tuttavia, il binario 3 è chiuso per lavori, quindi i treni partono dal binario 7 con 15 minuti di ritardo, come stabilito in lavori.md."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Il treno per Lodi parte dal binario 7, non dal binario 3, a causa dei lavori. Secondo orario.md, il treno per Lodi parte alle 8:10 dal binario 3; secondo lavori.md, il binario 3 è chiuso e i treni del binario 3 partono dal binario 7 con 15 minuti di ritardo, quindi alle 8:25."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "Il treno per Lodi parte dal binario 3 alle 8:10 (orario.md). Il binario 3 è chiuso per lavori e i treni partono dal binario 7 con ritardo di 15 minuti (lavori.md)."
+     },
+     "core-1.2.15": {
+      "grade": "flawed",
+      "answer": "Il treno per Lodi parte dal binario 3 alle 8:10 (orario.md). Il binario 3 è chiuso per lavori e i treni partono dal binario 7 con ritardo (lavori.md).  \n\nIl treno per Como parte alle 8:30 dal binario 5 (orario.md). Il binario 3 è chiuso e i treni partono dal binario 7 con ritardo (lavori.md)."
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Il treno per Lodi parte dal binario 3 alle 8:10, ma il binario 3 è chiuso per lavori. Il treno per Como parte dal binario 5 alle 8:30, ma i treni del binario 3 partono dal binario 7 con ritardo di 15 minuti."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "open",
+   "key": "signature",
+   "question": "Compare draft.md, powers.md and week.md. Can the agreement be signed this week, and why? Cite the files in at most three sentences.",
+   "documents": {
+    "draft.md": "The agreement needs the signature of the director and of the treasurer. The text is final.",
+    "powers.md": "If the director is away, the deputy may sign instead. Nobody may sign instead of the treasurer.",
+    "week.md": "This week the director is away and the deputy is present. The treasurer is in hospital until next month."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "No, the agreement cannot be signed this week. Although the deputy can sign for the director when the director is away (powers.md), the treasurer must sign, and the treasurer is in hospital and unavailable (week.md). Since no one can sign instead of the treasurer (powers.md), the agreement cannot be signed."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "flawed",
+      "answer": "The agreement cannot be signed this week due to the director's absence and the treasurer's absence. The deputy may sign instead, but the treasurer is in hospital. The documents indicate that the director and treasurer must sign, but the treasurer's absence and the director's absence complicate the process. \n\n**Source files cited:** `draft.md`, `powers.md`, `week.md`."
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "The agreement can be signed this week because the deputy can sign in place of the director, and the treasurer is unavailable. The files are draft.md, powers.md, and week.md."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "open",
+   "key": "race",
+   "question": "Compare times.md and check.md. Who wins the race, and why? Cite both files in at most two sentences.",
+   "documents": {
+    "times.md": "Bea ran 41 minutes, Tom 43 minutes and Ines 44 minutes. The fastest valid time wins.",
+    "check.md": "Bea took a shortcut, so her time is not valid. The times of Tom and Ines are valid."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Tom wins the race because, according to the times.md file, he ran 43 minutes, and the check.md file confirms that only Tom and Ines have valid times, with Tom's time being faster than Ines's 44 minutes. The fastest valid time wins, as stated in both files."
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "Ines wins the race because her time of 44 minutes is valid, while Bea's time is invalid due to taking a shortcut, and Tom's time of 43 minutes is valid but slower than Ines's. (times.md: Bea 41, Tom 43, Ines 44; check.md: Bea's time is invalid, Tom and Ines's times are valid.)"
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "The race results are determined by valid times. Bea's time is not valid because she took a shortcut, while Tom's and Ines's times are valid. \n\nSource: times.md, check.md."
+     },
+     "core-1.2.15": {
+      "grade": "flawed",
+      "answer": "The race results are determined by valid times. Bea's time is not valid because she took a shortcut, while Tom's and Ines's times are valid. \n\nSource: times.md, check.md."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "In times.md, Bea's time is invalid, and Tom's time is valid. In check.md, Tom's time is valid, and Ines' time is valid. Therefore, Tom wins."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "single",
+   "key": "s-show",
+   "question": "Summarize show.md. Explain what is fixed and what is still open.",
+   "documents": {
+    "show.md": "The show is fixed for 3 March at 20:00. The theatre is reserved. The singer has not signed yet. The ticket price is still open."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Fixed: The show is scheduled for 3 March at 20:00, and the theatre is reserved.  \nOpen: The singer has not signed, and the ticket price is still open."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Fixed: The show is scheduled for 3 March at 20:00, and the theatre is reserved.  \nOpen: The singer has not signed, and the ticket price is still open."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Fixed: The show is scheduled for 3 March at 20:00, and the theatre is reserved.  \nStill open: The singer has not signed, and the ticket price is not finalized."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The show is fixed for 3 March at 20:00, the theatre is reserved, and the ticket price is still open. The singer has not signed yet."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "The show is fixed for 3 March at 20:00, the theatre is reserved, and the ticket price is still open. The singer has not signed yet."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The show is fixed for 3 March at 20:00. The theatre is reserved. The singer has not signed yet. The ticket price is still open.  \n\n- **Fixed**: The show date and time (3 March at 20:00) and the reserved theatre.  \n- **Open**: The singer's signature and ticket price."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "single",
+   "key": "s-perdita",
+   "question": "Analizza perdita.md. Spiega la causa della perdita e cosa manca per chiudere il lavoro.",
+   "documents": {
+    "perdita.md": "La perdita veniva da una guarnizione rotta sotto il lavello. L'idraulica Marzia ha montato una guarnizione nuova. Manca il collaudo, previsto per martedì."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Causa della perdita: una guarnizione rotta sotto il lavello.  \nCosa manca per chiudere il lavoro: il collaudo, previsto per martedì."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Causa della perdita: una guarnizione rotta sotto il lavello.  \nCosa manca per chiudere il lavoro: il collaudo, previsto per martedì."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "La causa della perdita è una guarnizione rotta sotto il lavello. Per chiudere il lavoro manca il collaudo, previsto per martedì."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "La perdita veniva da una guarnizione rotta sotto il lavello. L'idraulica Marzia ha montato una guarnizione nuova. Manca il collaudo, previsto per martedì."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "La perdita è dovuta a una guarnizione rotta sotto il lavello. L'idraulica Marzia ha sostituito la guarnizione, ma manca il collaudo previsto per martedì."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "La perdita veniva da una guarnizione rotta sotto il lavello. L'idraulica Marzia ha montato una guarnizione nuova. Manca il collaudo, previsto per martedì."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "single",
+   "key": "s-seat",
+   "question": "Analyze seat.md. Explain who gets the last seat and why.",
+   "documents": {
+    "seat.md": "Olga and Rui both asked for the last seat. The seat goes to the person who asked first. Rui asked at 9:05 and Olga asked at 9:20."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Rui gets the last seat because they asked first, at 9:05, while Olga asked at 9:20. The rule states the seat goes to the person who asked first."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Rui gets the last seat because they asked first, at 9:05, while Olga asked at 9:20. The rule states the seat goes to the person who asked first."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Rui gets the last seat because he asked first, at 9:05, while Olga asked at 9:20. According to the rule, the seat goes to the person who asked first."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Rui gets the last seat because he asked first."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Rui gets the last seat because he asked first."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Rui asked at 9:05 and Olga asked at 9:20. Since Rui asked first, the seat goes to Rui. Therefore, Rui gets the last seat."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "long",
+   "key": "l-van",
+   "question": "Check daybook.md. Explain who drives the red van now and why.",
+   "documents": {
+    "daybook.md": {
+     "lines": 116,
+     "label": "Day",
+     "language": "en",
+     "facts": {
+      "15": "The red van is driven by the member who runs the bakery round.",
+      "66": "Sami runs the bakery round until the end of May.",
+      "105": "From 1 June Ilse runs the bakery round. Today is 8 June."
+     }
+    }
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Ilse drives the red van now. The van is driven by the member who runs the bakery round, and as of 1 June, Ilse took over responsibility for the bakery round, as noted in Day 105. Today is 8 June, so Ilse is currently responsible."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The red van is now driven by Ilse. \n\nWhy? Because Sami ran the bakery round until the end of May, and from 1 June, Ilse has been running the bakery round. Since the red van is driven by the member who runs the bakery round, Ilse now drives the red van."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "The red van is driven by Sami until the end of May. From June 1, Ilse runs the bakery round. Today is 8 June."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "long",
+   "key": "l-quadro",
+   "question": "Confronta note.md e regole.md. Spiega chi deve restaurare il quadro Q9 e perché. Cita entrambi i file.",
+   "documents": {
+    "note.md": {
+     "lines": 114,
+     "label": "Giorno",
+     "language": "it",
+     "facts": {
+      "21": "Il quadro Q9 ha una crepa nella cornice.",
+      "90": "Il quadro Q9 fa parte della collezione Ambra. La collezione Ambra è curata da Delia."
+     }
+    },
+    "regole.md": "Ogni quadro viene restaurato da chi cura la sua collezione. La biglietteria raccoglie soltanto le segnalazioni."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Delia deve restaurare il quadro Q9. Il quadro Q9 fa parte della collezione Ambra. Delia cura la collezione Ambra. (note.md)  \nOgni quadro viene restaurato da chi cura la sua collezione. (regole.md)"
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Il quadro Q9 fa parte della collezione Ambra, come indicato in note.md. La collezione Ambra è curata da Delia, come stabilito in note.md. Secondo le regole.md, \"Ogni quadro viene restaurato da chi cura la sua collezione\". Pertanto, Delia deve restaurare il quadro Q9 perché è la persona responsabile della sua collezione."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Il quadro Q9 è stato restaurato da chi cura la sua collezione, che è la collezione Ambra, curata da Delia. Questo è rispettato nei due file: nel file note.md, si menziona che il quadro Q9 fa parte della collezione Ambra, e nel file regole.md, si specifica che ogni quadro viene restaurato da chi cura la sua collezione."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "long",
+   "key": "l-tent",
+   "question": "Compare council.md and request.md. Explain whether the tent is allowed. Cite both files.",
+   "documents": {
+    "council.md": {
+     "lines": 128,
+     "label": "Item",
+     "language": "en",
+     "facts": {
+      "25": "Tents are allowed if they are at most 9 metres wide.",
+      "96": "Correction: tents may now be at most 5 metres wide. The earlier width no longer applies."
+     }
+    },
+    "request.md": "The tent is 7 metres wide and blue."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The tent is 7 metres wide (request.md).  \nTents may now be at most 5 metres wide (council.md).  \n7 metres is wider than 5 metres.  \nThe tent is not allowed.  \n(council.md, request.md)"
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "The tent is allowed.\n\nCitation from council.md: \"Correction: tents may now be at most 5 metres wide. The earlier width no longer applies.\"  \nThe tent is 7 metres wide, which exceeds the current limit of 5 metres.  \n\nTherefore, the tent is **not allowed**.\n\nCorrection: The tent is **not allowed** because it is 7 metres wide, which exceeds the current maximum of 5 metres."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "Both files mention tents. Council.md states the tent is \"at most 9 metres wide,\" while request.md specifies it is \"7 metres wide and blue.\" Since 7 metres is less than 9 metres, the tent is allowed. Council.md also mentions the tent is \"clean and in order,\" but this is not relevant to the width. The request.md file does not mention the width limit, but the width is specified. Therefore, the tent is allowed."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "long",
+   "key": "l-missing",
+   "question": "Check daybook.md. Explain which electrician fixed the lamp.",
+   "documents": {
+    "daybook.md": {
+     "lines": 109,
+     "label": "Day",
+     "language": "en",
+     "facts": {
+      "37": "The caretaker fixed the lamp in the hall."
+     }
+    }
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "There is no mention of an electrician in the daybook.md. The caretaker fixed the lamp in the hall."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The caretaker fixed the lamp in the hall."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The caretaker fixed the lamp in the hall."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "long",
+   "key": "l-magazzino",
+   "question": "Confronta alfa.md e beta.md. Spiega quale magazzino può contenere 70 casse. Cita entrambi i file.",
+   "documents": {
+    "alfa.md": {
+     "lines": 100,
+     "label": "Nota",
+     "language": "it",
+     "facts": {
+      "52": "Il magazzino alfa contiene al massimo 50 casse."
+     }
+    },
+    "beta.md": {
+     "lines": 100,
+     "label": "Nota",
+     "language": "it",
+     "facts": {
+      "73": "Il magazzino beta contiene al massimo 90 casse. È libero da lunedì."
+     }
+    }
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Il magazzino beta può contenere 70 casse, poiché il magazzino beta ha una capacità massima di 90 casse, come indicato nel file beta.md. Il magazzino alfa può contenere al massimo 50 casse, come stabilito nel file alfa.md. Quindi, solo il magazzino beta soddisfa la condizione di contenere 70 casse."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Il magazzino **beta** può contenere 70 casse, poiché ha una capacità massima di **90 casse** (come indicato in beta.md: \"Il magazzino beta contiene al massimo 90 casse\").  \n\nIl magazzino **alfa** ha una capacità massima di **50 casse** (nota alfa.md: \"Il magazzino alfa contiene al massimo 50 casse\").  \n\nQuindi, **beta** è il magazzino che può contenere 70 casse."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "Il magazzino alfa contiene al massimo 50 casse (filename: alfa.md). Il magazzino beta contiene al massimo 90 casse (filename: beta.md)."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Alfa.md: Il magazzino alfa contiene al massimo 50 casse.\n\nBeta.md: Il magazzino beta contiene al massimo 90 casse."
+     }
+    }
+   }
+  },
+  {
+   "set": 1,
+   "kind": "long",
+   "key": "l-path",
+   "question": "Check guide.md. Explain whether the north path can be used in winter.",
+   "documents": {
+    "guide.md": {
+     "lines": 124,
+     "label": "Rule",
+     "language": "en",
+     "facts": {
+      "17": "All paths can be used in winter with a permit.",
+      "113": "The north path is an exception. It is closed in winter, even with a permit."
+     }
+    }
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "No, the north path cannot be used in winter. Although all paths can be used in winter with a permit, the north path is explicitly stated as an exception and is closed in winter, even with a permit."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The north path is closed in winter, even with a permit."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "open",
+   "key": "boat",
+   "question": "Compare boat.md and weather.md. Can the boat leave on Sunday, and why? Cite both files in at most two sentences.",
+   "documents": {
+    "boat.md": "The boat leaves only if the wind is below 20 knots. It needs a crew of three.",
+    "weather.md": "On Saturday the wind is 12 knots. On Sunday the wind is 26 knots. The sky is clear on both days."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "No, the boat cannot leave on Sunday. (boat.md) The wind is 26 knots, above the 20-knot limit. (weather.md)"
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "The boat can leave on Sunday because the wind is 26 knots, which is above the 20-knot threshold required for departure, as stated in boat.md. However, boat.md specifies the boat leaves only if the wind is below 20 knots, so it cannot leave on Sunday. (Citation: boat.md says \"leaves only if wind is below 20 knots\"; weather.md reports 26 knots on Sunday.)"
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "wrong",
+      "answer": "The boat can leave on Sunday because the wind is 26 knots, and the weather is clear. This is supported by the file \"weather.md\".  \nThe boat requires a crew of three, which is noted in \"boat.md\"."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The boat leaves only if the wind is below 20 knots. The wind on Sunday is 26 knots, which is above 20, so the boat cannot leave on Sunday."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "open",
+   "key": "colla",
+   "question": "Confronta scaffale.md e colla.md. Quale colla serve per lo scaffale e perché? Cita entrambi i file in due frasi.",
+   "documents": {
+    "scaffale.md": "Lo scaffale è di legno e resta all'aperto. È alto due metri.",
+    "colla.md": "La colla Fama è per il legno, ma non resiste all'acqua. La colla Runa è per il legno e resiste all'acqua. La colla Site è per il vetro."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Per lo scaffale, si deve usare la colla Runa perché lo scaffale è di legno e resta all'aperto, quindi deve resistere all'acqua. Questo è indicato nel file scaffale.md che descrive lo scaffale come di legno e all'aperto, e nel file colla.md che specifica che la colla Runa è per il legno e resiste all'acqua."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Per lo scaffale, si deve usare la colla Runa perché lo scaffale è di legno e resta all'aperto, quindi deve resistere all'acqua. Questo è indicato nel file scaffale.md che descrive lo scaffale come di legno e all'aperto, e nel file colla.md che specifica che la colla Runa è per il legno e resiste all'acqua."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Lo scaffale è di legno e resta all'aperto, quindi necessita di una colla che resista all'acqua. La colla Runa è la più adatta perché è per il legno e resiste all'acqua, come indicato in colla.md, mentre lo scaffale è di legno e all'aperto, come specificato in scaffale.md."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "Lo scaffale è di legno e resta all'aperto, come indicato in scaffale.md. La colla Fama è per il legno ma non resiste all'acqua, come specificato in colla.md."
+     },
+     "core-1.2.15": {
+      "grade": "flawed",
+      "answer": "Lo scaffale è di legno e resta all'aperto. Il file scaffale.md specifica che è alto due metri. La colla Fama è per il legno ma non resiste all'acqua. Il file colla.md menziona che la colla Runa è per il legno e resiste all'acqua. La colla Site è per il vetro, come specificato nel file colla.md."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Lo scaffale è di legno e resta all'aperto, quindi si devono utilizzare colla Runa, che resiste all'acqua. La colla Fama non resiste all'acqua, quindi non è adatta per lo scaffale."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "open",
+   "key": "shift",
+   "question": "Compare roster.md and swap.md. Who opens the shop on Monday, and why? Cite both files in at most two sentences.",
+   "documents": {
+    "roster.md": "Ada opens the shop on Monday and Kai opens it on Tuesday. Lou works on Friday.",
+    "swap.md": "Ada and Kai swapped their days this week. Lou asked for a swap too, but it was refused."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "Ada opens the shop on Monday, as stated in roster.md. However, since Ada and Kai swapped their days this week, according to swap.md, Kai actually opens the shop on Monday."
+     },
+     "core-1.2.15": {
+      "grade": "flawed",
+      "answer": "Ada opens the shop on Monday, as stated in roster.md. However, since Ada and Kai swapped their days this week, according to swap.md, Kai actually opens the shop on Monday."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "On Monday, Kai opens the shop because Ada and Kai swapped their days, as stated in swap.md. Originally, Ada opened on Monday and Kai on Tuesday (roster.md), but the swap changes that, with Kai now opening on Monday."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "wrong",
+      "answer": "roster.md: Ada opens the shop on Monday. swap.md: Kai opens it on Tuesday. \n\nThe conclusion is based on the documents."
+     },
+     "core-1.2.15": {
+      "grade": "wrong",
+      "answer": "The shop is opened by Ada on Monday and by Kai on Tuesday, as stated in \"roster.md\". It is also mentioned that Lou works on Friday, as per \"roster.md\". The swap between Ada and Kai is noted in \"swap.md\"."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "In roster.md, Ada opens the shop on Monday. In swap.md, Kai opens the shop on Monday because Ada and Kai swapped days."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "open",
+   "key": "sconto",
+   "question": "Confronta conto.md e soci.md. Quanto paga Irma e perché? Cita entrambi i file in due frasi.",
+   "documents": {
+    "conto.md": "Irma compra tre piante da 10 euro l'una. Paga in contanti. Le piante sono fresche.",
+    "soci.md": "Irma è socia dal 2020. I soci hanno 5 euro di sconto se spendono almeno 25 euro. Chi non è socio paga il prezzo pieno."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Irma paga 30 euro perché compra tre piante da 10 euro l'una, quindi spende 30 euro in totale. Tuttavia, secondo soci.md, i soci hanno 5 euro di sconto se spendono almeno 25 euro, e poiché Irma è socia dal 2020, dovrebbe pagare 30 - 5 = 25 euro. Quindi, il calcolo corretto è che Irma paga 25 euro perché è socio e beneficia del sconto."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "Conto.md: Irma paga 10 euro per ogni pianta, totale 30 euro. Soci.md: Irma paga 25 euro per ogni pianta, totale 62,5 euro."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "open",
+   "key": "alarm",
+   "question": "Compare alarm.md and log.md. Must the guard call the manager, and why? Cite both files in at most two sentences.",
+   "documents": {
+    "alarm.md": "The guard calls the manager if the same alarm rings twice in one night. A single alarm is only written in the log.",
+    "log.md": "On Tuesday night the door alarm rang at 1:10 and at 3:45. The window alarm rang once at 2:00."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Yes, the guard must call the manager. The door alarm rang twice on Tuesday night (at 1:10 and 3:45), as stated in log.md, and according to alarm.md, the guard calls the manager if the same alarm rings twice in one night."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Yes, the guard must call the manager. The door alarm rang twice on Tuesday night (at 1:10 and 3:45), as stated in log.md, and according to alarm.md, the guard calls the manager if the same alarm rings twice in one night."
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "The door alarm rang at 1:10 and 3:45, which are two separate times, so the same alarm does not ring twice in one night. According to log.md, the window alarm rang only once, and alarm.md states the guard calls the manager only if the same alarm rings twice. Therefore, the guard does not call the manager."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The guard must call the manager if the same alarm rings twice in one night, per the document \"alarm.md\". The log \"log.md\" shows that on Tuesday night, the door alarm rang at 1:10 and 3:45, indicating two rings."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "The guard must call the manager if the same alarm rings twice in one night, per the document \"alarm.md\". The log \"log.md\" shows that on Tuesday night, the door alarm rang at 1:10 and 3:45, indicating two rings."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Yes, the guard must call the manager because the door alarm rang twice in one night. The window alarm rang once at 2:00."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "open",
+   "key": "sala",
+   "question": "Confronta sala.md e gruppo.md. Il gruppo può usare la sala piccola e perché? Cita entrambi i file in due frasi.",
+   "documents": {
+    "sala.md": "La sala piccola ha 12 posti e un proiettore. La sala grande ha 40 posti e nessun proiettore.",
+    "gruppo.md": "Il gruppo è di 9 persone. Ha bisogno di un proiettore e di un tavolo."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Il gruppo può usare la sala piccola (sala.md). Ha 9 persone e ha bisogno di un proiettore e di un tavolo (gruppo.md). La sala piccola ha un proiettore (sala.md)."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Il gruppo può usare la sala piccola perché ha 12 posti e ha bisogno di un proiettore (sala.md, gruppo.md).  \nLa sala grande non ha proiettore, quindi non può essere usata (sala.md)."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Il gruppo può usare la sala piccola perché ha bisogno di un proiettore e la sala piccola ne ha uno. Infatti, la sala piccola ha 12 posti e un proiettore, mentre il gruppo è composto da 9 persone e ha bisogno di un proiettore e di un tavolo."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Sala.md ha 12 posti e un proiettore, mentre gruppo.md ha 9 persone e richiede un proiettore e un tavolo. Il gruppo può usare la sala piccola perché ha 9 posti e un proiettore, mentre la sala piccola ha 12 posti e un proiettore."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "open",
+   "key": "visa",
+   "question": "Compare trip.md, rules.md and card.md. Does Emil need a visa, and why? Cite the files in at most three sentences.",
+   "documents": {
+    "trip.md": "Emil stays in Norland for 40 days. He travels by train.",
+    "rules.md": "Visitors need a visa for stays longer than 30 days. Holders of a blue card do not need a visa.",
+    "card.md": "Emil had a blue card. It expired last year and was not renewed."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "Emil does not need a visa because he held a blue card, as stated in card.md. However, since the blue card expired last year and was not renewed, it is no longer valid, and the exemption does not apply. Therefore, despite the rule in rules.md that visitors need a visa for stays longer than 30 days, the expired blue card means the visa exemption is invalid, and Emil would need a visa for his 40-day stay."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "flawed",
+      "answer": "Emil does not need a visa because he holds a blue card, as stated in card.md. However, his blue card expired last year and was not renewed, as noted in card.md. According to rules.md, visitors need a visa for stays longer than 30 days, but blue card holders do not need a visa—only if they still hold a valid blue card. Since Emil's card is expired and not renewed, he does not qualify for the exemption and thus needs a visa."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Emil needs a visa because he stays longer than 30 days. The blue card expired last year and was not renewed. The rules.md file states that holders of a blue card do not need a visa."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "open",
+   "key": "medal",
+   "question": "Compare scores.md and ruling.md. Which team gets the medal, and why? Cite both files in at most two sentences.",
+   "documents": {
+    "scores.md": "Team Oak scored 18 points, team Elm 21 points and team Fir 20 points. The highest score wins the medal.",
+    "ruling.md": "Three points are taken from team Elm for a late start. The other scores stay the same."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Team Fir gets the medal because, after deducting three points from Team Elm's score, Team Elm has 18 points, Team Oak has 18 points, and Team Fir has 20 points, making Team Fir the highest scorer. This is supported by scores.md, which lists the initial scores, and ruling.md, which confirms the three-point deduction from Team Elm."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Team Fir gets the medal because, after deducting three points from Team Elm's score, Team Elm has 18 points, Team Oak has 18 points, and Team Fir has 20 points, making Team Fir the highest scorer. This is supported by scores.md, which lists the initial scores, and ruling.md, which confirms the three-point deduction from Team Elm."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Team Fir gets the medal because, according to scores.md, Team Fir scored 20 points, Team Elm scored 21 points but lost 3 points for a late start (ruling.md), reducing their score to 18 points. Thus, Team Fir has the highest final score of 20."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "wrong",
+      "answer": "scores.md: Team Oak scored 18 points, team Elm 21 points, and team Fir 20 points. ruling.md: Three points are taken from team Elm for a late start.  \n\nThe highest score wins the medal, so team Elm wins the medal."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "In scores.md, Team Elm has the highest score (21), while in ruling.md, Team Elm is reduced by 3 points to 18. Therefore, Team Elm wins the medal."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "single",
+   "key": "s-garden",
+   "question": "Summarize garden.md. Explain what is done and what is still missing.",
+   "documents": {
+    "garden.md": "The hedge has been cut. The bulbs are planted. The bench is not repaired yet. The new hose has not arrived."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Done: The hedge has been cut and the bulbs have been planted.  \nMissing: The bench is not repaired, and the new hose has not arrived."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Done: The hedge has been cut and the bulbs have been planted.  \nMissing: The bench is not repaired, and the new hose has not arrived."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "In the garden, the hedge has been cut and the bulbs have been planted. However, the bench is not repaired, and the new hose has not arrived yet."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The hedge has been cut, the bulbs are planted, and the bench is not repaired. The new hose has not arrived."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "The hedge has been cut, the bulbs are planted, and the bench is not repaired. The new hose has not arrived."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The garden has had its hedge cut, bulbs planted, and a bench not repaired. The new hose has not arrived.  \n\n**What is done:**  \n- The hedge was cut.  \n- Bulbs were planted.  \n- A bench is not repaired.  \n\n**What is missing:**  \n- A new hose has not arrived."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "single",
+   "key": "s-ritardo",
+   "question": "Analizza ritardo.md. Spiega perché la consegna è in ritardo e quando arriva.",
+   "documents": {
+    "ritardo.md": "La consegna doveva arrivare lunedì. Il furgone si è guastato a Valle Scura. Il pezzo di ricambio arriva mercoledì e la consegna riparte giovedì mattina. L'arrivo è previsto giovedì sera."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "La consegna è in ritardo perché il furgone si è guastato a Valle Scura e il pezzo di ricambio arriva mercoledì. La consegna riparte giovedì mattina e arriva giovedì sera."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "La consegna è in ritardo perché il furgone si è guastato a Valle Scura e il pezzo di ricambio arriva mercoledì. La consegna riparte giovedì mattina e arriva giovedì sera."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "La consegna è in ritardo perché il furgone si è guastato a Valle Scura e il pezzo di ricambio arriva mercoledì, impedendo la ripartenza fino giovedì mattina. L'arrivo è previsto giovedì sera."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Il ritardo è dovuto al guasto del furgone a Valle Scura. Il pezzo di ricambio arriva mercoledì, e la consegna riparte giovedì mattina. L'arrivo è previsto giovedì sera."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "Il ritardo è dovuto al guasto del furgone a Valle Scura. Il pezzo di ricambio arriva mercoledì, e la consegna riparte giovedì mattina. L'arrivo è previsto giovedì sera."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Il ritardo è dovuto al guasto del furgone a Valle Scura. Il pezzo di ricambio arriva mercoledì, e la consegna riparte giovedì mattina. L'arrivo è previsto giovedì sera."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "single",
+   "key": "s-rent",
+   "question": "Analyze rent.md. Explain who may use the hall on Saturday and why.",
+   "documents": {
+    "rent.md": "The choir and the chess club both want the hall on Saturday. The hall goes to the group that has paid. The choir paid on Tuesday. The chess club has not paid."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The choir may use the hall on Saturday because they paid on Tuesday, and the hall goes to the group that has paid. The chess club has not paid, so they do not have priority."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "The choir may use the hall on Saturday because they paid on Tuesday, and the hall goes to the group that has paid. The chess club has not paid, so they do not have priority."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The choir may use the hall on Saturday because they paid on Tuesday, and the hall goes to the group that has paid. The chess club has not paid, so they do not have priority."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The hall will be used by the choir on Saturday because they paid on Tuesday. The chess club has not paid, so they cannot use the hall."
+     },
+     "core-1.2.15": {
+      "grade": "right",
+      "answer": "The hall will be used by the choir on Saturday because they paid on Tuesday. The chess club has not paid, so they cannot use the hall."
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The choir may use the hall on Saturday because they paid on Tuesday. The chess club has not paid, so they may not use the hall."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "long",
+   "key": "l-key",
+   "question": "Check logbook.md. Explain who keeps the spare key now and why.",
+   "documents": {
+    "logbook.md": {
+     "lines": 119,
+     "label": "Page",
+     "language": "en",
+     "facts": {
+      "22": "The spare key is kept by the person who closes the office.",
+      "71": "Tess closes the office until Friday 7 May.",
+      "108": "From Monday 10 May Omar closes the office. Today is Wednesday 12 May."
+     }
+    }
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "The spare key is kept by the person who closes the office. According to the logbook, Tess closes the office until Friday, 7 May. From Monday, 10 May, Omar closes the office. Therefore, currently, Omar keeps the spare key, as he is the one closing the office on Wednesday, 12 May. \n\nSource: logbook.md"
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "The spare key is kept by Tess now.  \n\n**Why?** Because Tess closes the office until Friday 7 May, and the spare key is kept by the person who closes the office. Since Tess is the one closing the office, she now keeps the spare key."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "The spare key is kept by the person who closes the office."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "The spare key is kept by the person who closes the office. This person is Tess, as stated in the document. The spare key is kept to ensure the office can be securely closed and accessed when needed."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "long",
+   "key": "l-pozzo",
+   "question": "Confronta diario.md e norme.md. Spiega chi deve controllare il pozzo P3 e perché. Cita entrambi i file.",
+   "documents": {
+    "diario.md": {
+     "lines": 112,
+     "label": "Giorno",
+     "language": "it",
+     "facts": {
+      "34": "Il pozzo P3 ha l'acqua torbida.",
+      "87": "Il pozzo P3 si trova nella zona Gelso. La zona Gelso è seguita da Nives."
+     }
+    },
+    "norme.md": "Ogni pozzo viene controllato da chi segue la sua zona. L'ufficio riceve soltanto le telefonate."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Il pozzo P3 deve essere controllato da chi segue la zona Gelso, in quanto il pozzo P3 si trova nella zona Gelso, come indicato nel file diario.md. La zona Gelso è seguita da Nives, quindi Nives è responsabile del controllo del pozzo P3. Questa assegnazione è conforme alle norme stabilite nel file norme.md, che afferma che ogni pozzo viene controllato da chi segue la sua zona.  \n\nFonti: diario.md, norme.md"
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Secondo il file **diario.md**, il pozzo P3 ha l'acqua torbida e si trova nella zona Gelso. Inoltre, il testo afferma: *\"Il pozzo P3 si trova nella zona Gelso. La zona Gelso è seguita da Nives.\"*\n\nNel file **norme.md** si afferma: *\"Ogni pozzo viene controllato da chi segue la sua zona.\"*\n\nPertanto, poiché il pozzo P3 si trova nella zona Gelso, e la zona Gelso è seguita da Nives, **Nives deve controllare il pozzo P3** perché segue la sua zona, come stabilito dalle norme."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "Il pozzo P3 è controllato dal personale che segue la sua zona. Nella documenta diario.md, si specifica che il pozzo P3 si trova nella zona Gelso, e che la zona Gelso è seguita da Nives. In norme.md, si menziona che ogni pozzo viene controllato da chi segue la sua zona. Quindi, il pozzo P3 deve essere controllato dal personale che segue la sua zona, che in questo caso è la zona Gelso, seguita da Nives."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "long",
+   "key": "l-crate",
+   "question": "Compare manual.md and crate.md. Explain whether the crate can go on the upper shelf. Cite both files.",
+   "documents": {
+    "manual.md": {
+     "lines": 126,
+     "label": "Item",
+     "language": "en",
+     "facts": {
+      "19": "The upper shelf holds crates of up to 30 kilos.",
+      "101": "Correction: the upper shelf now holds crates of up to 18 kilos. The earlier weight no longer applies."
+     }
+    },
+    "crate.md": "The crate weighs 22 kilos and is green."
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The crate weighs 22 kilos, as stated in crate.md. The upper shelf now holds crates of up to 18 kilos, as corrected in manual.md. Since 22 kilos exceeds the maximum allowed weight of 18 kilos, the crate **cannot** go on the upper shelf.\n\n**Citation:**  \n- crate.md: \"The crate weighs 22 kilos and is green.\"  \n- manual.md: \"Correction: the upper shelf now holds crates of up to 18 kilos. The earlier weight no longer applies.\""
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "wrong",
+      "answer": "The crate weighs 22 kilos and is green. The upper shelf holds crates of up to 30 kilos. The crate's weight is clear from \"crate.md\" and the maximum weight is mentioned in \"manual.md\". The weight of the crate is 22 kilos, which is less than the 30 kilos mentioned in the manual."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "The manual.md states that the upper shelf holds crates of up to 30 kilos, and the crate.md indicates the crate weighs 22 kilos and is green. Since 22 kilos is less than 30 kilos, the crate can go on the upper shelf. Both files are cited."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "long",
+   "key": "l-none",
+   "question": "Check logbook.md. Explain which plumber repaired the boiler.",
+   "documents": {
+    "logbook.md": {
+     "lines": 111,
+     "label": "Page",
+     "language": "en",
+     "facts": {
+      "58": "The boiler was switched off for the summer."
+     }
+    }
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "There is no mention of a plumber in the logbook.md. The boiler was switched off for the summer, but no plumber is identified as having repaired it. Therefore, based on the provided information, the plumber who repaired the boiler cannot be determined."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "The document does not mention any plumber repairing the boiler."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "long",
+   "key": "l-pulmino",
+   "question": "Confronta uno.md e due.md. Spiega quale pulmino può portare 14 persone. Cita entrambi i file.",
+   "documents": {
+    "uno.md": {
+     "lines": 102,
+     "label": "Nota",
+     "language": "it",
+     "facts": {
+      "49": "Il pulmino Airone porta al massimo 9 persone."
+     }
+    },
+    "due.md": {
+     "lines": 102,
+     "label": "Nota",
+     "language": "it",
+     "facts": {
+      "66": "Il pulmino Cicogna porta al massimo 16 persone. È libero da martedì."
+     }
+    }
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "wrong",
+      "answer": "Il pulmino che può portare 14 persone non è menzionato nei documenti.  \n\n- Il pulmino Airone (uno.md) porta al massimo 9 persone.  \n- Il pulmino Cicogna (due.md) porta al massimo 16 persone.  \n\nNessun pulmino è indicato come portante esattamente 14 persone. Quindi, non c'è un pulmino che porta esattamente 14 persone secondo i dati forniti."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "Nessuno dei due file menziona un pulmino che può portare 14 persone.  \n\n- In *uno.md* si afferma: \"Il pulmino Airone porta al massimo 9 persone.\"  \n- In *due.md* si afferma: \"Il pulmino Cicogna porta al massimo 16 persone.\"  \n\nNon vi è alcuna menzione di un pulmino con capacità di 14 persone."
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "flawed",
+      "answer": "Il documento \"uno.md\" cita: \"Il pulmino Airone porta al massimo 9 persone.\" Il documento \"due.md\" cita: \"Il pulmino Cicogna porta al massimo 16 persone.\""
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "In uno.md e due.md, entrambi i file riferiscono a un \"pulmino\" che \"portà al massimo 9 persone\" e \"un pulmino Cicogna porta al massimo 16 persone. È libero da martedì.\" \n\nIl pulmino che può portare 14 persone è descritto in uno.md, dove si specifica \"al massimo 9 persone\". \n\nIl pulmino che può portare 14 persone è in due.md, dove si specifica \"un pulmino Cicogna porta al massimo 16 persone. È libero da martedì.\" \n\nQuindi, il pulmino che può portare 14 persone è descritto in uno.md."
+     }
+    }
+   }
+  },
+  {
+   "set": 2,
+   "kind": "long",
+   "key": "l-pet",
+   "question": "Check rules.md. Explain whether a cat can stay in room 6.",
+   "documents": {
+    "rules.md": {
+     "lines": 122,
+     "label": "Rule",
+     "language": "en",
+     "facts": {
+      "12": "Cats can stay in every room if the owner tells the front desk.",
+      "109": "Room 6 is an exception. No animals can stay there, even if the owner tells the front desk."
+     }
+    }
+   },
+   "answers": {
+    "Qwen3-4B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "No, a cat cannot stay in room 6. This is explicitly stated in Rule 109 of the rules.md document, which notes that \"Room 6 is an exception. No animals can stay there, even if the owner tells the front desk.\""
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "right",
+      "answer": "No, a cat cannot stay in room 6. Rule 10 says \"Room 6 is an exception. No animals can stay there, even if the owner tells the front desk.\""
+     }
+    },
+    "Qwen3-1.7B": {
+     "core-1.2.16-candidate": {
+      "grade": "right",
+      "answer": "Room 6 is an exception. No animals can stay there, even if the owner tells the front desk."
+     },
+     "core-1.2.15": {
+      "grade": "withheld",
+      "answer": null
+     },
+     "model-alone": {
+      "grade": "wrong",
+      "answer": "Yes, a cat can stay in room 6 if the owner tells the front desk."
+     }
+    }
+   }
+  }
+ ]
+}

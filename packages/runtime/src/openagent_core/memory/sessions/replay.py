@@ -163,6 +163,12 @@ def model_runs(runs, admissions: dict[str, Admission] | None = None):
             run.input.input_content = row["input"]["input_content"]
         run.metadata = row.get("metadata")
         run.messages = [_model_message(m) for m in row["messages"]]
+        if (run.metadata or {}).get("compaction") and run.messages:
+            from openagent_core.core.source_references import notice
+
+            last = run.messages[-1]
+            if last.role == "assistant" and isinstance(last.content, str) and (extra := notice(run.metadata)):
+                run.messages[-1] = last.model_copy(update={"content": last.content + extra})
         if run.status in (RunStatus.completed, RunStatus.error, RunStatus.cancelled):
             _fill_missing(run, run.messages)
         interrupted = run.status in (RunStatus.error, RunStatus.cancelled) or (run.metadata or {}).get("interrupted")

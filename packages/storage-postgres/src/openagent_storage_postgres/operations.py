@@ -4,7 +4,7 @@ import math
 from uuid import NAMESPACE_URL, uuid5
 
 from openagent_core.contracts import IdempotencyConflict, RunEvent, canonical_json
-from openagent_core.operations import CHECKPOINT_EVENTS, STARTED, _digest
+from openagent_core.operations import CHECKPOINT_EVENTS, PARKED, SIGNAL, STARTED, _digest
 from openagent_core.operation_requirements import (
     REQUIREMENT_IDENTITY_FIELDS, REQUIREMENTS_EVENT, requirements_fingerprint, validate_requirements_proof,
 )
@@ -302,6 +302,57 @@ class Operations:
                 )
             ).fetchall()
         return tuple(RunEvent(r["seq"], run_id, r["kind"], r["payload"]) for r in rows)
+
+    async def _signals(self, db, origin):
+        rows = await (await db.execute("SELECT payload FROM events WHERE agent=%s AND run_id=%s AND kind=%s ORDER BY seq",
+                                       (self.agent_id, origin, SIGNAL))).fetchall()
+        return {row["payload"]["key"]: row["payload"] for row in rows}
+
+    async def operation_signals(self, origin):
+        async with self._db() as db:
+            return await self._signals(db, origin)
+
+    async def record_operation_signal(self, origin, key, payload):
+        """Store the first event for a key. Return it and whether this call created it."""
+        async with self._db() as db:
+            # Same lock order as a terminal transition: the run row first, then
+            # the operation. A concurrent park therefore sees this event, or
+            # this event sees the parked segment. A wake-up cannot be lost.
+            await db.execute("SELECT 1 FROM runs WHERE agent=%s AND id=%s FOR KEY SHARE", (self.agent_id, origin))
+            row = await (await db.execute("""SELECT * FROM operations WHERE agent=%s AND origin_run_id=%s
+                FOR UPDATE""", (self.agent_id, origin))).fetchone()
+            existing = (await self._signals(db, origin)).get(key)
+            if existing is not None:
+                return existing, False
+            if row is None or row["state"] != "active":
+                return None, False
+            event = await self._event(db, origin, SIGNAL, {**payload, "key": key})
+            output = (await self._run(db, row["current_run_id"]))["output"]
+            if row["due_at"] is not None and await self._signals_ready(db, origin, output):
+                await db.execute("UPDATE operations SET due_at=0 WHERE agent=%s AND origin_run_id=%s",
+                                 (self.agent_id, origin))
+                await self._notices.publish(db, "operations", self.agent_id)
+            await self._notices.publish(db, "run", origin)
+            return dict(event.payload), True
+
+    async def _signals_ready(self, db, origin, output):
+        """A parked segment resumes once every event it waits for has arrived."""
+        waits = output.get("signals") if isinstance(output, dict) and output.get("reason") == PARKED else None
+        return waits is None or waits.keys() <= (await self._signals(db, origin)).keys()
+
+    async def _segment_due(self, db, continuation, status, output, finished):
+        """When the runner should next look at a finished segment."""
+        if status not in {"interrupted", "timed_out"} or not isinstance(output, dict):
+            return 0
+        if output.get("reason") == PARKED:
+            origin = continuation["origin_run_id"]
+            await db.execute("SELECT 1 FROM operations WHERE agent=%s AND origin_run_id=%s FOR UPDATE",
+                             (self.agent_id, origin))
+            if await self._signals_ready(db, origin, output):
+                return 0
+            return min(max(output["signals"].values()), continuation["expires_at"])
+        delay = output.get("retry_after_seconds", 0) if output.get("reason") == "operation_pending" else 0
+        return min(finished + delay, continuation["expires_at"]) if delay else 0
 
     async def durable_operation(self, ident):
         async with self._db() as db:

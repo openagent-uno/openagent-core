@@ -357,3 +357,55 @@ runner does not understand successful-source requirements tickets. That does
 not qualify a writer rollback with pending or admitted 1.1.4 continuations.
 Release publication, installed-wheel qualification and live model/domain
 acceptance remain separate from source CPU tests.
+
+## Waiting for an external event (1.2.16)
+
+When every remaining stage of a durable operation waits for a
+[declared event](staged-operations.md#external-events-and-parallel-stages-1216),
+the current segment ends with `operation_parked`. No process, lease or model
+call stays open. The logical status remains `running`. The runner continues
+the operation when all the events of that stop have arrived, or when the
+longest of their deadlines passes.
+
+The host delivers an event through the runner, the SDK or the gateway:
+
+```http
+POST /api/v1/runs/{origin}/signals/{key}
+{"session_id": "session-a", "value": {"approved": true}}
+```
+
+`runner.signal(run_id, key, value, context)`, `RunClient.signal(...)` in Python
+and `signal(...)` in TypeScript return the same `status`:
+
+| Status | Meaning |
+| --- | --- |
+| delivered | Recorded now. The gateway answers 202. |
+| duplicate | The same value was already recorded. Nothing runs again. |
+| conflict | A different value was already recorded. The first one stays. |
+| invalid | The value does not match the declared schema. |
+| closed | The deadline, the operation lifetime or a cancellation came first. |
+| not_found | The operation does not declare this event. |
+
+Every outcome except `delivered` is an HTTP 200 with the status in the body.
+Repeat a request safely after a lost response. The
+[OpenAPI contract](api/operation-signals.openapi.json) describes the endpoint.
+
+- **Permission.** The host authorizer receives the separate action
+  `operation.signal` on the session. A policy that does not know the action
+  must deny it. Reading a run does not permit sending it an event.
+- **An event grants nothing.** The next segment validates the original grant,
+  its fixed expiry and the current tool permissions before any stage. A revoked
+  grant stops the operation even if the approval was delivered.
+- **Ordering.** SQLite and PostgreSQL record the event and close the waiting
+  segment in one order. An event that arrives while the segment is stopping
+  still wakes the operation.
+- **Privacy.** The value is stored as an event of the original run and follows
+  its publication and erasure rules. The sender identity is stored with it.
+- **Limits.** Each stop uses one of the segments of the policy, at most eight.
+  Declare independent approvals in one `ParallelSteps` to wait for them
+  together. The MongoDB store does not implement durable operations.
+
+`tests/public/test_operation_signals.py` interrupts a group after its first
+write, restarts the runtime, delivers the same event twice and checks that
+every write happened once. It runs on SQLite, and on PostgreSQL when
+`OPENAGENT_TEST_POSTGRES_DSN` names a disposable database.

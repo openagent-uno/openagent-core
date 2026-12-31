@@ -107,6 +107,8 @@ class Message(BaseModel):
     tool_call_error: Optional[bool] = None
     # If True, the agent will stop executing after this tool call.
     stop_after_tool_call: bool = False
+    # The provider stopped before this message was complete. Lives only for the run.
+    output_cut: bool = Field(default=False, exclude=True)
     # When True, the message will be added to the agent's memory.
     add_to_agent_memory: bool = True
     # This flag is enabled when a message is fetched from the agent's memory.

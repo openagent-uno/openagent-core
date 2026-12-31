@@ -1219,6 +1219,7 @@ class GeminiInteractions(Model):
                 model_response.tool_calls.append(tool_call)
             pending_agent_calls.clear()
             if stream_event.interaction:
+                model_response.output_cut = getattr(stream_event.interaction, "status", None) == "incomplete"
                 if hasattr(stream_event.interaction, "usage") and stream_event.interaction.usage:
                     usage = stream_event.interaction.usage
                     model_response.response_usage = MessageMetrics(

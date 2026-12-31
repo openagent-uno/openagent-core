@@ -194,7 +194,14 @@ def combine(operation, values):
         return format(result.normalize(), "f")
 
 
-async def inputs(room, row, card):
+async def unchanged(room, row):
+    """Read every source again. One changed source invalidates every page of the board."""
+    _, texts = await resolve(room, row["sources"], row["stamps"], read=True)
+    if [digest(text) for text in texts] != row["hashes"]:
+        raise Conflict("Source content changed")
+
+
+async def inputs(room, row, card, *, paged=False):
     """Produce one independent branch per source. Never store raw inputs in the board."""
     from .routing import excerpt
 
@@ -225,7 +232,7 @@ async def inputs(room, row, card):
                 + row["title"]
                 + " Your assignment is only to extract facts, preserving labels and exclusions."
             )
-            source = excerpt(text)
+            source = text if paged else excerpt(text)
         tasks.append(card(i, task, [], "analyst"))
         sources.append(source)
     goal = row["title"]

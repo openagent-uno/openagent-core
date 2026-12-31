@@ -6,10 +6,11 @@ import asyncio
 import json
 import re
 import time
+from dataclasses import replace
 from uuid import uuid4
 
 from ..contracts import ResourceRef, RunRequest
-from . import bounds, documents, evidence, plans
+from . import bounds, claims, documents, evidence, pages, plans
 from .methods import clean, requires_number
 from .store import Conflict, Workroom
 
@@ -62,7 +63,15 @@ def public(row, now):
         k: v
         for k, v in row.items()
         if k
-        not in {"expires", "session", "hashes", "stamps", "query", "document_version"}
+        not in {
+            "expires",
+            "session",
+            "hashes",
+            "stamps",
+            "query",
+            "document_version",
+            "flexible",
+        }
     }
     if row["state"] in ACTIVE and row["expires"] <= now:
         item["state"] = "interrupted"
@@ -412,31 +421,59 @@ async def _coordinate(room, row):
     inputs, expected = [], []
     decision = None
     if row.get("sources"):
-        generated, inputs, expected, hashes = await evidence.inputs(room, row, _card)
-        if (
-            not expected
+        readable = (
+            not row["query"]
             and not requires_number(row["title"])
-            and (not row["tasks"] or row.get("document_version") == 1)
-        ):
+            and (not row["tasks"] or row.get("document_version") in (1, 2))
+        )
+        generated, inputs, expected, hashes = await evidence.inputs(
+            room, row, _card, paged=readable
+        )
+        if readable:
             decision = documents.prepare(row["title"], row["sources"], inputs[:-1])
+            if not decision and any(map(pages.is_long, inputs[:-1])):
+                raise pages.TooLarge("Unsupported document")
+            if decision and decision.paged:
+                count = len(decision.pages)
+                final = _card(
+                    count, row["title"], list(range(count)), "synthesizer"
+                )
+                generated = [_card(i, "", [], "analyst") for i in range(count)]
+                generated.append(final)
+                inputs = [""] * len(generated)
             if decision:
-                for branch, name, passages in zip(
-                    generated[:-1], row["sources"], decision.sentences, strict=True
-                ):
-                    branch["instruction"] = "Find relevant passages in " + name
-                    if len(passages) == 1:
+                for branch, page in zip(generated[:-1], decision.pages, strict=True):
+                    branch["instruction"] = "Find relevant passages in " + (
+                        decision.label(page)
+                    )
+                    if page.total == 1 and page.stop == 1:
                         # One possible position. Never spend two calls copying its index.
                         branch.update(
                             state="checked", answer="1", verification="single-passage"
                         )
+        if row["tasks"] and len(row["tasks"]) != len(generated):
+            raise Conflict("Reading plan changed")
         if not row["tasks"]:
+            budget = row["budget"]
+            if decision and decision.paged:
+                # A page cannot be skipped. Raise only a default limit, never one
+                # that the host or the user chose.
+                if row.get("flexible"):
+                    budget = max(budget, pages.calls(len(decision.pages)))
+                if budget < 2 * len(generated):
+                    raise pages.TooLarge("Allow more model calls")
             row = await _save(
                 room,
                 row,
                 tasks=generated,
                 state="running",
                 strategy="sources",
-                **({"document_version": 1} if decision else {}),
+                budget=budget,
+                **(
+                    {"document_version": 2 if decision.paged else 1}
+                    if decision
+                    else {}
+                ),
                 hashes=hashes,
             )
     if not row["tasks"] and bound:
@@ -472,6 +509,7 @@ async def _coordinate(room, row):
     # A single final document task can retry. Never persist rejected
     # candidates across claims, revisions, sessions or a resumed board.
     previous = ()
+    problems, supported = (), None
     pending = {}
     try:
         while True:
@@ -516,7 +554,7 @@ async def _coordinate(room, row):
                         attempt["tool"] = "calculator"
                     if decision:
                         data["document"] = decision.request(
-                            t["index"], tasks, len(t["attempts"]) > 1
+                            t["index"], tasks, len(t["attempts"]) > 1, problems
                         )
                     elif inputs and not expected:
                         data["source_review"] = True
@@ -548,6 +586,8 @@ async def _coordinate(room, row):
                         "exhausted" if row["budget"] - row["spent"] < 2 else "blocked"
                     )
                 )
+                if decision and decision.paged and state == "review":
+                    await evidence.unchanged(room, row)
                 await evidence.validate(room, row)
                 return await _save(room, row, tasks=tasks, state=state)
             done, _ = await asyncio.wait(
@@ -559,7 +599,11 @@ async def _coordinate(room, row):
                 task, data, answer = pending.pop(job)
                 try:
                     value = job.result()
-                    if len(value) > 1400:
+                    # A page reader's reply is reduced to passage numbers. A long
+                    # explanation around them is ignored, never stored.
+                    if len(value) > 1400 and not (
+                        decision and task["index"] < len(decision.pages)
+                    ):
                         raise ValueError("Overlong result")
                     numeric = not decision and requires_number(task["instruction"])
                     if answer is None:
@@ -598,6 +642,52 @@ async def _coordinate(room, row):
                             previous=previous,
                         )
                         if (
+                            not result and task["needs"] and not decision.field
+                        ):
+                            verdict = decision.verify(data["document"], answer, value)
+                            proof = "documents+claims"
+                            if not verdict.problems and row["spent"] < row["budget"]:
+                                # True sentences can still end in a wrong or
+                                # contradictory conclusion.
+                                final = CHILD + uuid4().hex
+                                task["attempts"][-1]["conclusion"] = final
+                                row = await _save(
+                                    room, row, tasks=tasks, spent=row["spent"] + 1
+                                )
+                                reply = await _member(
+                                    room,
+                                    row,
+                                    final,
+                                    "reviewer",
+                                    {
+                                        "document": {
+                                            **data["document"],
+                                            "conclusion": True,
+                                        },
+                                        "candidate": answer,
+                                    },
+                                )
+                                proof += "+conclusion"
+                                if not claims.concluded(reply):
+                                    verdict = replace(
+                                        verdict, problems=(claims.WRONG_CONCLUSION,)
+                                    )
+                            if not verdict.problems:
+                                supported = (
+                                    answer,
+                                    decision.support(data["document"], verdict),
+                                    proof,
+                                )
+                            # Wrong length alone never hides a supported answer. A
+                            # failed rewrite cannot discard the supported draft.
+                            if supported and (
+                                not (verdict.problems or verdict.style)
+                                or task["round"] >= 2
+                            ):
+                                result = supported[0], supported[2]
+                                task["support"] = supported[1]
+                            problems = verdict.problems + verdict.style
+                        if (
                             not result
                             and task["needs"]
                             and decision.field
@@ -629,7 +719,11 @@ async def _coordinate(room, row):
                         task.update(state="checked", answer=answer, feedback="")
                         continue
                     if decision:
-                        reason = "Source references or independent answers could not be verified."
+                        reason = (
+                            "Some claims have no matching passage."
+                            if task["needs"] and not decision.field
+                            else "Source references or independent answers could not be verified."
+                        )
                     elif expected:
                         reason = "Recalculate from checked values. Return one number."
                     elif excluded:
@@ -642,6 +736,15 @@ async def _coordinate(room, row):
                         )
                 except (ValueError, TimeoutError):
                     reason = "Worker unavailable or invalid response."
+                    if supported and task["round"] >= 2 and task is tasks[-1]:
+                        task.update(
+                            state="checked",
+                            answer=supported[0],
+                            verification=supported[2],
+                            support=supported[1],
+                            feedback="",
+                        )
+                        continue
                 task.update(
                     state="retry" if task["round"] < 2 else "blocked", feedback=reason
                 )

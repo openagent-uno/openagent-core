@@ -601,6 +601,28 @@ class SqliteRuntimeStore:
             WHERE run_id=? AND event_type IN (?,?,?) ORDER BY sequence''', (run_id, *CHECKPOINT_EVENTS))
         return tuple(RunEvent(r[0], run_id, r[1], json.loads(r[2])) for r in rows)
 
+    def _operation_signals(self, origin_run_id):
+        from openagent_core.operations import SIGNAL
+
+        self._require_run_not_quarantined(origin_run_id)
+        rows = self.connection.execute('''SELECT metadata_json FROM domain_events
+            WHERE run_id=? AND event_type=? ORDER BY sequence''', (origin_run_id, SIGNAL))
+        events = [json.loads(row[0]) for row in rows]
+        return {event['key']: event for event in events}
+
+    def _record_operation_signal(self, origin_run_id, key, payload):
+        """Store the first event for a key. Return it and whether this call created it."""
+        from openagent_core.operations import SIGNAL
+
+        with self._transaction() as db:
+            existing = self._operation_signals(origin_run_id).get(key)
+            if existing is not None:
+                return existing, False
+            row = db.execute('SELECT state FROM durable_operations WHERE origin_run_id=?', (origin_run_id,)).fetchone()
+            if row is None or row['state'] != 'active':
+                return None, False
+            return dict(self._event(db, origin_run_id, SIGNAL, {**payload, 'key': key}).payload), True
+
     def _durable_operation(self,run_id):
         row=self.connection.execute('''SELECT d.* FROM durable_operations d JOIN session_runs r
             ON r.id=? AND (d.origin_run_id=r.id OR d.origin_run_id=json_extract(r.metadata_json,'$.operation_continuation.origin_run_id'))''',
@@ -995,6 +1017,8 @@ class SqliteRuntimeStore:
     final_answer_for_run = _serialized(_final_answer_for_run)
     start_operation = _serialized(_start_operation)
     operation_events = _serialized(_operation_events)
+    operation_signals = _serialized(_operation_signals)
+    record_operation_signal = _serialized(_record_operation_signal)
     durable_operation = _serialized(_durable_operation)
     durable_operations = _serialized(_durable_operations)
     operation_resume = _serialized(operation_resumes.operation_resume)

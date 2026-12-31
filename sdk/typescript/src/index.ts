@@ -158,6 +158,12 @@ export class PersonalClient extends HttpClient {
   }
 }
 
+export interface OperationSignal {
+  run_id: string;
+  key: string;
+  status: "delivered" | "duplicate" | "conflict" | "invalid" | "closed" | "not_found";
+}
+
 export class RunClient extends HttpClient {
   async submit(input: RunRequest, signal?: AbortSignal): Promise<RunRecord> {
     // Snapshot the request before awaiting refreshed authentication headers.
@@ -185,6 +191,17 @@ export class RunClient extends HttpClient {
     try {
       return await this.request("POST", "/" + encodeURIComponent(runId) + "/resume",
         body, signal);
+    } catch (cause) {
+      if (cause instanceof RunHTTPError && cause.status < 500) throw cause;
+      throw new AcceptanceUncertain(runId, {cause});
+    }
+  }
+  /** Deliver one declared event. Repeating the same value is safe after an uncertain response. */
+  async signal(runId: string, sessionId: string, key: string, value: unknown,
+               abort?: AbortSignal): Promise<OperationSignal> {
+    try {
+      return await this.request("POST", "/" + encodeURIComponent(runId) + "/signals/" + encodeURIComponent(key),
+        {session_id: sessionId, value}, abort);
     } catch (cause) {
       if (cause instanceof RunHTTPError && cause.status < 500) throw cause;
       throw new AcceptanceUncertain(runId, {cause});
