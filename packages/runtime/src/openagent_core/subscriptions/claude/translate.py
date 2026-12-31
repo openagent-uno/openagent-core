@@ -443,6 +443,7 @@ def anthropic_stream_to_openai(
     events: Iterator[Dict[str, Any]],
     model: str,
     include_usage: bool = False,
+    *, max_tokens: int | None = None,
 ) -> Iterator[str]:
     """Translate an Anthropic event stream into OpenAI SSE chunks.
 
@@ -476,6 +477,9 @@ def anthropic_stream_to_openai(
     tool_idx_by_block: Dict[int, int] = {}  # anthropic block index -> openai tool index
     next_tool_idx = 0
     finish_reason = "stop"
+    stop_reason = "missing"
+    began = time.monotonic()
+    text_seen = thinking_seen = stopped = False
     started = False
     in_tok = 0
     out_tok = 0
@@ -506,7 +510,10 @@ def anthropic_stream_to_openai(
                 next_tool_idx += 1
         elif et == "content_block_delta":
             d = ev.get("delta", {})
-            if d.get("type") == "text_delta":
+            if d.get("type") == "thinking_delta":
+                thinking_seen = True
+            elif d.get("type") == "text_delta":
+                text_seen = text_seen or bool((d.get("text") or "").strip())
                 if not started:
                     yield _chunk({"role": "assistant"})
                     started = True
@@ -520,6 +527,7 @@ def anthropic_stream_to_openai(
         elif et == "message_delta":
             sr = (ev.get("delta") or {}).get("stop_reason")
             if sr:
+                stop_reason = sr if sr in _STOP_MAP else "other"
                 finish_reason = _STOP_MAP.get(sr, "stop")
             # Anthropic reports the running output count here, and (on some
             # turns) a corrected input count. Last one wins.
@@ -529,8 +537,19 @@ def anthropic_stream_to_openai(
             if usage.get("input_tokens") is not None:
                 in_tok = int(usage["input_tokens"] or 0)
         elif et == "message_stop":
+            stopped = True
             break
 
+    # Preserve the distinction lost in the compatibility finish reason.
+    # No prompt, response, reasoning text, identifiers or raw provider values.
+    if not text_seen and not next_tool_idx:
+        logger.warning(
+            "Claude empty stream stop_reason=%s message_stop=%s thinking=%s "
+            "output_tokens=%d max_tokens=%s duration_ms=%d",
+            stop_reason, stopped, thinking_seen, out_tok,
+            max_tokens if type(max_tokens) is int else None,
+            int((time.monotonic() - began) * 1000),
+        )
     yield _chunk({}, finish=finish_reason)
 
     if include_usage:

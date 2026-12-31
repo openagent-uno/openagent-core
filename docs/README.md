@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.14](releases/v1.2.14.md) recovers missing tool-loop answers and preserves completed actions.
+
 [Core 1.2.13](releases/v1.2.13.md) adds evidence checks and independent answers across private documents.
 
 [Core 1.2.12](releases/v1.2.12.md) adds private workspaces and automatic team routing.

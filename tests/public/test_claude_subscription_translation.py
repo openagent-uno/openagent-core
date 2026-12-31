@@ -401,3 +401,28 @@ def test_versioned_family_aliases_keep_the_same_upstream_generation():
     for identifier in ("claude-opus-4-8", "custom-version", "opus", "vendor/opus-4-8"):
         assert T._upstream_model(identifier, {}) == identifier
     assert T._upstream_model("opus-4-8", {"opus-4-8": "explicit-target"}) == "explicit-target"
+
+
+def test_empty_stream_preserves_safe_stop_diagnostics_without_thinking_text(caplog):
+    for reason in ("max_tokens", "end_turn", "refusal", "pause_turn", "PRIVATE-REASON"):
+        caplog.clear()
+        events = [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 40}}},
+            {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "PRIVATE-THOUGHT"}},
+            {"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 42}},
+            {"type": "message_stop"},
+        ]
+        chunks = list(T.anthropic_stream_to_openai(iter(events), "PRIVATE-MODEL", max_tokens=42))
+        expected = "other" if reason == "PRIVATE-REASON" else reason
+        assert f"stop_reason={expected} message_stop=True thinking=True" in caplog.text
+        assert "output_tokens=42 max_tokens=42" in caplog.text
+        assert "PRIVATE" not in caplog.text
+        assert "PRIVATE-THOUGHT" not in "".join(chunks)
+        assert chunks[-1].strip() == "data: [DONE]"
+
+
+def test_text_and_tool_streams_do_not_produce_missing_answer_warnings(caplog):
+    for block in ({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "OK"}},
+                  {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "read"}}):
+        list(T.anthropic_stream_to_openai(iter([block, {"type": "message_stop"}]), "fixture"))
+    assert "Claude empty stream" not in caplog.text

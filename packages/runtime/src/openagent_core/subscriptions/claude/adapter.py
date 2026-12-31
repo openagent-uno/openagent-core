@@ -814,7 +814,7 @@ def create_app(settings, *, token_manager=None, metrics_state=None):
                     for chunk in translate.anthropic_stream_to_openai(
                         validated_events("claude", _stream_with_pacing(payload, cancel_event),
                                          require_completed=settings.require_completed), model,
-                        include_usage=include_usage,
+                        include_usage=include_usage, max_tokens=payload.get("max_tokens"),
                     ):
                         yield chunk
                 except SubscriptionError as exc:
