@@ -419,3 +419,57 @@ async def test_distillation_rejects_repeated_format_template(room):
     with pytest.raises(ValueError, match="Incomplete instructions"):
         await plans.distill(room, "Review", "Check entries. Compare balances.", "")
     assert not await room.rows("method")
+
+
+async def test_private_method_formats_respect_full_step_and_original_text():
+    for last in (
+        "Restituisci solo un numero.",
+        "Respond with a single number",
+        "Give only the number",
+    ):
+        rendered = methods.Guidance(("Find the signed balance", last)).render()
+        assert "Find the signed balance" in rendered and "bare number" in rendered
+        assert last in rendered and "takes precedence" in rendered
+    for last in (
+        "Return the number and a unit",
+        "Return just the number if available",
+        "Summarize",
+    ):
+        rendered = methods.Guidance(("Read the number", last)).render()
+        assert "bare number" not in rendered and last in rendered
+    step = "Return HOLD if the signature is absent, otherwise CLEAR"
+    rendered = methods.Guidance((step, "Return one uppercase word")).render()
+    assert (
+        "explicitly supplied: CLEAR. Otherwise: HOLD." in rendered and step in rendered
+    )
+    opposite = "Return CLEAR if the signature is present, otherwise HOLD"
+    rendered = methods.Guidance((opposite, "Return one uppercase word")).render()
+    assert "explicitly supplied" not in rendered and opposite in rendered
+    assert (
+        "selected word"
+        in methods.Guidance(
+            ("Seleziona", "Rispondi con una sola parola maiuscola")
+        ).render()
+    )
+
+
+@pytest.mark.asyncio
+async def test_fact_preservation_and_report_scope(room):
+    from openagent_core.workroom.delivery import projection, report_hint
+
+    request = SimpleNamespace(
+        run_id="r",
+        input="Summarize this meeting. The parcel arrives on Sunday.",
+        attachments=(),
+        steer_run_id=None,
+    )
+    render = projection(room.agent, room.ctx, request)
+    assert render("The meeting is on Sunday.") == "The parcel arrives on Sunday."
+    assert render("Parcel due Sunday") == "Parcel due Sunday"
+    assert render("The parcel arrives.") == "The parcel arrives on Sunday."
+    assert not report_hint("Prepare a report. Please fetch data.")
+    assert not report_hint("Denver 7, Tulsa 3.")
+    assert "tabella" in report_hint("Rapporto. Torino 7, Palermo 3.")
+    assert "user-provided" in report_hint("Report. Denver 7, Tulsa 3.")
+    assert not report_hint("Rapporto in prosa. Torino 7, Palermo 3.")
+    assert not report_hint("Create a JSON report. Denver 7, Tulsa 3.")

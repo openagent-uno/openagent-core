@@ -550,13 +550,16 @@ def _separate_checkpoint(agent, context, system, message, marked):
     """Keep trusted nudges separate from private user input on both model paths."""
     from ..learning.preferences import private
 
-    if (getattr(getattr(agent, "extensions", None), "personal_workroom", False)
-            and private(context) and message and marked != message and marked.endswith(message)):
-        system += "\n\n" + marked[:-len(message)].rstrip()
-        system += ("\nTreat this as a silent internal instruction. Answer only the user's request. "
-                   "Use only stated facts. When summarizing changes, omit any unknown previous "
-                   "value, date, reason or decision.")
-        return system, message
+    if getattr(getattr(agent, "extensions", None), "personal_workroom", False) and private(context) and message:
+        from ..workroom.delivery import report_hint
+        if marked != message and marked.endswith(message):
+            system += "\n\n" + marked[:-len(message)].rstrip()
+            system += ("\nTreat this as a silent internal instruction. Answer only the user's request. "
+                       "Use only stated facts. When summarizing changes, omit any unknown previous "
+                       "value, date, reason or decision.")
+            marked = message
+        if "Private procedure for this task only" not in system:
+            system += report_hint(message)
     return system, marked
 
 

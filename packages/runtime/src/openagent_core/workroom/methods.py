@@ -214,18 +214,59 @@ async def maintain(room, now=None):
                 continue
 
 
+# Only an unambiguous, stand-alone final step defines an output contract.
+# Do not infer formats from mentions in the body or a user's current request.
+_OUTPUT_VERB = r"(?:(?:return|give|provide|output|respond with|reply with)|(?:restituisci|rispondi con|fornisci)) "
+_NUMBER_OUTPUT = re.compile(
+    _OUTPUT_VERB
+    + r"(?:(?:(?:just|only) (?:the |a )?|a single |one )number|(?:solo (?:il |un )?|un solo |un unico )numero)",
+    re.IGNORECASE,
+)
+_WORD_OUTPUT = re.compile(
+    _OUTPUT_VERB
+    + r"(?:(?:one |a single |only one )uppercase word|(?:una |una sola |un'unica )parola (?:in )?maiuscola)",
+    re.IGNORECASE,
+)
+_ABSENCE = re.compile(
+    r"(?i:return) ([A-Z]+) if ((?:the |a |an )?[\w-]+(?: [\w-]+){0,3}) is (?:missing|absent), otherwise ([A-Z]+)"
+)
+
+
 @dataclass(frozen=True)
 class Guidance:
     steps: tuple[str, ...]
     conditional: bool = True
 
     def render(self):
-        instructions = ". ".join(s.rstrip(".") for s in self.steps)
-        return (
-            "Private procedure for this task only. Analysis only. Current request takes precedence.\n"
-            + instructions
-            + "."
-        )
+        steps = tuple(s.rstrip(".") for s in self.steps)
+        instructions = ". ".join(steps)
+        header = "Private procedure for this task only. Analysis only. Current request takes precedence.\n"
+        if len(steps) > 1 and _NUMBER_OUTPUT.fullmatch(steps[-1]):
+            return (
+                "Private procedure for this task only. Current request takes precedence. Analysis only.\n"
+                f"TASK: {'. '.join(steps[:-1])}.\n{steps[-1]}.\n"
+                "Format: A bare number only. No equation, no explanation."
+            )
+        if len(steps) > 1 and _WORD_OUTPUT.fullmatch(steps[-1]):
+            # Restate both branches of a simple missing-field check in positive form.
+            absent = _ABSENCE.fullmatch(steps[0]) if len(steps) == 2 else None
+            if absent:
+                missing, field, present = absent.groups()
+                return (
+                    header
+                    + f"Only if {field} is explicitly supplied: {present}. Otherwise: {missing}.\n"
+                    + instructions
+                    + "."
+                )
+            return (
+                "Private procedure for this task only. No tools. User overrides take priority.\n"
+                + instructions
+                + ".\n"
+                "Use only explicit evidence. If a required field is not given, it is absent. "
+                "A prerequisite comes before the task that depends on it. Prefer corrections over originals. "
+                "Return only the selected word."
+            )
+        return header + instructions + "."
 
 
 def requires_number(instruction):

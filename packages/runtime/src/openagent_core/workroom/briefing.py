@@ -151,7 +151,12 @@ async def snapshot(room, *, now=None, signals=()):
         if row["watch"] and row["versions"][0]["id"] != row["baseline"]:
             add("changed", row["id"], row["versions"][0]["id"], row["name"])
     from .plans import public
+    from .teams import public as team_view
 
+    teams = [team_view(r, now) for r in await room.rows("team")]
+    for item in teams:
+        if item["state"] in {"interrupted", "blocked", "review", "exhausted"}:
+            add(item["state"], item["id"], item["revision"], item["title"], 0)
     plans = []
     for row in await room.rows("plan"):
         item = public(row, now)
@@ -168,6 +173,7 @@ async def snapshot(room, *, now=None, signals=()):
         "methods": library,
         "reminders": reminders,
         "files": [files.summary(row) for row in docs],
+        "teams": teams,
         "plans": plans,
     }
 
@@ -181,6 +187,11 @@ async def control(room, request):
     if request.attachments or request.steer_run_id:
         return None
     text = request.input.strip()
+    from .teams import launch_from_chat
+
+    launch = await launch_from_chat(room, request)
+    if launch is not None:
+        return launch
     command = text.casefold().rstrip(".?!")
     if command in {
         "il mio briefing",

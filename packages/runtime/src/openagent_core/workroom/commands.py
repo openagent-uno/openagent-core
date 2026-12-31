@@ -25,6 +25,18 @@ async def execute(room, body):
         and type(args["action"]) is str
     ):
         await methods.decide(room, **args)
+    elif op == "coordinate" and fields == {"goal", "context", "budget"}:
+        from .teams import start
+
+        await start(room, **args)
+    elif (
+        op == "team"
+        and fields == {"key", "revision", "action"}
+        and type(args["action"]) is str
+    ):
+        from .teams import decide
+
+        await decide(room, **args)
     elif op == "plan" and fields == {"key", "revision", "context", "budget"}:
         await plans.create(room, **args)
     elif op == "advance" and fields == {"key", "revision"}:

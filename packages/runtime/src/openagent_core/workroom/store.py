@@ -18,6 +18,7 @@ class Conflict(ValueError):
 LIMITS = {
     "method": (48, 65536),
     "plan": (16, 262144),
+    "team": (12, 262144),
     "file": (16, 524288),
     "reminder": (64, 2048),
     "brief": (1, 32768),

@@ -56,6 +56,7 @@ class AgentExecutor:
         self.command_handler = command_handler
         from .learning.preferences import RecentAnswers
         self._recent_answers = RecentAnswers()
+        self._team_workers = {}
         self.require_final_answer = require_final_answer
 
     async def start(self, runtime: Runtime) -> None:
@@ -101,6 +102,9 @@ class AgentExecutor:
         return result
 
     async def execute(self, request: RunRequest, context: ExecutionContext, runtime: Runtime) -> str:
+        if request.run_id.startswith(("private-team-v1-", "private-member-v1-")):
+            from .workroom.teams import execute
+            return await execute(self, request, context, runtime)
         if self.command_handler is not None:
             handled = await self.command_handler(request, context, runtime)
             if handled is not None:

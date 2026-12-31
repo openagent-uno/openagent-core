@@ -10,7 +10,7 @@ The user can explicitly teach a method with `Learn method Stock check: Count box
 
 A correction keeps the active steps in place until the user approves the draft. Undo swaps the two approved versions. Three negative results in the most recent five pause an unpinned method. A plan exhausting its reserved calls counts as a failure. A successful model review never counts as user approval. The next eligible private turn archives unused active methods after 90 days. Pins and pending edits are protected. Archive and pause are reversible. Dismissing a briefing item suppresses its current signal only.
 
-Deleting a supporting conversation conservatively removes the linked method, including its plans and other revisions. Forgetting all procedures also clears free-form methods. Files and separately created reminders have their own erasure controls. The storage limits are 48 methods, 16 plans, 64 reminders and 16 managed files per partition.
+Deleting a supporting conversation conservatively removes the linked method, including its plans and other revisions. Forgetting all procedures also clears free-form methods. Files and separately created reminders have their own erasure controls. The storage limits are 48 methods, 16 plans, 12 teams, 64 reminders and 16 managed files per partition.
 
 ## Host API
 
@@ -32,6 +32,8 @@ Mutations require the opaque current revision. Creation takes an empty revision 
 | propose, distill | title, revision, steps or example |
 | method | key, revision, action among approve, reject, undo, active, paused, archived, pinned, helpful, failed and forget |
 | plan | key and revision of approved method, context and budget |
+| coordinate | goal, context and integer budget, using the original authenticated private session |
+| team | key, revision and action among pause, resume, accept and forget |
 | advance, finish | plan key and revision, plus accept or forget as the finish action |
 | remind, complete | label, due in UTC seconds and repeat in seconds (0, 86400 or 604800), or key, revision and remove |
 | seen | tokens from the current inbox |
@@ -49,3 +51,19 @@ Two logical model calls per attempted task are reserved before dispatch. The cap
 Run the workroom, personal learning, personal procedure and history reminder suites under tests/public. For the separate native host recovery mechanism use packages/capability-host/tests/test_file_history.py.
 
 Model-assisted drafting accepts a short example with up to 12 sentence-like segments. Use direct step entry for longer procedures. The [local qualification record](qualification/private-workroom.md) describes the coverage and limitations.
+
+## Automatic teams
+
+A direct private chat can launch a team with `Avvia un team (13): Confronta le opzioni` followed by a newline and source data. The English form is `Start a team: Compare the proposals`. A missing budget defaults to 17. Without a separate source, the goal is also the input. The host can issue `coordinate` with an explicit input instead. Keep launch behind a user action. The agent cannot create a team from tool output, a delegated session or a scheduled run.
+
+The server submits one coordinator. It asks the configured model for a dependency graph, validates at least two independent roots, backward edges, distinct instructions, size and budget, then adds a final task for the original goal. Invalid plans use two independent perspectives. Up to eight proposed tasks and the final task are allowed. The scheduler launches up to three ready tasks concurrently. Finishing a review can unlock a dependent while an unrelated task is still running.
+
+A worker and its reviewer each run in a separate native child session under the coordinator. They receive only the relevant instruction, supplied source and required results or feedback. Generation uses no tools. The coordinator and the children must remain authorized. The runtime records lineage and status. Private text stays in the workroom and is sent to the configured model. Hosts must authorize `run.delegate` in addition to the normal plan grants. The reserved run prefixes `private-team-v1-` and `private-member-v1-` are internal. A member must have a matching live registration in the same executor process.
+
+Scalar answers require agreement with an independent recalculation. Other answers require an exact PASS from a reviewer who sees the candidate. A rejection can trigger one specialist retry per task per dispatch. Only checked results flow forward. In review, only the user can accept. Two agents using the same model can share the same mistake.
+
+The minimum budget is seven logical calls and the maximum is 49. Planning reserves one call and each assignment reserves two before spawning. A stopped or interrupted attempt still consumes its reservation. The original private session can pause a team or resume paused, blocked or interrupted work with sufficient remaining budget. The server continues when the view closes. A process loss requires explicit resume after the 150-second lease expires. A new owner and revision fence late results. Forget removes an inactive board. Purging its source session removes the linked board.
+
+## Answer fidelity
+
+The prompt preserves the approved text. A separate final step specifying a single number or uppercase word gets explicit output instructions. For simple missing-field decisions both labels stay visible. A compact private summary of one inline fact falls back to the supplied sentence if its date, quantity or definite subject is lost. For self-contained report requests, label and value pairs remain usable when learning is paused. These heuristics have limited language coverage and cannot verify arbitrary prose. See [team and recall qualification](qualification/private-teams.md).

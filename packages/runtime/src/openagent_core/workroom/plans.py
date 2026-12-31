@@ -14,6 +14,9 @@ from .methods import clean, fingerprint, propose, requires_number
 from .store import Conflict
 
 ROLES = {
+    "questions": 'Split the goal into independent tasks. Output ONLY a JSON array of 2 to 4 short questions, one per source or aspect. Omit the final calculation. Format: ["Question A", "Question B"].',
+    "planner": 'Decompose the goal into two or more different independent analysis tasks. Return ONLY a JSON array with objects {"task": "instruction", "needs": []}. Use zero-based indices of earlier tasks for optional dependencies. No final join, tools or external action. A separate agent will combine all results.',
+    "synthesizer": "Complete the original goal from the supplied data and reviewed results. Resolve discrepancies against the source. Return the final answer only.",
     "recalculate": "Independently solve the task. Reply with one decimal number, no units, labels or formatting.",
     "analyst": "Complete just the assigned analysis. Use only supplied facts. Return a short result, no preamble.",
     "specialist": "Recompute the assigned task from scratch. Address review feedback. Return only the corrected result.",
@@ -60,10 +63,17 @@ def _segments(example):
     return max(2, count)
 
 
-async def infer(room, role, data):
+async def infer(room, role, data, *, authorized_model=None):
     model = await preflight(room)
+    if authorized_model is not None and (
+        model is not authorized_model[0]
+        or (getattr(model, "model", None) or "default") != authorized_model[1]
+    ):
+        raise PermissionError("Changed child model route")
     instruction = ROLES[role]
-    if role == "editor":
+    if role in {"planner", "questions"}:
+        content = json.dumps(data, ensure_ascii=False) + "\n" + instruction
+    elif role == "editor":
         size = _segments(data["example"])
         shape = json.dumps([f"Action {i + 1}" for i in range(size)])
         instruction = instruction.format(shape=shape)

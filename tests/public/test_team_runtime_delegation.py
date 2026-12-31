@@ -68,7 +68,7 @@ class TeamExecutor:
         self.release_children = asyncio.Event()
         self.expected_parallel_children = 0
         self.stream = False
-        self.provider_iteration = False
+        self.provider_model = None
         self.broadcast = False
         self.bind = True
         self.async_mode = True
@@ -197,11 +197,10 @@ class TeamRuntimeDelegation(unittest.IsolatedAsyncioTestCase):
                     with provider_tool_call_scope(call_id):
                         parts.extend([part async for part in function.entrypoint(member_id=member_id, task=task)])
                 return parts
-            if executor.provider_iteration:
+            if executor.provider_model is not None:
                 from openagent_core.mcp._runtime.function import FunctionCall
-                from openagent_core.models.providers.openai.chat import OpenAIChat
 
-                model = OpenAIChat(id="fixture")
+                model = executor.provider_model
                 call = FunctionCall(function=function, call_id="active-delegation",
                                     arguments={"member_id": "specialist", "task": "bounded mission"})
                 messages = []
@@ -222,6 +221,12 @@ class TeamRuntimeDelegation(unittest.IsolatedAsyncioTestCase):
                 return await consume()
         return await consume()
 
+    def use_provider(self):
+        # The deadline measures runtime delegation, excluding the cold provider import.
+        from openagent_core.models.providers.openai.chat import OpenAIChat
+
+        self.executor.provider_model = OpenAIChat(id="fixture")
+
     async def run_parent(self, *, runtime=None, context=None, run_id="parent"):
         runtime, context = runtime or self.runtime, context or self.context
         await runtime.submit(self.request(context, run_id), context)
@@ -231,7 +236,7 @@ class TeamRuntimeDelegation(unittest.IsolatedAsyncioTestCase):
         for stream in (False, True):
             with self.subTest(stream=stream):
                 self.executor.stream = stream
-                self.executor.provider_iteration = True
+                self.use_provider()
                 record = await self.run_parent(run_id="parent-" + str(stream))
                 self.assertEqual(record.status, "success", self.executor.errors)
                 request, child, active_runtime, active_context, active_run = self.executor.children[-1]
@@ -408,7 +413,7 @@ class TeamRuntimeDelegation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([child.status for child in children], ["cancelled"])
 
     async def test_cancelling_streamed_provider_iteration_stops_the_actual_member(self):
-        self.executor.provider_iteration = True
+        self.use_provider()
         self.executor.stream = True
         self.executor.child_mode = "hold"
         await self.runtime.submit(self.request(), self.context)
