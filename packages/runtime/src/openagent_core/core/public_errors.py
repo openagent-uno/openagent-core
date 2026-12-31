@@ -98,6 +98,10 @@ PUBLIC_MESSAGES: dict[str, str] = {
         "destination, so nothing was sent. Select a model on an allowed "
         "destination."
     ),
+    "incomplete_after_tools": (
+        "The model stopped without a final answer. Some actions may already "
+        "have completed. Check their results before continuing."
+    ),
     "outcome_unknown": (
         "The model's server accepted the request but did not finish it, so "
         "the outcome is unknown. Check whether the work was done before "
@@ -130,6 +134,7 @@ NON_RETRYABLE_CODES: frozenset[str] = frozenset({
     "locality_refused",
     # Repeating it could do the same work twice.
     "outcome_unknown",
+    "incomplete_after_tools",
 })
 
 

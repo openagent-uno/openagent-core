@@ -1,7 +1,10 @@
 """Run lifecycle and sync/async execution trait for Team."""
 
 from __future__ import annotations
-from openagent_core.core.public_errors import public_error_data as _public_error_data
+from openagent_core.core.public_errors import (
+    classify_run_error as _classify_run_error,
+    public_error_data as _public_error_data,
+)
 
 from openagent_core.instance_state import InstanceSet
 import asyncio
@@ -1278,7 +1281,7 @@ def _run(
                     pass
                 return run_response
             except Exception as e:
-                if attempt < num_attempts - 1:
+                if attempt < num_attempts - 1 and _classify_run_error(e).retryable:
                     # Calculate delay with exponential backoff if enabled
                     if team.exponential_backoff:
                         delay = team.delay_between_retries * (2**attempt)
@@ -1730,7 +1733,7 @@ def _run_stream(
                 )
                 break
             except Exception as e:
-                if attempt < num_attempts - 1:
+                if attempt < num_attempts - 1 and _classify_run_error(e).retryable:
                     # Calculate delay with exponential backoff if enabled
                     if team.exponential_backoff:
                         delay = team.delay_between_retries * (2**attempt)
@@ -1752,6 +1755,7 @@ def _run_stream(
 
                 _cleanup_and_store(team, run_response=run_response, session=session)
                 yield run_error
+                return
     finally:
         # Cancel background futures on error (wait_for_thread_tasks_stream handles waiting on success)
         for future in (memory_future, learning_future):
@@ -3173,7 +3177,7 @@ async def _arun(
                 return run_response
 
             except Exception as e:
-                if attempt < num_attempts - 1:
+                if attempt < num_attempts - 1 and _classify_run_error(e).retryable:
                     # Calculate delay with exponential backoff if enabled
                     if team.exponential_backoff:
                         delay = team.delay_between_retries * (2**attempt)
@@ -3892,7 +3896,7 @@ async def _arun_stream(
                 break
 
             except Exception as e:
-                if attempt < num_attempts - 1:
+                if attempt < num_attempts - 1 and _classify_run_error(e).retryable:
                     # Calculate delay with exponential backoff if enabled
                     if team.exponential_backoff:
                         delay = team.delay_between_retries * (2**attempt)
@@ -3916,6 +3920,7 @@ async def _arun_stream(
                 await _acleanup_and_store(team, run_response=run_response, session=team_session)
 
                 yield run_error
+                return
 
     finally:
         # Always disconnect connectable tools
@@ -6092,7 +6097,7 @@ def _continue_run(
                 return run_response
 
             except Exception as e:
-                if attempt < num_attempts - 1:
+                if attempt < num_attempts - 1 and _classify_run_error(e).retryable:
                     import time as _time
 
                     if team.exponential_backoff:
@@ -6358,7 +6363,7 @@ def _continue_run_stream(
                 break
 
             except Exception as e:
-                if attempt < num_attempts - 1:
+                if attempt < num_attempts - 1 and _classify_run_error(e).retryable:
                     import time as _time
 
                     if team.exponential_backoff:
@@ -6378,6 +6383,7 @@ def _continue_run_stream(
                 log_error(f"Error in Team continue_run stream: {str(e)}")
                 _cleanup_and_store(team, run_response=run_response, session=session)
                 yield run_error
+                return
     finally:
         _disconnect_connectable_tools(team)
         cleanup_run(run_response.run_id)  # type: ignore
@@ -6810,7 +6816,7 @@ async def _acontinue_run(
 
             except Exception as e:
                 run_response = cast(TeamRunOutput, run_response)
-                if attempt < num_attempts - 1:
+                if attempt < num_attempts - 1 and _classify_run_error(e).retryable:
                     if team.exponential_backoff:
                         delay = team.delay_between_retries * (2**attempt)
                     else:
@@ -7372,7 +7378,7 @@ async def _acontinue_run_stream(
                 if run_response is None:
                     run_response = TeamRunOutput(run_id=run_id)
                 run_response = cast(TeamRunOutput, run_response)
-                if attempt < num_attempts - 1:
+                if attempt < num_attempts - 1 and _classify_run_error(e).retryable:
                     if team.exponential_backoff:
                         delay = team.delay_between_retries * (2**attempt)
                     else:
@@ -7391,6 +7397,7 @@ async def _acontinue_run_stream(
                 if team_session is not None:
                     await _acleanup_and_store(team, run_response=run_response, session=team_session)
                 yield run_error
+                return
 
     finally:
         _disconnect_connectable_tools(team)

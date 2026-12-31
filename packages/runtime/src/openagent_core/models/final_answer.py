@@ -2,6 +2,23 @@
 from typing import Any
 
 
+ANSWER_FROM_RESULTS = (
+    "<system-reminder>\n"
+    "The previous step ended after its tool calls without an answer. This is not a new human message. "
+    "Use the results already in this session and write the final answer to the user's request, in the user's "
+    "language. Do not repeat actions that already ran. Distinguish verified results from unfinished "
+    "work and state what remains. Do not claim completion without evidence.\n"
+    "</system-reminder>"
+)
+
+
+def incomplete_after_tools():
+    from openagent_core.core.public_errors import PUBLIC_MESSAGES, RunTurnError
+
+    code = "incomplete_after_tools"
+    return RunTurnError(PUBLIC_MESSAGES[code], code=code)
+
+
 def is_parent_run_event(event: Any, runtime: Any, session_id: str) -> bool:
     """Only the actual root Agent/Team may attest this stream's answer."""
     identity = getattr(runtime, "id", None)

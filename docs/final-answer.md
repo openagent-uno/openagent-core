@@ -29,6 +29,36 @@ in the attested final answer satisfies the completion check. A file-only reply
 keeps its empty text and the authorized attachment part. Empty replies and
 unselected tool previews alone still fail the check.
 
+## When a tool loop ends without an answer
+
+Progress before the last tool call stays in the transcript. A stream that
+stops there still needs a conclusion. The asynchronous native runner requests
+one tool-free answer using the current turn's messages and results before
+saving the run. This works with local and external history. The reminder is
+temporary. It creates no additional user message, and the original tool calls
+and results keep their run ID. The model should distinguish completed work
+from anything still pending.
+
+A provider that supplies a terminal answer without text deltas can deliver
+that answer directly. Legacy providers can still stream text after the last
+tool without attesting it. Unselected tool previews alone do not suffice.
+If a streaming adapter needs to recover from session history, Core disables
+tools and asks for the conclusion only. It fails closed when external history
+cannot supply the current results. Cancellation takes priority throughout.
+
+An empty, failed or tool-requesting synthesis ends the run with
+`incomplete_after_tools`. Check the recorded results before continuing.
+Automatic retries could repeat a completed action. The strict executor also
+rejects an explicitly empty answer even when the transcript contains progress.
+
+The regression cases in `tests/public/test_long_tool_runs.py` exercise the
+native runner, executor and durable run API with local and external history.
+They script only the provider responses, count tool calls, reopen SQLite
+and check that a failed synthesis publishes no successful completion.
+`test_native_empty_answer.py`, `test_final_answer.py` and
+`test_engine_executor.py` cover retries, cancellation, legacy streams,
+selected files, previews and missing deltas.
+
 ## Reading the final answer directly
 
 `GET /api/v1/runs/{id}/final-answer` requires the same read and replay grants

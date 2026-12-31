@@ -89,6 +89,16 @@ class EngineExecutor(unittest.IsolatedAsyncioTestCase):
             [payload["kind"] for _, kind, payload in self.store.events if kind == "run.stream"],
         )
 
+    async def test_explicit_empty_final_is_not_satisfied_by_progress(self):
+        agent = _Agent([
+            {"kind": "delta", "text": "Checking."},
+            {"kind": "done", "text": "Checking.", "final_answer": {"text": ""}},
+        ])
+        executor = AgentExecutor(agent, require_final_answer=True)
+        with self.assertRaisesRegex(RuntimeError, "did not produce a final answer"):
+            await executor.execute(self.request, self.context, self.runtime)
+        self.assertEqual(["delta"], [p["kind"] for _, kind, p in self.store.events if kind == "run.stream"])
+
     async def test_successful_done_remains_a_success(self):
         executor = AgentExecutor(_Agent([
             {"kind": "delta", "text": "hello"},

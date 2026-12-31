@@ -88,6 +88,19 @@ def _tool_iterator_items(result, call_id):
         yield item
 
 
+def _request_completed(llm_metrics: Optional[MessageMetrics]) -> ModelResponse:
+    return ModelResponse(
+        event=ModelResponseEvent.model_request_completed.value,
+        input_tokens=llm_metrics.input_tokens if llm_metrics else None,
+        output_tokens=llm_metrics.output_tokens if llm_metrics else None,
+        total_tokens=llm_metrics.total_tokens if llm_metrics else None,
+        time_to_first_token=llm_metrics.time_to_first_token if llm_metrics else None,
+        reasoning_tokens=llm_metrics.reasoning_tokens if llm_metrics else None,
+        cache_read_tokens=llm_metrics.cache_read_tokens if llm_metrics else None,
+        cache_write_tokens=llm_metrics.cache_write_tokens if llm_metrics else None,
+    )
+
+
 def _message_separator(previous: str, current: str) -> str:
     """Keep independently authored tool-loop messages readable in the transcript."""
     if previous and current and not previous[-1].isspace() and not current[0].isspace():
@@ -966,6 +979,50 @@ class Model(ABC):
 
         return model_response
 
+    @staticmethod
+    def _missing_tool_reply(message: Message) -> bool:
+        if message.tool_calls or any((message.audio_output, message.image_output,
+                                      message.video_output, message.file_output)):
+            return False
+        return not message.content or (isinstance(message.content, str) and not message.content.strip())
+
+    async def _answer_from_tool_results(
+        self, messages, response_format, run_response, compress_tool_results,
+    ) -> Tuple[Message, ModelResponse]:
+        """Finish inside the original run while its tool results are available.
+
+        Raw provider calls without a run retain their original transcript.
+        Only the provider sees the reminder. Never persist it as a new user
+        turn, enter the function loop again, or replace the run in storage.
+        """
+        from openagent_core.core.metrics import accumulate_model_metrics
+        from openagent_core.models.final_answer import ANSWER_FROM_RESULTS, incomplete_after_tools
+        from openagent_core.tool_scope import capability_scope
+
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError
+        answer = Message(role=self.assistant_message_role)
+        self._ensure_message_metrics_initialized(answer)
+        result = ModelResponse()
+        try:
+            review_run.before_request()
+            with capability_scope(()):
+                await self._aprocess_model_response(
+                    messages=[*messages, Message(role="user", content=ANSWER_FROM_RESULTS)],
+                    assistant_message=answer, model_response=result,
+                    response_format=response_format, tools=[], tool_choice="none",
+                    run_response=run_response, compress_tool_results=compress_tool_results,
+                )
+        except Exception as exc:
+            raise incomplete_after_tools() from exc
+        review_run.observe_response(result.response_usage)
+        if run_response is not None and result.response_usage is not None:
+            accumulate_model_metrics(result, self, self.model_type, run_response.metrics)
+        if answer.tool_calls or result.tool_executions or not (result.content or "").strip():
+            raise incomplete_after_tools()
+        return answer, result
+
     async def aresponse(
         self,
         messages: List[Message],
@@ -1038,6 +1095,13 @@ class Model(ABC):
                     from openagent_core.core.metrics import accumulate_model_metrics
 
                     accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
+
+                if run_response is not None and function_call_count and self._missing_tool_reply(assistant_message):
+                    assistant_message, answer = await self._answer_from_tool_results(
+                        messages, response_format, run_response, _compress_tool_results,
+                    )
+                    previous = model_response.content or ""
+                    model_response.content = previous + _message_separator(previous, answer.content) + answer.content
 
                 # Add assistant message to messages
                 messages.append(assistant_message)
@@ -1586,18 +1650,7 @@ class Model(ABC):
                 messages.append(assistant_message)
                 assistant_message.log(metrics=True)
 
-                # Emit LLM request completed event with metrics
-                llm_metrics = assistant_message.metrics
-                yield ModelResponse(
-                    event=ModelResponseEvent.model_request_completed.value,
-                    input_tokens=llm_metrics.input_tokens if llm_metrics else None,
-                    output_tokens=llm_metrics.output_tokens if llm_metrics else None,
-                    total_tokens=llm_metrics.total_tokens if llm_metrics else None,
-                    time_to_first_token=llm_metrics.time_to_first_token if llm_metrics else None,
-                    reasoning_tokens=llm_metrics.reasoning_tokens if llm_metrics else None,
-                    cache_read_tokens=llm_metrics.cache_read_tokens if llm_metrics else None,
-                    cache_write_tokens=llm_metrics.cache_write_tokens if llm_metrics else None,
-                )
+                yield _request_completed(assistant_message.metrics)
 
                 # Handle tool calls if present
                 if assistant_message.tool_calls is not None:
@@ -1869,22 +1922,22 @@ class Model(ABC):
                 visible_text = stream_data.response_content if stream_model_response else model_response.content
                 if isinstance(visible_text, str) and visible_text:
                     previous_message_end = visible_text[-1]
+                if run_response is not None and function_call_count and self._missing_tool_reply(assistant_message):
+                    yield _request_completed(assistant_message.metrics)
+                    yield ModelResponse(event=ModelResponseEvent.model_request_started.value)
+                    assistant_message, answer = await self._answer_from_tool_results(
+                        messages, response_format, run_response, _compress_tool_results,
+                    )
+                    answer.content = _message_separator(previous_message_end, answer.content) + answer.content
+                    if self.cache_response:
+                        streaming_responses.append(answer)
+                    yield answer
+
                 # Add assistant message to messages
                 messages.append(assistant_message)
                 assistant_message.log(metrics=True)
 
-                # Emit LLM request completed event with metrics
-                llm_metrics = assistant_message.metrics
-                yield ModelResponse(
-                    event=ModelResponseEvent.model_request_completed.value,
-                    input_tokens=llm_metrics.input_tokens if llm_metrics else None,
-                    output_tokens=llm_metrics.output_tokens if llm_metrics else None,
-                    total_tokens=llm_metrics.total_tokens if llm_metrics else None,
-                    time_to_first_token=llm_metrics.time_to_first_token if llm_metrics else None,
-                    reasoning_tokens=llm_metrics.reasoning_tokens if llm_metrics else None,
-                    cache_read_tokens=llm_metrics.cache_read_tokens if llm_metrics else None,
-                    cache_write_tokens=llm_metrics.cache_write_tokens if llm_metrics else None,
-                )
+                yield _request_completed(assistant_message.metrics)
 
                 # Handle tool calls if present
                 if assistant_message.tool_calls is not None:

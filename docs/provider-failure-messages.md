@@ -12,6 +12,7 @@ record stores `error_code` and `error_public` next to `error_type`.
 | `request_too_large` | HTTP 413 or a request-body size limit of the model endpoint | No: shorten the conversation, drop attachments or choose another model |
 | `context_length` | The model's context window is exceeded | No |
 | `rate_limit` | Temporary request-rate limit (HTTP 429) | Yes, after the interval |
+| `incomplete_after_tools` | Tool activity ended without a final answer and a safe synthesis was unavailable or failed | No. Check completed actions before continuing |
 | `computer_unavailable` | The run's task computer could not be reached or started (`computer_tasks.ComputerUnavailable`): its node does not answer, or no placement could start. Not a model provider failure | Yes, once the machine is back; the run failed before any model call |
 
 An exception that carries an allowlisted `public_code` attribute is
@@ -26,5 +27,6 @@ them, including a rate-limit error raised by a retry layer, and by the
 equivalent wording when the status survives only in the text.
 
 `NON_RETRYABLE_CODES`, `is_retryable(code)` and `RunErrorClass.retryable`
-tell a host whether to offer a retry; the messages of non-retryable codes
-say in words that retrying will not help.
+tell a host whether to offer a retry. The agent and team runners also honor
+this classification before starting another run attempt, including when a
+host has configured multiple attempts.

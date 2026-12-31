@@ -420,6 +420,10 @@ class AgentExecutor:
                             policy=policy, verified_views=verified_views,
                             attributions=attributions, structured_result_attributions=structured,
                         )
+                        # An explicitly empty final envelope cannot be filled
+                        # by older progress text from the aggregate transcript.
+                        if self.require_final_answer and final_answer is not None and not final_answer["parts"]:
+                            raise RuntimeError("The agent did not produce a final answer.")
                         event = {**event, "content_format": "openagent.canonical-content/v1", "final_answer": final_answer}
                         # Let journal readers recover the verified suffix without
                         # replaying the done text over the original model deltas.

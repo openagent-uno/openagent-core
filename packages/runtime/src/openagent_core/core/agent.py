@@ -192,14 +192,6 @@ def _format_shell_reminder(events) -> str:
 
 # The model stopped after its tools without writing anything. Their results are
 # in the session, so it only has to be asked for the answer.
-_ANSWER_FROM_RESULTS = (
-    "<system-reminder>\n"
-    "The previous step ended after its tool calls without an answer. This is not a new human message. "
-    "Use the results already in this session and write the final answer to the user's request, in the user's "
-    "language. Do not repeat actions that already ran; if something is still missing, say what.\n"
-    "</system-reminder>"
-)
-
 _AGNO_IMAGE_MIMES = frozenset({
     "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp",
     "image/bmp", "image/tiff", "image/tif", "image/avif", "image/heic", "image/heif",
@@ -2310,12 +2302,15 @@ class Agent:
         current_input = await _with_recall(self, session_id, message, current_input)
         accumulated: list[str] = []
         final_answer: dict[str, str] | None = None
-        tools_ran = False
+        after_tool: list[str] | None = None
 
         async def model_status(status: str) -> None:
-            nonlocal tools_ran
+            nonlocal after_tool, final_answer
             from openagent_core.models._tool_status import is_tool_status
-            tools_ran = tools_ran or is_tool_status(status)
+            if is_tool_status(status):
+                # Reset at every tool, including after earlier narration.
+                after_tool = []
+                final_answer = None
             await _status(status)
 
         async def capture_final(value):
@@ -2448,11 +2443,15 @@ class Agent:
                             accumulated.append(delta)
                             public = goal_stream.feed(delta) if goal_stream else delta
                             if public:
+                                if after_tool is not None:
+                                    after_tool.append(public)
                                 yield {"kind": "delta", "text": public}
                     if goal_stream:
                         raw_reply = "".join(accumulated[iter_mark:])
                         tail = goal_stream.finish(raw_reply)
                         if tail:
+                            if after_tool is not None:
+                                after_tool.append(tail)
                             yield {"kind": "delta", "text": tail}
                         if raw_reply:
                             accumulated[iter_mark:] = [_session_goal.visible_reply(raw_reply)]
@@ -2510,13 +2509,21 @@ class Agent:
                 )
                 current_input = _format_shell_reminder(events)
 
-            # Empty-stream safety net: some providers emit zero deltas
-            # for tool-only turns, empty completions, or non-streamable
-            # backends. Without this
-            # fallback voice mode (and the soon-to-be-streaming web
-            # chat) would surface a confusing "(no output)" message
-            # while ``Agent.run()`` worked fine for the same prompt.
-            if not accumulated:
+            # Earlier narration and tool previews remain in the transcript.
+            # Only a later reply or a provider attestation can close the turn.
+            tools_ran = after_tool is not None
+            needs_reply = not accumulated
+            attested = final_answer["text"] if final_answer else ""
+            if after_tool is not None:
+                from openagent_core.stream.content_parts import parse_response_content
+                tail = "".join(after_tool)
+                needs_reply = not tail.strip()
+                if not needs_reply and not attested.strip() and tail.lstrip().startswith("["):
+                    parsed = parse_response_content(tail, allow_inline_ui=True, allow_blocks=True)
+                    needs_reply = bool(parsed.attachments) and not any(
+                        part["kind"] != "attachment" for part in parsed.parts
+                    )
+            if needs_reply:
                 # A pending cancellation here is ALWAYS a barge-in. The
                 # only code that calls ``cancel()`` on this turn's task is
                 # ``StreamSession._cancel_active_turn`` (a user interrupt /
@@ -2550,15 +2557,19 @@ class Agent:
                     )
                     raise asyncio.CancelledError()
 
-                # Genuine empty stream (tool-only / empty completion, no
-                # cancel pending): fall back to a one-shot ``generate()`` so
-                # the caller doesn't surface a confusing "(no output)". Once a
-                # tool ran, the original message must not be sent again: the
-                # model would repeat actions that already took effect.
+            reply = attested if needs_reply and attested.strip() else ""
+            if needs_reply and not reply:
+                from openagent_core.models.final_answer import ANSWER_FROM_RESULTS, incomplete_after_tools
+                from openagent_core.provider_history import external_history_active
+
+                # External history contains earlier turns only. A second run
+                # cannot safely infer what the tools did in this turn.
+                if tools_ran and external_history_active():
+                    raise incomplete_after_tools()
                 elog(
                     "agent.run_stream.fallback_to_generate",
                     session_id=session_id,
-                    reason="no_deltas_yielded",
+                    reason="missing_tool_reply" if tools_ran else "no_deltas_yielded",
                     tools_ran=tools_ran,
                 )
                 try:
@@ -2583,7 +2594,7 @@ class Agent:
                     with capability_scope(() if tools_ran else None):
                         fallback_task = asyncio.create_task(
                             active_model.generate(
-                                [{"role": "user", "content": _ANSWER_FROM_RESULTS if tools_ran else message}],
+                                [{"role": "user", "content": ANSWER_FROM_RESULTS if tools_ran else message}],
                                 **generate_kwargs,
                             ),
                             name=f"generate-fallback:{session_id or 'default'}",
@@ -2603,13 +2614,14 @@ class Agent:
                     )
                     await capture_final(getattr(fallback_response, "final_answer", None))
                     fallback_text = (fallback_response.content or "").strip()
-                    if fallback_text:
-                        accumulated.append(fallback_text)
-                        # Yield as a final delta so SentenceChunker /
-                        # TTS / streaming clients see it the same way
-                        # they would a normal delta.
-                        yield {"kind": "delta", "text": fallback_text}
-                except Exception as e:  # noqa: BLE001 — surface in log, return empty
+                    if not fallback_text and final_answer:
+                        fallback_text = final_answer["text"].strip()
+                    if tools_ran and (not fallback_text
+                                      or getattr(fallback_response, "stop_reason", None) in ("empty", "error")
+                                      or getattr(fallback_response, "tool_calls", None)
+                                      or getattr(fallback_response, "tool_names_called", None)):
+                        raise ValueError("No tool-free answer was returned")
+                except Exception as e:
                     fallback_response = None
                     elog(
                         "agent.run_stream.generate_fallback_failed",
@@ -2618,6 +2630,15 @@ class Agent:
                         error_type=type(e).__name__,
                         error=str(e) or repr(e),
                     )
+                    if tools_ran:
+                        raise incomplete_after_tools() from e
+                else:
+                    reply = fallback_text
+            if reply:
+                if accumulated and not accumulated[-1][-1:].isspace() and not reply[0].isspace():
+                    reply = "\n\n" + reply
+                accumulated.append(reply)
+                yield {"kind": "delta", "text": reply}
         finally:
             output_delivery.close_scope(delivery_scope, delivery_token)
             self._release_model_slot(active_model)

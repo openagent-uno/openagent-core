@@ -356,6 +356,28 @@ class AgentBoundary(unittest.IsolatedAsyncioTestCase):
             if self.mode=="empty":return
             yield "Checking."
             await asyncio.sleep(0)
+            if self.mode.startswith("progress-"):
+                await on_status('{"tool_name":"read","tool_call_id":"1","result":"ok"}')
+                yield " Next."
+                await on_status('{"tool_name":"write","tool_call_id":"2","result":"ok"}')
+                await on_status("Thinking...")
+                if self.mode == "progress-answer":
+                    await on_final_answer({"text": "Finished."})
+                elif self.mode == "progress-legacy":
+                    yield "Finished."
+                elif self.mode == "progress-preview":
+                    yield "[IMAGE:library:asset-17]"
+                elif self.mode == "progress-file":
+                    yield "[FILE:library:asset-17]"
+                    await on_final_answer({"text": "[FILE:library:asset-17]"})
+                elif self.mode == "progress-space":
+                    yield " "
+                    await on_final_answer({"text": ""})
+                elif self.mode == "progress-cancel":
+                    raise asyncio.CancelledError
+                else:
+                    await on_final_answer(None)
+                return
             if self.mode=="cancel":raise asyncio.CancelledError()
             if on_final_answer is not None:await on_final_answer({"text":session_id})
             await asyncio.sleep(0)
@@ -365,6 +387,14 @@ class AgentBoundary(unittest.IsolatedAsyncioTestCase):
             from openagent_core.tool_scope import current_capability_sources
             self.sources = current_capability_sources()
             self.generate_calls+=1;self.generated=args[0]
+            if self.mode == "progress-error":
+                raise TimeoutError("PRIVATE provider details")
+            if self.mode == "progress-failed":
+                return ModelResponse(content="PRIVATE provider details", stop_reason="error")
+            if self.mode == "progress-calls":
+                return ModelResponse(content="Checking", tool_names_called=["write"])
+            if self.mode == "progress-interrupt":
+                raise asyncio.CancelledError
             return ModelResponse(content="fallback",final_answer={"text":"fallback"})
 
     async def make_agent(self, mode="stream"):
@@ -405,6 +435,58 @@ class AgentBoundary(unittest.IsolatedAsyncioTestCase):
         asked=agent.model.generated[0]["content"]
         self.assertNotIn("send it to everyone",asked)
         self.assertIn("Do not repeat actions",asked)
+
+    async def test_only_a_reply_after_the_last_tool_finishes_the_turn(self):
+        for mode in ("missing", "space", "preview"):
+            with self.subTest(mode=mode):
+                agent = await self.make_agent("progress-" + mode)
+                events = [e async for e in agent.run_stream("question", session_id="s")]
+                self.assertEqual(agent.model.generate_calls, 1)
+                self.assertEqual(agent.model.sources, frozenset())
+                self.assertNotIn("question", agent.model.generated[0]["content"])
+                self.assertEqual(events[-1]["final_answer"], {"text": "fallback"})
+                text = "".join(e["text"] for e in events if e["kind"] == "delta")
+                self.assertEqual(events[-1]["text"], text)
+                self.assertTrue(text.startswith("Checking. Next."))
+                self.assertTrue(text.endswith("fallback"))
+
+    async def test_attestation_legacy_reply_and_selected_file_do_not_regenerate(self):
+        for mode, expected in (("answer", "Finished."), ("legacy", "Finished."),
+                               ("file", "[FILE:library:asset-17]")):
+            with self.subTest(mode=mode):
+                agent = await self.make_agent("progress-" + mode)
+                events = [e async for e in agent.run_stream("question", session_id="s")]
+                self.assertEqual(agent.model.generate_calls, 0)
+                self.assertEqual(events[-1]["text"].count(expected), 1)
+                self.assertEqual(events[-1]["final_answer"], None if mode == "legacy" else {"text": expected})
+
+    async def test_failed_synthesis_is_an_explicit_non_replayable_failure(self):
+        from openagent_core.core.public_errors import is_retryable
+        for mode in ("error", "failed", "calls"):
+            with self.subTest(mode=mode):
+                agent = await self.make_agent("progress-" + mode)
+                events = [e async for e in agent.run_stream("question", session_id="s")]
+                self.assertEqual(agent.model.generate_calls, 1)
+                self.assertTrue(events[-1]["errored"])
+                self.assertEqual(events[-1]["error_code"], "incomplete_after_tools")
+                self.assertFalse(is_retryable(events[-1]["error_code"]))
+                self.assertNotIn("PRIVATE", str(events))
+
+    async def test_cancel_after_tools_or_during_synthesis_always_wins(self):
+        for mode, attempts in (("cancel", 0), ("interrupt", 1)):
+            agent = await self.make_agent("progress-" + mode)
+            with self.assertRaises(asyncio.CancelledError):
+                async for event in agent.run_stream("question", session_id="s"):
+                    self.assertNotEqual(event["kind"], "done")
+            self.assertEqual(agent.model.generate_calls, attempts)
+
+    async def test_external_history_without_current_results_cannot_guess_the_answer(self):
+        from unittest.mock import patch
+        agent = await self.make_agent("progress-missing")
+        with patch("openagent_core.provider_history.external_history_active", return_value=True):
+            events = [e async for e in agent.run_stream("question", session_id="s")]
+        self.assertEqual(agent.model.generate_calls, 0)
+        self.assertEqual(events[-1]["error_code"], "incomplete_after_tools")
 
     async def test_cancel_has_no_done_and_never_falls_back(self):
         agent=await self.make_agent("cancel");events=[]

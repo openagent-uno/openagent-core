@@ -2174,8 +2174,8 @@ class NativeProvider(ProviderResources, BaseModel):
 
         # The runtime occasionally returns a response whose ``.content`` is None or
         # empty string. Two cases to distinguish:
-        #   1. A *legitimate* tool-only turn — no error logs captured. Fall
-        #      back to the placeholder so bridges don't ship zero bytes.
+        #   1. A tool-only turn. Preserve the empty result so callers can
+        #      distinguish it from an actual reply.
         #   2. A *swallowed provider failure* — the runtime logged ERRORs but
         #      did not re-raise (this is the OpenAI 403 / rate-limit case the
         #      user reported). Raise a clean exception with the captured
@@ -2202,12 +2202,14 @@ class NativeProvider(ProviderResources, BaseModel):
                 response_type=type(response).__name__,
                 response=repr(response)[:200],
             )
-            content = "(Done — no final message was returned.)"
+            content = ""
 
         # MCP results stay typed through the runtime (Image/Audio/Video/File).
         # Convert them only at OpenAgent's final response boundary; the stream
         # parser turns these internal carriers into CAS-backed AttachmentRefs.
         final_answer = completed_final_answer(response)
+        if not content and final_answer:
+            content = final_answer["text"]
         output_markers = await _published_media_markers(response,final_answer=final_answer)
         if output_markers:
             base_content = content.rstrip() if isinstance(content, str) else str(content)
@@ -2250,7 +2252,9 @@ class NativeProvider(ProviderResources, BaseModel):
         # prefix) was over-billed ~10x before.
         cache_read_tokens = self._extract_metric(
             metrics_dict, "cache_read_tokens", "cached_tokens", "cache_read")
-        stop_reason = metrics_dict.get("stop_reason")
+        # Keep an empty completion distinguishable from a model answer.
+        # A display placeholder must never satisfy answer recovery.
+        stop_reason = metrics_dict.get("stop_reason") if content else "empty"
 
         # Compute cost from OpenAgent's catalog and mirror it back into the runtime's
         # metrics so SessionMetrics.cost aggregation works for free.
@@ -2501,7 +2505,9 @@ class NativeProvider(ProviderResources, BaseModel):
             if terminal_error is not None:
                 raise terminal_error
             elog("runtime.stream.done", model=self.model, chars=emitted)
-            if emitted == 0 and not tools_started:
+            if emitted == 0 and final_answer and final_answer.get("text", "").strip():
+                yield final_answer["text"]
+            elif emitted == 0 and not tools_started:
                 elog("runtime.stream.empty_fallback",
                     model=self.model,
                     session_id=sid,
@@ -2515,9 +2521,6 @@ class NativeProvider(ProviderResources, BaseModel):
                     session_id=session_id,
                     files=files, images=images, audio=audio, videos=videos,
                 )
-                final_answer = getattr(response, "final_answer", None)
-                if response.content:
-                    yield response.content
         except Exception as e:
             if terminal_error is not None:
                 raise terminal_error
@@ -2540,6 +2543,7 @@ class NativeProvider(ProviderResources, BaseModel):
                     error_type=type(e).__name__,
                     error=raw_error,
                 )
+            generate_started = True
             response = await self.generate(
                 messages,
                 system=system,
@@ -2547,9 +2551,15 @@ class NativeProvider(ProviderResources, BaseModel):
                 on_status=on_status,
                 session_id=session_id,
             )
+        if generate_started:
             final_answer = getattr(response, "final_answer", None)
-            if response.content:
-                yield response.content
+            if not (response.content or "").strip():
+                # Do not let the outer stream replay the original request.
+                if response.tool_names_called:
+                    from openagent_core.models.final_answer import incomplete_after_tools
+                    raise incomplete_after_tools()
+                raise NativeProviderError("The model returned an empty answer.")
+            yield response.content
         # Callback failures must not trigger another provider call. Cancellation
         # and failed fallback never reach this successful completion boundary.
         if on_final_answer is not None:
