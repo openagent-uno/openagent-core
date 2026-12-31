@@ -31,6 +31,10 @@ _repeatable_read_probe = ContextVar("openagent_repeatable_read_probe", default=F
 _procedure_reads = ContextVar("openagent_procedure_reads", default=None)
 
 
+def procedure_read_only() -> bool:
+    return _procedure_reads.get() is not None
+
+
 @contextmanager
 def procedure_reads(pairs):
     """During conditional work, only explicitly attested read tools can run."""

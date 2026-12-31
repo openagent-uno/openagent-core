@@ -1109,3 +1109,55 @@ async def test_explicit_edits_can_be_acknowledged_without_inference_or_execution
             ).startswith("Procedure saved.")
     await chat.turn("now", "Prepare a report: collect data, verify the sources, then make a table.")
     assert "now" in chat.model.seen
+
+
+@pytest.mark.asyncio
+async def test_custom_workroom_chat(chat, memory):
+    from openagent_core.workroom import Workroom, methods
+
+    chat.agent.extensions = replace(chat.agent.extensions, personal_workroom=True)
+    room = Workroom(chat.agent, chat.runtime, direct())
+    steps = "Conta i pezzi; Controlla la tara; Scrivi il saldo"
+    reply = await chat.turn("origin", "Impara procedura chiusura cassa: " + steps)
+    assert "Bozza" in reply
+    row, = await room.rows("method")
+    assert row["draft"] == steps.split("; ")
+    assert not row["active"]
+    query = "Usa chiusura cassa: Entrate 30, uscite 20."
+    assert "Controlla la tara" not in await chat.turn("draft", query)
+    await methods.decide(room, row["id"], row["revision"], "approve")
+    assert "Controlla la tara" in await chat.turn("recall", query)
+    assert "Controlla la tara" not in await chat.turn("other", query, "other")
+    await memory.purge_session("origin")
+    assert not await room.rows("method")
+    for sid in ("a", "b"):
+        await chat.turn(sid, "Per la chiusura cassa: " + steps)
+    row, = await room.rows("method")
+    assert len(row["examples"]) == 2
+    assert row["state"] == "draft"
+    await memory.purge_session("a")
+    assert not await room.rows("method")
+
+
+@pytest.mark.asyncio
+async def test_custom_change_only_briefing(chat, memory):
+    from openagent_core.workroom import Workroom, briefing
+
+    chat.agent.extensions = replace(chat.agent.extensions, personal_workroom=True)
+    room = Workroom(chat.agent, chat.runtime, direct())
+    assert "Nessuna novità" in await chat.turn("short", "Il mio briefing")
+    assert "Promemoria salvato" in await chat.turn("reminder", "Ricordami tra 10 minuti: conta i pacchi")
+    reminder, = await room.rows("reminder")
+    assert reminder["label"] == "conta i pacchi"
+    assert not (await briefing.snapshot(room))["inbox"]
+    await memory.purge_session("reminder")
+    assert not await room.rows("reminder")
+    await chat.turn("morning", "Quando prepari la chiusura cassa, prima conta le scatole, poi confronta i pesi")
+    row, = await room.rows("method")
+    assert row["title"] == "chiusura cassa"
+    assert row["draft"] == ["conta le scatole", "confronta i pesi"]
+    assert "Metodi · 1" in await chat.turn("second", "Mostra il mio briefing")
+    assert "Nothing pending" in await chat.turn("third", "My briefing", user="other")
+    await chat.turn("reject", "Disattiva l'apprendimento")
+    assert "sospeso" in await chat.turn("paused", "Impara metodo carico: misura i colli; verifica i pesi")
+    assert len(await room.rows("method")) == 1

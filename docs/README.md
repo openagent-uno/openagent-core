@@ -127,6 +127,8 @@ with authenticated read-only discovery and unchanged original execution bounds.
 
 ## Architecture and use
 
+- [Private methods, reminders, analysis plans and file history](private-workroom.md)
+
 - [Private procedures learned from instructions and verified demonstrations](personal-procedures.md)
 - [Contextual procedures, review, evidence and maintenance](procedure-lifecycle.md)
 - [Personal learning and preference controls](personal-learning.md)

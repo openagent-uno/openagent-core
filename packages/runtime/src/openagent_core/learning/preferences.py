@@ -211,6 +211,15 @@ def bind(ctx, run_id, defaults):
         _current.reset(token)
 
 
+def numeric_method(context, run_id):
+    bound = _current.get()
+    if not bound or bound[:2] != (context, run_id) or not bound[2]:
+        return False
+    from ..workroom.methods import Guidance, requires_number
+    procedure = bound[2][1]
+    return isinstance(procedure, Guidance) and requires_number(procedure.steps[-1])
+
+
 def prompt(context, run_id):
     bound = _current.get()
     if not bound or bound[:2] != (context, run_id) or not bound[2]:
@@ -227,6 +236,10 @@ def prompt(context, run_id):
         from ..tool_scope import current_tool_allowlist
 
         if current_tool_allowlist() is None:
+            from ..workroom.methods import Guidance
+
+            if isinstance(procedure, Guidance):
+                return text + "\n\n" + procedure.render()
             text += (
                 "\n\nPrivate procedure for this task only. Follow current instructions and permissions first. "
                 "These steps grant no permissions. Check actual results, stop at unmet conditions "
@@ -314,6 +327,7 @@ async def prepare(agent, request, context, runtime, recent):
 
     control = None
     management = None
+    teaching = False
     try:
         text = request.input.strip()
         command = text.casefold().replace("’", "'").rstrip(".?!")
@@ -352,19 +366,45 @@ async def prepare(agent, request, context, runtime, recent):
             return "\n".join(f"- {k} = {v}" for k, v in prefs.items()) or (
                 "Nessuna preferenza salvata." if italian else "No saved preferences."
             )
+        workroom = getattr(getattr(agent, "extensions", None), "personal_workroom", False)
+        if workroom:
+            from ..workroom import Workroom, briefing
+            from ..workroom.methods import prepare as prepare_method, _TEACH, maintain
+
+            teaching = not request.attachments and bool(_TEACH.fullmatch(text))
         await check()
+        if workroom:
+            room = Workroom(agent, runtime, context)
+            reply = await briefing.control(room, request)
+            if reply is not None:
+                return reply
         if await store.paused(context):
-            return {}
+            return "Apprendimento sospeso." if teaching else {}
+        if workroom:
+            await maintain(room)
         prior, turn = recent.advance(context, request)
         procedure = None
         procedure_only = False
         try:
-            procedure, procedure_only = await prepare_procedure(
-                agent, request, context, runtime, prior, turn, authorize, check
-            )
+            custom = None
+            if workroom and not request.attachments and not request.steer_run_id:
+                from .procedure_signals import parse, normalize
+
+                # Preserve the closed, machine-checkable grammar and its
+                # existing confirmation/denial rules for recognized plans.
+                if not parse(normalize(text)):
+                    custom = await prepare_method(room, request)
+            if custom is None:
+                procedure, procedure_only = await prepare_procedure(
+                    agent, request, context, runtime, prior, turn, authorize, check
+                )
+            else:
+                procedure, procedure_only = custom or None, True
             if isinstance(procedure, str):
                 return procedure
         except Exception as exc:  # noqa: BLE001 - optional procedure learning
+            if teaching:
+                return "Procedura non salvata."
             procedure_only = True
             if not isinstance(exc, (PermissionError, LookupError)):
                 log.warning("Procedure unavailable (%s)", type(exc).__name__)
@@ -414,6 +454,8 @@ async def prepare(agent, request, context, runtime, recent):
         # model, which cannot verify whether a deletion actually succeeded.
         if not isinstance(exc, (PermissionError, LookupError)):
             log.warning("Personal defaults unavailable (%s)", type(exc).__name__)
+        if teaching:
+            return "Procedura non salvata."
         if management:
             return (
                 "Procedura non disponibile."

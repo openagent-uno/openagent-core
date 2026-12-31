@@ -226,6 +226,28 @@ CREATE TABLE IF NOT EXISTS learned_defaults (
  PRIMARY KEY(scope,slot,active));
 CREATE TABLE IF NOT EXISTS personal_learning_pauses (scope TEXT PRIMARY KEY);
 
+-- Opt-in private work. Separate from typed preferences and chat history.
+CREATE TABLE IF NOT EXISTS personal_work (
+ scope TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+ revision TEXT NOT NULL, updated INTEGER NOT NULL, payload TEXT NOT NULL,
+ PRIMARY KEY(scope, kind, id));
+CREATE TABLE IF NOT EXISTS personal_work_sources (
+ session_id TEXT NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL, record_id TEXT NOT NULL,
+ PRIMARY KEY(session_id,scope,kind,record_id));
+CREATE TRIGGER IF NOT EXISTS purge_work_source AFTER DELETE ON personal_work_sources
+BEGIN
+    DELETE FROM personal_work WHERE scope=OLD.scope AND kind=OLD.kind AND id=OLD.record_id;
+END;
+CREATE TRIGGER IF NOT EXISTS purge_work_links AFTER DELETE ON personal_work
+BEGIN
+    DELETE FROM personal_work_sources WHERE scope=OLD.scope AND kind=OLD.kind AND record_id=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS purge_work_method AFTER DELETE ON personal_work WHEN OLD.kind='method'
+BEGIN
+    DELETE FROM personal_work WHERE scope=OLD.scope AND kind='plan' AND json_extract(payload,'$.method')=OLD.id;
+END;
+
+
 -- Only closed checklist keys. Keep source links for both confirmations and
 -- for edits derived from an earlier conversation. No transcript or tool data.
 CREATE TABLE IF NOT EXISTS personal_procedures (
@@ -7301,6 +7323,7 @@ class MemoryDB:
         "vault_save_reminders",
         "learned_defaults",
         "personal_procedure_sources",
+        "personal_work_sources",
         "personal_procedure_results",
         "session_goals",
     )

@@ -38,3 +38,5 @@ class EngineExtensions:
     task_deliveries: Mapping[str, tuple[DeliveryRoute, ...]] | None = None
     # For explicit teaching and corrections, acknowledge the stored plan without executing it.
     acknowledge_procedure_edits: bool = False
+    # Requires an authorized personal storage surface and private users.
+    personal_workroom: bool = False

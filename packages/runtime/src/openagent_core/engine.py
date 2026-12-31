@@ -164,8 +164,13 @@ class AgentExecutor:
             await check_current_publication()
             await require_authorized(runtime.services.authorizer, context, "run.publish",
                 ResourceRef("session",context.tenant_id,context.session_id),audience=context.audience)
+        project = None
+        if getattr(getattr(self.agent, "extensions", None), "personal_workroom", False):
+            from .workroom.delivery import projection
+            project = projection(self.agent, context, request)
+
         def final_only() -> bool:
-            return is_document_dream(context) and has_current_publication_guard()
+            return project is not None or (is_document_dream(context) and has_current_publication_guard())
         async def status(text: str) -> None:
             if final_only():
                 return
@@ -200,7 +205,7 @@ class AgentExecutor:
                         event.pop(RESULT_ATTRIBUTIONS_FIELD)
                     kind = event.get("kind")
                     if final_only() and kind not in {"done", "error"}:
-                        # Background proposals publish one authorized conclusion.
+                        # Publish only the authorized, checked conclusion.
                         # Keep the normal fallback for models that only emit deltas.
                         if kind == "delta":
                             chunks.append(event.get("text") or "")
@@ -219,6 +224,9 @@ class AgentExecutor:
                     elif kind == "done":
                         credit_text = None
                         final_text = event.get("text") or ""
+                        if project is not None:
+                            final_text = project(final_text or "".join(chunks))
+                            event = {"kind": "done", "text": final_text, "final_answer": {"text": final_text}}
                         attachment_bindings = []
                         from .stream.content_parts import parse_response_content
                         from .responses import ResponsePolicy
@@ -422,6 +430,9 @@ class AgentExecutor:
                         raise RunTurnError(failure.public_message, code=failure.code)
                     await runtime.services.store.append_event(request.run_id,"run.stream",event)
         result = final_text if final_text is not None else "".join(chunks)
+        if project is not None and final_text is None:
+            await can_publish()
+            result = project(result)
         if final_text is None and (self.require_final_answer or is_document_dream(context)):
             from .stream.content_parts import parse_response_content
             result = parse_response_content(result, allow_inline_ui=False).text

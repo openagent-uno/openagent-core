@@ -53,6 +53,10 @@ _READ_STEPS = frozenset(
 def permitted_reads(agent, defaults):
     # A conditional draft never needs a sending tool. Other plans (e.g.
     # fixing and testing code) retain the host's normal tool permissions.
+    if defaults and defaults[1]:
+        from ..workroom.methods import Guidance
+        if isinstance(defaults[1], Guidance):
+            return set()  # Free-form text is analysis-only, including inherited tools.
     if (
         defaults
         and defaults[1]

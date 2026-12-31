@@ -359,6 +359,8 @@ class ProcedureStore:
             raise ValueError("Unknown task")
         scope = procedure_scope(ctx)
         async with self.db._isolated_write(lock_wait_ms=500) as conn:
+            if task is None:
+                await conn.execute("DELETE FROM personal_work WHERE scope=? AND kind='method'", (scope,))
             if expected is not None:
                 active = (await _load(conn, scope, task)).get(task)
                 if not active or active.revision != expected:

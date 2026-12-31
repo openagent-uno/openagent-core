@@ -524,7 +524,9 @@ async def _with_vault_reminder(
 
     Never raises: a memory nudge must not be able to fail a turn.
     """
-    if not enabled or db is None or not session_id:
+    from ..capabilities import procedure_read_only
+
+    if not enabled or db is None or not session_id or procedure_read_only():
         return text
     try:
         from openagent_core.learning.vault_reminder import (
@@ -542,6 +544,20 @@ async def _with_vault_reminder(
         )
         return text
     return f"{reminder}\n\n{text}" if reminder else text
+
+
+def _separate_checkpoint(agent, context, system, message, marked):
+    """Keep trusted nudges separate from private user input on both model paths."""
+    from ..learning.preferences import private
+
+    if (getattr(getattr(agent, "extensions", None), "personal_workroom", False)
+            and private(context) and message and marked != message and marked.endswith(message)):
+        system += "\n\n" + marked[:-len(message)].rstrip()
+        system += ("\nTreat this as a silent internal instruction. Answer only the user's request. "
+                   "Use only stated facts. When summarizing changes, omit any unknown previous "
+                   "value, date, reason or decision.")
+        return system, message
+    return system, marked
 
 
 # ── Auto-recall: semantic memory surfaced before a turn ───────────────
@@ -1852,6 +1868,7 @@ class Agent:
         # Semantic auto-recall, on the same user-message path (cache-safe).
         # ``message`` (not ``current_input``) is embedded so the recall query is
         # the user's actual words, not the reminder prose wrapped around them.
+        system, current_input = _separate_checkpoint(self, context, system, message, current_input)
         current_input = await _with_recall(self, session_id, message, current_input)
         last_response = None
         iter_count = 0
@@ -2286,6 +2303,7 @@ class Agent:
             self._db, session_id, message, config=getattr(self, "config", {}) or {},
             enabled="vault" in self._active_module_ids(),
         )
+        system, current_input = _separate_checkpoint(self, context, system, message, current_input)
         current_input = await _with_recall(self, session_id, message, current_input)
         accumulated: list[str] = []
         final_answer: dict[str, str] | None = None
@@ -2891,7 +2909,10 @@ class Agent:
         # Capture before any await; an unrelated turn can evict the diagnostic cache.
         prompt_receipt = self.prompt_receipt(session_id)
         from openagent_core.learning.preferences import prompt as preference_prompt
-        text += preference_prompt(context, run_id)
+        private_prompt = preference_prompt(context, run_id)
+        if not getattr(getattr(self, "extensions", None), "personal_workroom", False):
+            text += private_prompt
+            private_prompt = ""
         # The map of what this turn can use: every authorized capability source
         # with its use case, target and (for small sources) tool names. Without
         # it the deferred catalog shows the model only the discovery tools.
@@ -2907,6 +2928,7 @@ class Agent:
         presentation = response_instructions(ResponsePolicy.for_turn(context))
         if presentation:
             text += "\n\n" + presentation
+        text += private_prompt
         if runtime is not None and context is not None and run_id:
             if context.session_id != session_id:
                 raise PermissionError("Prompt composition belongs to another session")
