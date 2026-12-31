@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.13](releases/v1.2.13.md) adds evidence checks and independent answers across private documents.
+
 [Core 1.2.12](releases/v1.2.12.md) adds private workspaces and automatic team routing.
 
 [Core 1.2.11](releases/v1.2.11.md) adds contextual learning, review and delivery controls.
