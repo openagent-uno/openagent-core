@@ -1,0 +1,134 @@
+[
+  [
+    "station",
+    "Compare trains.md and changes.md. Which station should the group use for the final connection? Return only the name.",
+    {
+      "trains.md": "The welcome train terminates at Northgate. The final connection used to leave from Orchard. Train number 515 is the group's final connection.",
+      "changes.md": "Services 413 and 515 have been moved. The former now departs from Milton and the latter from Elmside. Other services are unchanged."
+    },
+    "Elmside"
+  ],
+  [
+    "amendment",
+    "Confronta delibera.md e rettifica.md. Quale città ospiterà la riunione del pomeriggio? Restituisci solo la città.",
+    {
+      "delibera.md": "La riunione mattutina si tiene a Trento. Per il pomeriggio il consiglio ha scelto Bolzano. La cena sarà a Merano.",
+      "rettifica.md": "La sala di Bolzano è inagibile. Solo la riunione pomeridiana si sposta a Bressanone. Restano valide le altre prenotazioni."
+    },
+    "Bressanone"
+  ],
+  [
+    "borrower",
+    "Compare lending.md, staff.md and rooms.md. Where does the current borrower of the camera work? Return only the city.",
+    {
+      "lending.md": "Remy returned the camera. Dana borrowed it next. Ollie has the microphone.",
+      "staff.md": "Remy works for Graphics. Dana is on the Audio team. Ollie recently moved from Audio to Design.",
+      "rooms.md": "Graphics operates in Bergen. Design is in Nice and Audio is in Bath."
+    },
+    "Bath"
+  ],
+  [
+    "substitute",
+    "Compare rota.md and handover.md. Who is staffing the east desk this evening? Return only the name.",
+    {
+      "rota.md": "Evening duties. East desk is normally covered by Hal and west by Ruby. Pia handles calls.",
+      "handover.md": "Lea offered to replace Ruby this afternoon. For this evening Hal swapped desks with Ruby. Pia is still handling calls."
+    },
+    "Ruby"
+  ],
+  [
+    "consent",
+    "Compare brief.md and replies.md. Which artist authorized a public display of the photograph? Return only the name.",
+    {
+      "brief.md": "A photograph may appear in the lobby only if its artist expressly consents to public display. Consent for internal archives is distinct.",
+      "replies.md": "Kim agreed to archival use only. Sol is happy for the photograph to appear in the lobby. Pat requested more time."
+    },
+    "Sol"
+  ],
+  [
+    "override",
+    "Compare manual.md, register.md and scan.md. Which badge may be used for entry? Return only the code.",
+    {
+      "manual.md": "Entry requires a current badge. A current badge flagged lost is invalid until a supervisor clears the flag.",
+      "register.md": "T9 and R4 are current. S3 expired last week.",
+      "scan.md": "A lost report is still open on R4. The supervisor cleared the report on T9. S3 was never lost."
+    },
+    "T9"
+  ],
+  [
+    "authority",
+    "Confronta regole.md, chat.md e esito.md. Quale fornitore ha ricevuto la conferma definitiva? Return only the name or UNKNOWN if unconfirmed.",
+    {
+      "regole.md": "Soltanto la firma della direttrice rende definitiva la scelta. Una raccomandazione del tecnico è consultiva.",
+      "chat.md": "Il tecnico ha comunicato a tutti che la scelta è caduta su Tiglio. Un altro candidato era Acero.",
+      "esito.md": "La direttrice ha rinviato la firma per entrambi i candidati alla prossima seduta."
+    },
+    "UNKNOWN"
+  ],
+  [
+    "qualifier",
+    "Compare order.md and menu.md. Which dish fits the request? Return only the name.",
+    {
+      "order.md": "A guest wants a hot dish with neither rice nor beans. Herbs are fine.",
+      "menu.md": "Brook is hot rice with herbs. Grove is hot potatoes and herbs. Wood is a cold potato salad. Hill is hot beans."
+    },
+    "Grove"
+  ],
+  [
+    "translation",
+    "Confronta consegna.md e routes.md. Quale vettore soddisfa la richiesta? Restituisci solo il nome.",
+    {
+      "consegna.md": "La consegna deve avvenire di sabato e il pacco deve restare refrigerato. Il prezzo è secondario.",
+      "routes.md": "Lark offers refrigerated service on weekdays only. Gull delivers on Saturday at ambient temperature. Swan has a chilled van for Saturday deliveries."
+    },
+    "Swan"
+  ],
+  [
+    "timeline",
+    "Compare kickoff.md and sequence.md. What is the location of the third workshop? Return only the city.",
+    {
+      "kickoff.md": "The first workshop runs on Thursday. There is one workshop per day on three consecutive days.",
+      "sequence.md": "Wednesday preparation in Riga. Thursday in Bern. Friday in Como. Saturday in Metz. Sunday departures from Lyon."
+    },
+    "Metz"
+  ],
+  [
+    "specific",
+    "Compare policy.md and bookings.md. Which booking qualifies for a refund? Return only the ID.",
+    {
+      "policy.md": "An unused booking is refundable unless it is promotional. Promotional bookings are refundable only when the organizer cancels.",
+      "bookings.md": "D3 was used. U7 was an unused promotion canceled by the guest. The organizer canceled the promotional booking M2 before it could be used."
+    },
+    "M2"
+  ],
+  [
+    "alias",
+    "Compare labels.md, register.md and log.md. Which parcel reached the correct destination? Return only the code.",
+    {
+      "labels.md": "Parcel V5 was addressed to Oak. Parcel H4 was addressed to Ivy. Parcel Y2 was addressed to Elm.",
+      "register.md": "Oak is locker 15. Ivy is locker 16. Elm is locker 19.",
+      "log.md": "V5 was placed in locker 19. H4 went to locker 16. Y2 ended up in locker 15."
+    },
+    "H4"
+  ],
+  [
+    "cascade",
+    "Compare index.md, owners.md, duty.md and leave.md. Who covers the kiln alarm on Sunday? Return only the name.",
+    {
+      "index.md": "The kiln is in the ceramics wing. The loom is in the textiles wing.",
+      "owners.md": "Team Red handles textiles. Team Blue handles ceramics.",
+      "duty.md": "Sunday duties go to Miro for Blue and Tess for Red. When absent, the assigned person is replaced by the named deputy.",
+      "leave.md": "Miro is on leave for the whole weekend. Zane is Miro's deputy. Kira is Tess's deputy."
+    },
+    "Zane"
+  ],
+  [
+    "comparison",
+    "Confronta offerte.md e supplementi.md. Quale offerta ha il costo finale più basso inclusi tutti i supplementi? Restituisci solo il nome.",
+    {
+      "offerte.md": "Per la gita Luna costa 90 euro, Stella 120 euro e Sole 105 euro. I prezzi escludono il trasporto.",
+      "supplementi.md": "Il trasporto costa 30 euro con Luna, 5 euro con Stella ed è gratuito con Sole. Non ci sono altre spese."
+    },
+    "Sole"
+  ]
+]

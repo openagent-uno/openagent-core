@@ -922,3 +922,53 @@ async def test_open_document_review_sees_the_actual_sources_not_worker_instructi
         == "No date has been confirmed."
     )
     assert len(seen) == 2 and seen[1]["candidate"] == "No date has been confirmed."
+
+
+@pytest.mark.asyncio
+async def test_semantic_retry_reuses_only_matched_literals_not_worker_notes(board):
+    from openagent_core.workroom import files
+
+    await files.save(board.room, "duty.md", "Mia is absent and Ben normally covers.")
+    await files.save(board.room, "team.md", "Cam replaces Ben.")
+    calls = []
+    replies = iter(
+        ["Private observation.\nANSWER: Cam", "Ben", "ANSWER: Cam", "unavailable"]
+    )
+
+    async def solve(messages, session_id, tools, **kw):
+        assert not tools and "Private observation" not in messages[0]["content"]
+        assert session_id not in calls
+        calls.append(session_id)
+        return ModelResponse(next(replies))
+
+    board.model.generate = solve
+    prompt = "Compare duty.md and team.md. Who is covering? Return only the name."
+    assert await _chat(board, prompt) == "Cam"
+    (row,) = await board.room.rows("team")
+    assert row["spent"] == len(calls) == 4
+    assert row["tasks"][-1]["verification"] == "documents+corroborated"
+    assert "Private observation" not in json.dumps(row)
+    assert "Cam replaces Ben" not in json.dumps(row)
+
+
+@pytest.mark.asyncio
+async def test_semantic_conflict_keeps_no_votes_on_resume(board):
+    from openagent_core.workroom import files
+
+    await files.save(board.room, "day.md", "Jon usually works the late shift.")
+    await files.save(board.room, "desk.md", "Ali is working instead.")
+    replies = iter(["Jon", "Ali", "Ali", "Jon", "Ali", "unsupported", "PASS", "FAIL"])
+
+    async def solve(**kw):
+        return ModelResponse(next(replies))
+
+    board.model.generate = solve
+    prompt = "Compare day.md and desk.md. Who is working late? Return only the name."
+    assert "incomplete" in await _chat(board, prompt)
+    (row,) = await board.room.rows("team")
+    assert row["state"] == "blocked" and row["spent"] == 4
+    assert not row["tasks"][-1]["answer"]
+    resumed = await teams.decide(board.room, row["id"], row["revision"], "resume")
+    done = await board.finish(resumed)
+    assert done["state"] == "blocked" and done["spent"] == 8
+    assert not done["tasks"][-1]["answer"]

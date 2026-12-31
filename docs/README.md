@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.15](releases/v1.2.15.md) cross-checks multi-document answers. See the [paired model trials](qualification/semantic-reading.md).
+
 [Core 1.2.14](releases/v1.2.14.md) recovers missing tool-loop answers and preserves completed actions.
 
 [Core 1.2.13](releases/v1.2.13.md) adds evidence checks and independent answers across private documents.

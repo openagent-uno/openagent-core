@@ -10,6 +10,7 @@ import json
 import re
 from dataclasses import dataclass
 
+from . import reading
 from .document_checks import Check, derive
 
 _FORMAT = re.compile(
@@ -17,7 +18,7 @@ _FORMAT = re.compile(
     r"(?:(?:the|il|la|un|una) )?(?P<field>(?:[\w-]+ ){0,2}"
     r"(?:name|label|code|id|item|city|weekday|day|color|colour|part|value|answer|"
     r"nome|codice|giorno|colore|valore|città|risposta))"
-    r"(?P<unknown> or UNKNOWN if [\w -]+)?[.?!]?$",
+    r"(?P<unknown> (?:or UNKNOWN if|o UNKNOWN se|oppure UNKNOWN se) [\w -]+)?[.?!]?$",
     re.IGNORECASE,
 )
 _LABEL = re.compile(r"[\w][\w'’ -]{0,78}")
@@ -74,8 +75,11 @@ class Decision:
             selected = _refs(tasks[i]["answer"], len(lines))
             # The complete text, with original spacing, is the authority.
             record = {"source": self.names[i], "text": self.sources[i]}
-            if selected and len(selected) < len(lines):
-                record["relevant"] = [lines[k - 1] for k in sorted(selected)]
+            if self.check or (self.field and len(lines) <= 4):
+                if selected and len(selected) < len(lines):
+                    record["relevant"] = [lines[k - 1] for k in sorted(selected)]
+            elif nearby := reading.window(lines, selected):
+                record["relevant"] = nearby
             records.append(record)
         data = {
             "question": self.question,
@@ -88,9 +92,19 @@ class Decision:
             data["check"] = self.check.evidence
             if retry and self.check.answer:
                 data["computed"] = self.check.answer
+        elif not self.field or (
+            not retry and any(len(lines) > 4 for lines in self.sentences)
+        ):
+            # An index is useful for longer or open-ended reads. Repeating
+            # isolated clues in short lists can swamp a competing condition.
+            data["links"] = reading.linked_evidence(self.sentences)
         return data
 
-    def reconcile(self, index, first, second, *, computed=None):
+    def resolve(self, text):
+        """A model conclusion can only name a source span or an allowed abstention."""
+        return _answer(reading.conclusion(text), self.sources, self.unknown)
+
+    def reconcile(self, index, first, second, *, computed=None, previous=()):
         if index < len(self.sources):
             limit = len(self.sentences[index])
             left, right = (_refs(s, limit) for s in (first, second))
@@ -102,17 +116,31 @@ class Decision:
             # pointer must never be treated as evidence or hide exclusions.
             return ", ".join(map(str, range(1, limit + 1))), "complete-source"
         if not self.field:
-            return (first, "documents+review") if second == "PASS" else None
-        a, b = (_answer(s, self.sources, self.unknown) for s in (first, second))
+            if second == "PASS" and reading.citations_supported(
+                self.question, first, self.names
+            ):
+                return first, "documents+review"
+            return None
         if self.check:
+            a, b = (_answer(s, self.sources, self.unknown) for s in (first, second))
             winner = self.check.answer
             if winner and computed == winner and second == "PASS":
                 return winner, "documents+" + self.check.kind + "+review"
             if winner and winner in (a, b):
                 return winner, "documents+" + self.check.kind
             return None
-        if a and a == b:
-            return a, "documents+agreement"
+        # No model sees any other conclusion. Reuse only validated spans from
+        # this invocation, and require independent corroboration. A split
+        # between two supported alternatives is unresolved.
+        current = (self.resolve(first), self.resolve(second))
+        # Never let an earlier disagreement alone fill an empty retry.
+        votes = (*previous, *current)
+        supported = {a for a in votes if a and votes.count(a) >= 2}
+        if len(supported) == 1 and supported.intersection(current):
+            return (
+                supported.pop(),
+                "documents+corroborated" if previous else "documents+agreement",
+            )
         return None
 
 
@@ -175,6 +203,8 @@ def prompt(request, review, candidate=None):
         output = "Return only the relevant passage numbers separated by commas. If unsure, include all passage numbers."
     elif not request["field"]:
         content = {"question": request["question"], "documents": request["records"]}
+        if request.get("links"):
+            content["shared_mentions"] = request["links"]
         if review:
             focus = "Verify each factual claim against the original documents, including attribution, omissions, dates and contradictions."
             content["candidate"] = candidate
@@ -182,6 +212,31 @@ def prompt(request, review, candidate=None):
         else:
             focus = "Answer in the language of the question. Use only supplied documents. Distinguish evidence from assumptions. Mention conflicting and missing information."
             output = "Give a concise answer. Attribute key claims to source filenames unless the requested format forbids it."
+        if not review and reading.needs_citations(request["question"]):
+            if request["retry"]:
+                focus = (
+                    "Answer the question in its language using only the documents. "
+                    "Explain the decisive facts and relevant exceptions. Report a "
+                    "conflict only if two facts actually contradict each other."
+                )
+                output = (
+                    "Respect the requested sentence limit. Use short sentences. "
+                    "Cite the exact filenames in parentheses next to the claims "
+                    "they support. No headings or separate source list."
+                )
+                if reading.cite_all(request["question"]):
+                    output += " Cite every file at least once."
+                content.pop("shared_mentions", None)
+                content["filenames"] = [r["source"] for r in request["records"]]
+                output += " Check each requirement against the original text. Explain why alternatives fail."
+            else:
+                output += " Use exact filenames for the sources you cite."
+        elif request["retry"] and not review:
+            output += (
+                " Recheck the requested scope and each claim against the original text."
+            )
+    elif not request.get("check") and (not review or request["retry"]):
+        return reading.perspective(request, review)
     else:
         focus = (
             "Independently identify the single correct answer. Eliminate options that violate even one condition. Check exceptions and dates."
@@ -191,6 +246,8 @@ def prompt(request, review, candidate=None):
         content = {"documents": request["records"]}
         if request.get("check"):
             content["computed_evidence"] = request["check"]
+        elif request.get("links"):
+            content["shared_mentions"] = request["links"]
         if request["retry"]:
             focus += " Check the strongest counterexample before choosing."
         output = (

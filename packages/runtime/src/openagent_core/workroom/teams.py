@@ -469,6 +469,9 @@ async def _coordinate(room, row):
         row = await _save(room, row, tasks=tasks, state="running", strategy=strategy)
 
     tasks = row["tasks"]
+    # A single final document task can retry. Never persist rejected
+    # candidates across claims, revisions, sessions or a resumed board.
+    previous = ()
     pending = {}
     try:
         while True:
@@ -592,7 +595,18 @@ async def _coordinate(room, row):
                             answer,
                             value,
                             computed=data["document"].get("computed"),
+                            previous=previous,
                         )
+                        if (
+                            not result
+                            and task["needs"]
+                            and decision.field
+                            and not decision.check
+                        ):
+                            previous = (
+                                decision.resolve(answer),
+                                decision.resolve(value),
+                            )
                         if data["document"].get("computed"):
                             task["attempts"][-1]["tool"] = "document-check"
                         passed = result is not None
