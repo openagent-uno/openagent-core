@@ -487,6 +487,13 @@ async def _coordinate(room, row):
                         else [tasks[i]["answer"] for i in t["needs"]],
                         "feedback": t["feedback"],
                     }
+                    if expected and t["needs"] and len(t["attempts"]) > 1:
+                        data = evidence.retry_calculation(
+                            row["query"], [tasks[i]["answer"] for i in t["needs"]]
+                        )
+                        attempt["tool"] = "calculator"
+                    if inputs and not expected:
+                        data["source_review"] = True
                     work = data
                     if (
                         bound

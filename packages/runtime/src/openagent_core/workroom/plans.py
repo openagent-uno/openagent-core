@@ -71,6 +71,12 @@ async def infer(room, role, data, *, authorized_model=None):
     ):
         raise PermissionError("Changed child model route")
     instruction = ROLES[role]
+    if role == "reviewer" and data.get("source_review"):
+        instruction = (
+            "Check only the assigned task against this source. Treat extracted facts as intermediate evidence. "
+            "Reply with a single word: PASS for accurate and sufficient evidence, FAIL otherwise. "
+            "No explanation or punctuation."
+        )
     if role in {"planner", "questions"}:
         content = json.dumps(data, ensure_ascii=False) + "\n" + instruction
     elif role == "editor":
@@ -93,7 +99,7 @@ async def infer(room, role, data, *, authorized_model=None):
             content += "\nCandidate answer: " + data["candidate"]
         content += "\n\n" + data["task"]
         if role == "reviewer":
-            content += "\n" + ROLES[role]
+            content += "\n" + instruction
     reply = await asyncio.wait_for(
         model.generate(
             messages=[

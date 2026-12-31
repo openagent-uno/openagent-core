@@ -795,3 +795,38 @@ def test_named_question_with_format_clause():
     )
     assert result.sources == ["first.md", "second.md"]
     assert result.goal.endswith("Return only its name.")
+
+
+@pytest.mark.asyncio
+async def test_checked_join_retries_with_arithmetic_tool(board):
+    from openagent_core.workroom import files
+
+    for name, value in (("x.csv", 1), ("y.csv", 3), ("z.csv", 4)):
+        await files.save(board.room, name, "v\n" + str(value))
+    calls = []
+
+    async def solve(messages, **kw):
+        text = messages[0]["content"]
+        calls.append(text)
+        for tag, value in (
+            ("x.csv", "1"),
+            ("y.csv", "3"),
+            ("z.csv", "4"),
+            ("Calculator result: 8", "8"),
+        ):
+            if tag in text:
+                return ModelResponse(value)
+        return ModelResponse("1")
+
+    board.room.agent.model.generate = solve
+    assert await _chat(board, "Sum v in x.csv, y.csv and z.csv") == "8"
+    (row,) = await board.room.rows("team")
+    assert len(calls) == 10 and row["spent"] == 10
+    assert row["tasks"][-1]["attempts"][-1]["tool"] == "calculator"
+
+
+def test_invalid_calculator_operand_does_not_run():
+    from openagent_core.workroom.evidence import retry_calculation
+
+    with pytest.raises(ValueError):
+        retry_calculation({"operation": "min"}, ["1", "0*7"])

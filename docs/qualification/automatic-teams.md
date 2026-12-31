@@ -7,7 +7,7 @@ with the workspace test dependencies installed.
 python -m pytest -q tests/public/{test_private_teams,test_team_runtime_delegation,test_team_model_catalog_delegation,test_runtime_effects,test_workroom,test_personal_learning,test_personal_procedures,test_history_reminders,test_capability_decisions}.py
 ```
 
-268 tests and 15 subtests passed. The 64 private team cases include
+270 tests and 15 subtests passed. The 66 private team cases include
 repeated submission, same-session execution, cancellation, withheld and
 stale data, file and real catalog reads in a single team, changed executors,
 revoked policy, rejection of effect declarations, malformed tables, duplicate
@@ -36,3 +36,10 @@ A preflight against ten new synthetic cases exposed a calculation defect
 before release. Each source must be summed in full before computing the
 absolute difference. A second issue affected a question followed by a format
 clause. Both have dedicated regression tests. The counts above include them.
+
+A small model repeated the first subtotal when reviewing a multi-operand
+expression. In the revised coordinator a failed numerical join can use
+the exact calculator on previously reviewed subtotals for its one retry.
+The activity history records this choice. The original source calculation
+still checks the final value. A document worker extracts facts from its
+own source and a source reviewer must still give an exact PASS.

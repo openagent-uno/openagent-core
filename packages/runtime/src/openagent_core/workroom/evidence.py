@@ -219,10 +219,11 @@ async def inputs(room, row, card):
             source = "Checked table result for this source: " + value
         else:
             task = (
-                "Extract evidence from "
-                + name
-                + " relevant to the overall request. Do not infer the contents of other documents. "
+                "Using only " + name + ", list the relevant facts. "
+                "Another worker will make the final decision. "
+                "Overall request for context: "
                 + row["title"]
+                + " Your assignment is only to extract facts, preserving labels and exclusions."
             )
             source = excerpt(text)
         tasks.append(card(i, task, [], "analyst"))
@@ -250,3 +251,18 @@ async def inputs(room, row, card):
         sources.append("\n".join(f"{n}: {t}" for n, t in zip(names, sources)))
     tasks.append(card(len(names), goal, list(range(len(names))), "synthesizer"))
     return tasks, sources, expected, hashes
+
+
+def retry_calculation(query, reviewed):
+    """Retry the join with the arithmetic tool over checked branch values only."""
+    if not 2 <= len(reviewed) <= 4 or any(
+        not re.fullmatch(r"-?[0-9]{1,24}(?:\.[0-9]{1,6})?", value) for value in reviewed
+    ):
+        raise ValueError("Unverified subtotal")
+    result = combine(query["operation"], reviewed)
+    return {
+        "task": "Report the calculator result. Return only the number.",
+        "data": "Calculator result: " + result,
+        "previous": [],
+        "feedback": "",
+    }
