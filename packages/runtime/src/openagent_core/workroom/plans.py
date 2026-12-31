@@ -77,7 +77,13 @@ async def infer(room, role, data, *, authorized_model=None):
             "Reply with a single word: PASS for accurate and sufficient evidence, FAIL otherwise. "
             "No explanation or punctuation."
         )
-    if role in {"planner", "questions"}:
+    if "document" in data:
+        from .documents import prompt
+
+        instruction, content = prompt(
+            data["document"], role == "reviewer", data.get("candidate")
+        )
+    elif role in {"planner", "questions"}:
         content = json.dumps(data, ensure_ascii=False) + "\n" + instruction
     elif role == "editor":
         size = _segments(data["example"])

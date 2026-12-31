@@ -9,7 +9,7 @@ import time
 from uuid import uuid4
 
 from ..contracts import ResourceRef, RunRequest
-from . import bounds, evidence, plans
+from . import bounds, documents, evidence, plans
 from .methods import clean, requires_number
 from .store import Conflict, Workroom
 
@@ -61,7 +61,8 @@ def public(row, now):
     item = {
         k: v
         for k, v in row.items()
-        if k not in {"expires", "session", "hashes", "stamps", "query"}
+        if k
+        not in {"expires", "session", "hashes", "stamps", "query", "document_version"}
     }
     if row["state"] in ACTIVE and row["expires"] <= now:
         item["state"] = "interrupted"
@@ -409,8 +410,25 @@ async def _coordinate(room, row):
     bound = bounds.check(row["title"], row["context"])
     source = bound.annotate(row["context"]) if bound else row["context"]
     inputs, expected = [], []
+    decision = None
     if row.get("sources"):
         generated, inputs, expected, hashes = await evidence.inputs(room, row, _card)
+        if (
+            not expected
+            and not requires_number(row["title"])
+            and (not row["tasks"] or row.get("document_version") == 1)
+        ):
+            decision = documents.prepare(row["title"], row["sources"], inputs[:-1])
+            if decision:
+                for branch, name, passages in zip(
+                    generated[:-1], row["sources"], decision.sentences, strict=True
+                ):
+                    branch["instruction"] = "Find relevant passages in " + name
+                    if len(passages) == 1:
+                        # One possible position. Never spend two calls copying its index.
+                        branch.update(
+                            state="checked", answer="1", verification="single-passage"
+                        )
         if not row["tasks"]:
             row = await _save(
                 room,
@@ -418,6 +436,7 @@ async def _coordinate(room, row):
                 tasks=generated,
                 state="running",
                 strategy="sources",
+                **({"document_version": 1} if decision else {}),
                 hashes=hashes,
             )
     if not row["tasks"] and bound:
@@ -492,7 +511,11 @@ async def _coordinate(room, row):
                             row["query"], [tasks[i]["answer"] for i in t["needs"]]
                         )
                         attempt["tool"] = "calculator"
-                    if inputs and not expected:
+                    if decision:
+                        data["document"] = decision.request(
+                            t["index"], tasks, len(t["attempts"]) > 1
+                        )
+                    elif inputs and not expected:
                         data["source_review"] = True
                     work = data
                     if (
@@ -535,11 +558,13 @@ async def _coordinate(room, row):
                     value = job.result()
                     if len(value) > 1400:
                         raise ValueError("Overlong result")
-                    numeric = requires_number(task["instruction"])
+                    numeric = not decision and requires_number(task["instruction"])
                     if answer is None:
                         task["state"] = "reviewing"
                         request = dict(data, feedback="")
-                        if not numeric:
+                        if not numeric and (
+                            not decision or (task["needs"] and not decision.field)
+                        ):
                             request["candidate"] = value
                         reviewer = task["attempts"][-1]["reviewer"]
                         check = asyncio.create_task(
@@ -561,7 +586,19 @@ async def _coordinate(room, row):
                         plans.confirms(answer, value) if numeric else value == "PASS"
                     )
                     excluded = bound.conflict(answer) if bound else None
-                    if expected:
+                    if decision:
+                        result = decision.reconcile(
+                            task["index"],
+                            answer,
+                            value,
+                            computed=data["document"].get("computed"),
+                        )
+                        if data["document"].get("computed"):
+                            task["attempts"][-1]["tool"] = "document-check"
+                        passed = result is not None
+                        if result:
+                            answer, task["verification"] = result
+                    elif expected:
                         checked = expected[task["index"]]
                         if not plans.confirms(checked, answer):
                             # Only a complete, exact table operation and a matching
@@ -577,7 +614,9 @@ async def _coordinate(room, row):
                     if passed and not excluded:
                         task.update(state="checked", answer=answer, feedback="")
                         continue
-                    if expected:
+                    if decision:
+                        reason = "Source references or independent answers could not be verified."
+                    elif expected:
                         reason = "Recalculate from checked values. Return one number."
                     elif excluded:
                         reason = (
