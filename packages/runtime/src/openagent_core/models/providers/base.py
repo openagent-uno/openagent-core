@@ -3349,6 +3349,12 @@ class Model(ABC):
         new_model = cls.__new__(cls)
         memo[id(self)] = new_model
 
+        # The runtime owns the live ledger and database connection. Preserve
+        # its identity even when a nested account route is copied first.
+        guard = getattr(self, "_openagent_budget_guard", None)
+        if guard is not None:
+            memo[id(guard)] = guard
+
         # Deep copy all attributes except client objects
         for k, v in self.__dict__.items():
             if k in {"response_format", "_tools", "_functions"}:

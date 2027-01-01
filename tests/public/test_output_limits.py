@@ -184,3 +184,27 @@ def test_explicit_aliases_are_mapped_or_disable_extensions(key):
     assert has_explicit_limit(codex)
     assert request_limit(codex) is None
     assert key not in model_for_attempt(codex).get_request_params()
+
+
+def test_fallback_keeps_the_live_budget_owner_including_account_routes():
+    from openagent_core.models.providers.fallback import FallbackConfig
+
+    class Guard:
+        copies = 0
+
+        def __deepcopy__(self, memo):
+            self.copies += 1
+            raise TypeError("The live accounting connection cannot be copied")
+
+    guard = Guard()
+    model = OpenAIChat(id="gpt-4.1")
+    model._openagent_account_routes = account_routes.AccountRoutes("a", (), lambda _: None, guard=guard)
+    model._openagent_budget_guard = guard
+    fallback = FallbackConfig(on_error=[model])
+    fallback.resolve_models()
+    resolved, = fallback.on_error
+    assert resolved is not model
+    assert guard.copies == 0
+    assert resolved._openagent_budget_guard is guard
+    assert resolved._openagent_account_routes.guard is guard
+    assert resolved._openagent_account_routes.models is not model._openagent_account_routes.models

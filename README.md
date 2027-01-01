@@ -1,7 +1,7 @@
 <!-- Concrete host labels in this historical record are anonymized; original bytes and hashes are retained in the protected operator audit. -->
 # OpenAgent core
 
-[Core 1.2.18](docs/releases/v1.2.18.md) is the stable embedding release.
+[Core 1.2.19](docs/releases/v1.2.19.md) is the stable embedding release.
 Core sizes output requests for the selected model and can finish a reply
 cut short by a token limit without repeating completed actions.
 
