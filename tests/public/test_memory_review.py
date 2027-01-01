@@ -290,9 +290,12 @@ async def test_a_review_leaves_no_session_and_counts_no_turn(tmp_path, monkeypat
         c.provider.reviewing.clear()
         await c.say(session, "Three")
         await asyncio.wait_for(c.provider.reviewing.wait(), 10)
-        # While it runs the review is a child of the conversation.
+        # While it runs the review is a child of the conversation, and not a
+        # run the agent is busy with.
         child, = await c.db.list_descendant_sessions("s")
         assert memory_review.is_review_session(c.db, child)
+        assert c.db._memory_review_coordinator.foreground == 0
+        assert (await c.db.get_session(child))["kind"] == memory_review.REVIEW_KIND
         await c.say(session, "Four")  # stops the running review
         c.provider.hold.set()
         await c.review_done()
@@ -624,6 +627,33 @@ async def test_a_review_waits_until_the_agent_has_been_idle(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_a_review_that_ends_while_a_run_is_in_progress_starts_no_other(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 0.2}) as c:
+        session, other, third = await c.open(), await c.open("t"), await c.open("u")
+        await c.say(session, "The deadline is 2031-03-01")
+        await c.say(other, "The venue is the old mill")
+        c.provider.hold = asyncio.Event()
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        # A run starts on a third session while the first review is at work.
+        c.provider.hold_turn = asyncio.Event()
+        c.provider.answering.clear()
+        await c.send(third, "A long question")
+        await asyncio.wait_for(c.provider.answering.wait(), 10)
+        await asyncio.sleep(.3)
+        c.provider.hold.set()
+        async with asyncio.timeout(10):
+            while len(c.waiting) > 1:
+                await asyncio.sleep(.01)
+        await asyncio.sleep(.3)
+        # The agent has been quiet long enough, but it is not idle.
+        waits, = c.waiting.values()
+        assert len(c.reviews) == 1 and waits.task is None and not waits.parked
+        c.provider.hold_turn.set()
+        await c.turn_over(third, 3)
+        await c.reviewed(3)
+
+
+@pytest.mark.asyncio
 async def test_a_review_that_waited_long_enough_starts_on_a_busy_agent(tmp_path, monkeypatch):
     async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 600,
                                                    "review_max_wait_seconds": 0.5}) as c:
@@ -804,6 +834,24 @@ async def test_the_end_of_another_turn_does_not_carry_this_turns_review(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_a_turn_left_behind_an_earlier_end_is_not_carried_by_a_later_one(tmp_path, monkeypatch):
+    import time
+
+    async with chat(tmp_path, monkeypatch) as c:
+        session = await c.open()
+        await c.say(session, "First")
+        await c.review_done()
+        # A runner that outlived its stop settles after the end of its stretch.
+        session._memory_owed = {"key": KEY, "mark": "late", "stretch": session._memory_stretch - 1}
+        c.db._memory_review_coordinator.paused[("s", KEY)] = time.monotonic() + 60
+        await c.say(session, "A turn that takes no mark")
+        await asyncio.sleep(.1)
+        assert prefixes(c) == ["marker", "checkpoint"]
+        assert "memory_review" not in (await ends(c))[-1] and session._memory_owed is None
+        assert len(c.reviews) == 1 and not c.waiting
+
+
+@pytest.mark.asyncio
 async def test_closing_the_session_leaves_its_review_waiting_like_any_other(tmp_path, monkeypatch):
     async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 0.4}) as c:
         session = await c.open()
@@ -942,6 +990,26 @@ async def test_a_review_stopped_by_its_cap_is_not_done(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_review_cut_short_by_its_cap_is_not_done_whatever_it_answered(tmp_path, monkeypatch):
+    """A run that was refused a request did not finish, even when it returns an answer."""
+    async def child_run(**kwargs):
+        with pytest.raises(review_run.ReviewStopped):
+            for _ in range(memory_review.REVIEW_MAX_REQUESTS + 1):
+                review_run.before_request()
+        return SimpleNamespace(failed=False, text="saved")
+
+    monkeypatch.setattr(child_session, "run_child_session", child_run)
+    async with chat(tmp_path, monkeypatch) as c:
+        session = await c.open()
+        await c.say(session, "The staging host moved")
+        await c.review_done()
+        assert await position(c) == 0
+        assert [d["cause"] for d in c.logged("memory_review.failed")] == ["limited"]
+        assert c.logged("memory_review.usage")[-1]["requests"] == memory_review.REVIEW_MAX_REQUESTS
+        assert not c.logged("memory_review.done")
+
+
+@pytest.mark.asyncio
 async def test_a_failed_review_is_repeated_by_the_next_one(tmp_path, monkeypatch):
     async with chat(tmp_path, monkeypatch) as c:
         c.provider.fail_review = True
@@ -1027,6 +1095,7 @@ async def test_a_review_reads_whole_turns_of_one_principal(tmp_path, monkeypatch
         await write_turn(c, None, "An answer nobody asked for")             # no user message
         await write_turn(c, "Not marked", flag=None)                          # its run took no mark
         await write_turn(c, "From another principal", flag=other, key=other)
+        await write_turn(c, "Ended for another", flag=other)                  # the end names another principal
         await c.db.append_session_event("s", "user/message", {"text": "Written by another", "memory_key": other})
         await write_turn(c, "Mixed with it")                                  # two principals in one turn
         await write_turn(c, "Saved already", saved=True)

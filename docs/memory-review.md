@@ -88,7 +88,8 @@ epoch and therefore a new key: its earlier turns stay unreviewed.
 A turn in which a frame carried protected origins (see
 [content privacy](content-privacy.md)) is not reviewed, and neither is a turn
 that replaced it before a turn end was written: that stretch of the journal is
-never replayed to another session. The run of such a turn still read the
+never replayed to another session. This holds for every session object of the
+conversation. The run of such a turn still read the
 marker; nothing of it is saved afterwards.
 
 ## When a review starts
