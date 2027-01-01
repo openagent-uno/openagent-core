@@ -194,9 +194,11 @@ class DiscoveryPresentationContract(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(first["next_offset"])
             last = await list_sources(query="LAPTOP 24")
             self.assertEqual(["desktop-24"], [row["source_ref"] for row in last])
-            self.assertEqual([], await list_sources(query="hidden"))
+            hidden = await list_sources(query="hidden")
+            self.assertEqual([], hidden["sources"])
             self.policy.denied.add("desktop-24")
-            self.assertEqual([], await list_sources(query="laptop 24"))
+            # A denied source and one that does not exist give the same answer.
+            self.assertEqual(hidden, await list_sources(query="laptop 24"))
             with self.assertRaises(ValueError):
                 await list_sources(query="x" * 513)
         self.assertEqual([], self.calls)

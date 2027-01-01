@@ -74,6 +74,18 @@ def test_a_page_reader_can_say_none_but_not_hide_a_passage():
         assert doc.reconcile(0, reply, "NONE")[1] == "complete-source"
 
 
+def test_a_clear_selection_needs_no_second_reader_but_none_does():
+    doc = _decision()
+    size = doc.pages[0].stop - doc.pages[0].start
+    assert doc.settled(0, "6, 8") == ("6, 8", "passage-references")
+    assert doc.settled(0, "6\n\nPassage 6 gives the rule.") == ("6", "passage-references")
+    for reply in ("NONE", "Nothing here", "0", str(size + 1), "Passages 6 and 8 matter."):
+        assert doc.settled(0, reply) is None
+    assert doc.settled(len(doc.pages), "6") is None  # the answer always has a reviewer
+    short = documents.prepare("Compare a.md and b.md. Explain who runs the desk.", ["a.md", "b.md"], ["One. Two.", "Three."])
+    assert short.settled(0, "1") is None
+
+
 def _solver(seen, answer, find):
     async def solve(messages, system, tools, **kw):
         assert not tools
@@ -109,6 +121,11 @@ async def test_a_fact_on_the_last_page_reaches_the_answer(board, sources):  # no
     assert total == 3 and count == total + len(sources) - 1
     assert row["document_version"] == 2 and row["spent"] <= row["budget"] <= 49
     assert all(len(t) < 9000 for t in seen)
+    # Every reserved call was used or given back.
+    assert row["spent"] == len(seen)
+    last_page = row["tasks"][total - 1]
+    assert last_page["answer"] != "none" and last_page["attempts"][0]["reviewer"] == ""
+    assert all(t["attempts"][0]["reviewer"] for t in row["tasks"] if t["attempts"] and t is not last_page)
     assert row["tasks"][-1]["support"] == [["log.md:109"]]
     # The board shows progress, never text or the pinned position data.
     view = teams.public(row, 0)

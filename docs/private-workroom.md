@@ -69,7 +69,7 @@ A worker and its reviewer each run in a separate native child session under the 
 
 Scalar answers require agreement with an independent recalculation. Other answers require an exact PASS from a reviewer who sees the candidate. A rejection can trigger one specialist retry per task per dispatch. Only checked results flow forward. In review, only the user can accept. Two agents using the same model can share the same mistake.
 
-The minimum budget is seven logical calls and the maximum is 49. A generated plan reserves one call and each assignment reserves two before spawning. A stopped or interrupted attempt still consumes its reservation. The original private session can pause a team or resume paused, blocked or interrupted work with sufficient remaining budget. The server continues when the view closes. A process loss requires explicit resume after the 150-second lease expires. A new owner and revision fence late results. Forget removes an inactive board. Purging its source session removes the linked board.
+The minimum budget is seven logical calls and the maximum is 49. A generated plan reserves one call and each assignment reserves two before spawning. A page that one reader settles returns the second call to the budget. A stopped or interrupted attempt still consumes its reservation. The original private session can pause a team or resume paused, blocked or interrupted work with sufficient remaining budget. The server continues when the view closes. A process loss requires explicit resume after the 150-second lease expires. A new owner and revision fence late results. Forget removes an inactive board. Purging its source session removes the linked board.
 
 ## Answer fidelity
 
@@ -83,9 +83,10 @@ source above 4,000 characters or 80 passages is read in pages.
 - Every passage appears on at least one page. Consecutive pages repeat one
   passage. A page holds up to 4,000 characters and 60 passages, and a
   question can use up to 22 pages in total.
-- Two readers check each page. A page can contain nothing useful, so both can
-  answer NONE. If only one reader selects a passage, the passage stays. An
-  unusable reply keeps the whole page.
+- One reader checks each page. A valid selection stands (since 1.2.17). A
+  second reader follows only when the first answers NONE or gives an unusable
+  reply. If the second selects a passage, the passage stays. A page that no
+  reader could answer for stays whole.
 - The final answer receives the selected passages, the passages next to them
   and other passages of the long source that share a rare name, code or word
   with them or with the question, up to 16,000 characters. Short sources remain complete. Added context

@@ -21,6 +21,44 @@ from __future__ import annotations
 
 import os
 
+# Shared by both bridges. A direct call shows the model the data of a tool, but a
+# script gets the complete MCP result. Without this, ``result["field"]`` fails.
+_RESULT = r'''
+class ToolResult(dict):
+    """The complete tool result. The fields of its data can be read directly too."""
+
+    def _data(self):
+        data = dict.get(self, "structuredContent")
+        parts = dict.get(self, "content")
+        if data is None and len(parts) == 1 and isinstance(parts[0], dict):
+            try:
+                data = json.loads(parts[0].get("text"))
+            except (TypeError, ValueError):
+                pass
+        return data if isinstance(data, (dict, list)) else {}
+
+    def __missing__(self, key):
+        try:
+            return self._data()[key]
+        except (IndexError, TypeError):
+            raise KeyError(key) from None
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or key in self._data()
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+def _readable(result):
+    if isinstance(result, dict) and isinstance(result.get("content"), list):
+        return ToolResult(result)
+    return result
+'''
+
 # The bridge module written as ``openagent_tools.py``. Kept stdlib-only and
 # free of OpenAgent imports: it runs inside the (potentially sandboxed) child,
 # which must not be able to reach anything but the RPC socket.
@@ -74,8 +112,8 @@ def call_tool(tool_ref, args=None):
     resp = json.loads(line.decode("utf-8"))
     if not resp.get("ok"):
         raise PtcError(str(resp.get("error") or "unknown PTC error"))
-    return resp.get("result")
-'''
+    return _readable(resp.get("result"))
+''' + _RESULT
 
 # The docker-variant bridge, also written as ``openagent_tools.py`` but into the
 # container's per-run dir. A ``--network none`` container can't reach the host
@@ -141,15 +179,17 @@ def call_tool(tool_ref, args=None):
         if resp is not None:
             if not resp.get("ok"):
                 raise PtcError(str(resp.get("error") or "unknown PTC error"))
-            return resp.get("result")
+            return _readable(resp.get("result"))
         if time.time() > deadline:
             raise PtcError("timed out waiting for PTC response")
         time.sleep(_POLL)
-'''
+''' + _RESULT
 
-# Prepended to the model's ``code`` so ``call_tool`` is a bare global. A blank
-# line follows so a leading ``"""docstring"""`` in the user's code still parses.
-_SCRIPT_HEADER = "from openagent_tools import call_tool  # injected by OpenAgent PTC\n\n"
+# Prepended to the model's ``code`` so ``call_tool`` is a bare global. Models
+# also write the name of the function they know, so it is the same function here.
+# A blank line follows so a leading ``"""docstring"""`` still parses.
+_SCRIPT_HEADER = ("from openagent_tools import call_tool  # injected by OpenAgent PTC\n"
+                  "tool_search_call_tool = call_tool\n\n")
 
 _BRIDGE_FILENAME = "openagent_tools.py"
 _SCRIPT_FILENAME = "ptc_script.py"

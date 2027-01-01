@@ -6,16 +6,20 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from typing import Any
 
 from openagent_core.capability_map import descriptor_target
 from openagent_core.contracts import ResourceRef, SessionRef
+from openagent_core.core.tool_output import max_tool_result_chars
 from openagent_core.mcp.pagination import collection_page, page_character_budget
 from openagent_core.read_convergence import result_cursors
 from openagent_core.runtime import current_run_id, current_runtime
 
 _PAGE_ITEMS = 20
+_PIECE = 1_000
+_NEARBY = 2
 _PROVIDER_PAGING = {
     "next_cursor", "nextCursor", "next_page_token", "nextPageToken",
     "has_more", "hasMore", "pagination",
@@ -78,6 +82,60 @@ def _lists(value: Any, path: tuple[str, ...] = ()):
                 yield from _lists(child, (*path, key))
 
 
+def _texts(value: Any, path: tuple = ()):
+    """Long texts at any depth. They are read in pages only if the result is too large."""
+    if isinstance(value, str):
+        if len(value) > page_character_budget():
+            yield path, value
+    elif isinstance(value, (list, dict)):
+        for key, child in (value.items() if isinstance(value, dict) else enumerate(value)):
+            if key != "_meta":
+                yield from _texts(child, (*path, key))
+
+
+def _pieces(text: str) -> list[str]:
+    """Whole lines, or parts of a very long line. Together they are the exact text."""
+    return [line[at:at + _PIECE] for line in text.splitlines(keepends=True)
+            for at in range(0, len(line), _PIECE)]
+
+
+def _text_page(pieces: list[str], start: int) -> tuple[str, int]:
+    end, size = start, 0
+    while end < len(pieces) and (end == start or size + len(json.dumps(pieces[end])) <= page_character_budget()):
+        size += len(json.dumps(pieces[end]))
+        end += 1
+    return "".join(pieces[start:end]), end
+
+
+def _words(phrase: str) -> list[str]:
+    """The words that can identify a line when nobody wrote the whole phrase."""
+    words = re.findall(r"\w+", phrase)
+    return list(dict.fromkeys(w for w in words if len(w) > 3 or any(c.isdigit() for c in w)))
+
+
+def _found(pieces: list[str], needles: list[str]) -> list[str]:
+    """The lines with the most needles, each with the lines around it. Close matches are returned together."""
+    def hits(i):
+        # A word can continue in the next part of a very long line.
+        rest = pieces[i + 1] if i + 1 < len(pieces) and not pieces[i].endswith("\n") else ""
+        return sum(needle in (pieces[i] + rest[:len(needle) - 1]).casefold() for needle in needles)
+
+    found = [hits(i) for i in range(len(pieces))]
+    best = max(found, default=0)
+    groups, stop = [], 0
+    for i in (i for i, count in enumerate(found) if count and count == best):
+        start = max(stop, i - _NEARBY)
+        end = min(len(pieces), i + _NEARBY + 1)
+        if end <= stop:
+            continue
+        if groups and start == stop and len(groups[-1]) < 2 * _PIECE:
+            groups[-1] += "".join(pieces[start:end])
+        else:
+            groups.append("".join(pieces[start:end]))
+        stop = end
+    return groups
+
+
 def _matches(item, needle):
     """Match scalar values without matching every row on a common column name."""
     if isinstance(item, dict):
@@ -120,26 +178,19 @@ class ModelResultPages:
         if run_id is None or not callable(getattr(runtime.services.store, "read_tool_invocation", None)):
             return value
         structured = _structured_payload(value)
-        collections = [(path, items) for path, items in _lists(structured) if items]
-        if not collections:
-            return value
-        budget = max(100, page_character_budget() // len(collections))
         paging = {}
-        for path, items in collections:
-            page = collection_page(items, 0, _PAGE_ITEMS, budget)
-            if len(page) < len(items):
-                paging[path] = (page, {
-                    "path": list(path),
-                    "returned": len(page),
-                    "total": len(items),
-                    "result_cursor": self._cursor(context, run_id, tool_ref, invocation, path, len(page)),
-                })
-        if not paging:
-            return value
+
+        def add(path, page, returned, total, position, **unit):
+            paging[path] = (page, {
+                "path": list(path), "returned": returned, "total": total, **unit,
+                "result_cursor": self._cursor(context, run_id, tool_ref, invocation, path, position),
+            })
 
         def project(part, path=()):
             if path in paging:
-                return paging[path][0]
+                part = paging[path][0]
+            if isinstance(part, list):
+                return [project(child, (*path, i)) for i, child in enumerate(part)]
             if isinstance(part, dict):
                 visible = {key: project(child, (*path, key)) for key, child in part.items()}
                 # The producer's completeness flags concern the source, not
@@ -152,12 +203,43 @@ class ModelResultPages:
                 return visible
             return part
 
+        collections = [(path, items) for path, items in _lists(structured) if items]
+        budget = max(100, page_character_budget() // max(1, len(collections)))
+        for path, items in collections:
+            page = collection_page(items, 0, _PAGE_ITEMS, budget)
+            if len(page) < len(items):
+                add(path, page, len(page), len(items), len(page))
+        # Text stays whole while the result fits. Past the provider ceiling the
+        # middle would be cut and lost, so show a page of it instead.
+        limit = max_tool_result_chars()
+        view = project(structured)
+        if structured is not None and 0 < limit < len(json.dumps(view, ensure_ascii=False, default=str)):
+            for path, text in list(_texts(view)):
+                page, end = _text_page(_pieces(text), 0)
+                add(path, page, len(page), len(text), end, unit="characters")
+            view = project(structured)
+        if not paging:
+            return value
         return {
             "openagent_notice": "Partial result. Before ruling out a match, read the remaining pages "
-                                "or search all saved rows with tool_search_call_tool(result_cursor=..., result_query=...).",
+                                "or search all saved rows and text with "
+                                "tool_search_call_tool(result_cursor=..., result_query=...).",
             "openagent_pages": [page_info for _, page_info in paging.values()],
-            "result": project(structured),
+            "result": view,
+            **self._rest_of_text(paging),
         }
+
+    @staticmethod
+    def _rest_of_text(paging):
+        """After a long text the notice above it is easily forgotten. Repeat the exact next call."""
+        info = next((info for _, info in paging.values() if info.get("unit") == "characters"), None)
+        if info is None:
+            return {}
+        # Models stop at the first page unless they read how little of the text it is.
+        share = max(1, 100 * info["returned"] // info["total"])
+        call = json.dumps({"result_cursor": info["result_cursor"], "result_query": "<one word to find>"})
+        return {"openagent_next": f"Only {share}% of the text is shown above. Unless you already found the answer, "
+                                  f"send this call in your next reply: tool_search_call_tool with {call}"}
 
     async def next(self, cursor, *, catalog, context, query=None):
         runtime, run_id = current_runtime(), current_run_id()
@@ -198,27 +280,46 @@ class ModelResultPages:
         saved = await read(reference, invocation, context)
         if saved.get("run_id") != run_id or saved.get("binding", {}).get("tool_ref") != tool_ref:
             raise PermissionError("Tool result no longer belongs to this run and binding")
+        payload = _structured_payload(saved.get("result"))
         collection = next(
-            ((path, items) for path, items in _lists(_structured_payload(saved.get("result")))
+            ((path, items) for source in (_lists, _texts) for path, items in source(payload)
              if self._path_hash(path) == path_hash),
             None,
         )
-        if collection is None or not 0 <= offset < len(collection[1]):
-            raise LookupError("This page of the original tool result is unavailable")
-        path, items = collection
+        path, items = collection or ((), [])
         source_total = len(items)
+        text = isinstance(items, str)
+        if text:
+            items = _pieces(items)
+        if not 0 <= offset < len(items):
+            raise LookupError("This page of the original tool result is unavailable")
+        loose = False
         if query is not None:
             needle = query.casefold()
-            items = [item for item in items if _matches(item, needle)]
-        page = collection_page(items, offset, _PAGE_ITEMS, page_character_budget())
+            if text:
+                # An empty reply to "notice period" reads as proof that a text
+                # with "days of notice" says nothing about it.
+                whole = _found(items, [needle])
+                items = whole or _found(items, _words(needle))
+                loose = bool(items) and not whole
+            else:
+                items = [item for item in items if _matches(item, needle)]
+        if text and query is None:
+            page, end = _text_page(items, offset)
+        else:
+            page = collection_page(items, offset, _PAGE_ITEMS, page_character_budget())
+            end = offset + len(page)
         descriptor = await authorize()
-        end = offset + len(page)
         target = descriptor_target(descriptor)
         return {
             **({"openagent_target": {**target, "target_label": descriptor.target_label,
                                      "source_ref": descriptor.source_id}} if target else {}),
-            "path": list(path), "items": page, "offset": offset, "total": len(items),
+            "path": list(path),
+            **({"text": page, "offset": sum(map(len, items[:offset])), "total": source_total, "unit": "characters"}
+               if text and query is None else {"items": page, "offset": offset, "total": len(items)}),
             **({"result_query": query, "searched": source_total} if query is not None else {}),
+            **({"openagent_notice": "The text does not contain this exact phrase. "
+                                    "These lines contain words of it."} if loose else {}),
             "result_cursor": self._cursor(context, run_id, tool_ref, invocation, path, end, query)
             if end < len(items) else None,
         }

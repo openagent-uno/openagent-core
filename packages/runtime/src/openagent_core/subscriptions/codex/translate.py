@@ -30,6 +30,8 @@ import uuid
 from collections import OrderedDict
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from openagent_core.prompts import split_prompt
+
 from ..response_format import output_format
 
 logger = logging.getLogger("codex_sub_proxy.translate")
@@ -221,17 +223,30 @@ def _assistant_items(msg: Dict[str, Any], name_map: Dict[str, str]) -> List[Dict
     return items
 
 
-def prompt_cache_key(instructions: str, items: List[Dict[str, Any]]) -> str:
-    """A stable key for the conversation prefix.
+# The provider routes requests with one key to the same cache and asks for about
+# 15 requests per minute per key. A few lanes leave room for concurrent
+# conversations. Each lane has to be warmed only once for the same instructions.
+_CACHE_LANES = 4
+_SESSION_TAG = re.compile(r"<session-id>([^<]*)</session-id>")
 
-    Chat Completions is stateless, so there is no conversation id to reuse.
-    Hashing the instructions plus the first user turn gives every follow-up call
-    in the same conversation the same key, which is what earns the cached-input
-    discount; a different conversation hashes differently and gets its own.
+
+def prompt_cache_key(
+    instructions: str, items: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """A key shared by every conversation that starts with the same prefix.
+
+    The tools and the stable instructions come first in the prompt and are the
+    same in all conversations of an agent, so a new conversation, a delegated
+    child or a one-shot call can read what an earlier one wrote. The per-turn
+    context after them is left out. A conversation always keeps its lane, so its
+    own history is still found on the next call.
     """
-    head = json.dumps(items[:1], sort_keys=True) if items else ""
-    digest = hashlib.sha256((instructions + "\x00" + head).encode("utf-8")).hexdigest()
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, digest))
+    stable, tail = split_prompt(instructions)
+    session = _SESSION_TAG.search(tail)
+    conversation = session[1] if session else json.dumps(items[:1], sort_keys=True)
+    lane = int(hashlib.sha256(conversation.encode("utf-8")).hexdigest(), 16) % _CACHE_LANES
+    head = json.dumps([stable.strip(), tools or [], lane], sort_keys=True)
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, hashlib.sha256(head.encode("utf-8")).hexdigest()))
 
 
 class ReasoningCache:
@@ -323,11 +338,12 @@ def openai_to_responses(
         "input": items,
         "tools": tools,
         "tool_choice": _tool_choice(req, name_map),
-        "parallel_tool_calls": bool(req.get("parallel_tool_calls", False)),
+        # Independent reads arrive together instead of one per model round.
+        "parallel_tool_calls": req.get("parallel_tool_calls") is not False,
         "store": False,
         "stream": True,
         "include": ["reasoning.encrypted_content"],
-        "prompt_cache_key": prompt_cache_key(instructions, items),
+        "prompt_cache_key": prompt_cache_key(instructions, items, tools),
     }
     requested = output_format(req.get("response_format"))
     if requested:

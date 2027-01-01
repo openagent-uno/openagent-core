@@ -141,6 +141,20 @@ break, a query string or user information is not recorded.
 The notice tells the model to read the source again before it relies on a
 detail. It grants no access.
 
+### Exact names (1.2.17)
+
+A recap keeps the meaning and often loses a string that nobody can rephrase: a
+path, an order number, an error code. Core compares the folded conversation
+with the recap and lists up to 24 names that the recap left out, each with a
+few words around it. Code copies them. No model call is involved.
+
+- What a person or the assistant said comes before tool output, and the latest
+  mention comes first.
+- A line that looks like it holds a credential is left out completely. The
+  filter can also drop a harmless line. It cannot recognize every secret.
+- The list comes from the text that is still readable after the checks below,
+  and its lines are linked to sources like all other recap lines.
+
 ### When access ends
 
 A recap can repeat what a source said. Each pointer also lists the recap lines

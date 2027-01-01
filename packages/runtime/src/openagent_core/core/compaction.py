@@ -2020,8 +2020,12 @@ async def compact(
 
     # The model must not see results or recap lines of a source that is denied now.
     review = await Review(old_runs).check()
-    summary = await _summarize_runs(review.withhold(summary_source), model, agent)
+    readable = review.withhold(summary_source)
+    summary = await _summarize_runs(readable, model, agent)
     if summary:
+        from .exact_details import with_exact_details
+
+        summary = with_exact_details(summary, [_extract_run_text(run) for run in readable])
         summary = _reinject_skill_notice(summary, skills_folded)
     if not summary:
         elog(

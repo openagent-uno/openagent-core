@@ -612,6 +612,38 @@ class CapabilityCatalog:
             return None
         return registration.source_id, registration.target_label, dict(target)
 
+    def ordered_source(self, tool_ref: str) -> str | None:
+        """The source whose calls must keep the order in which the model asked for them.
+
+        Input to one computer and tools with declared effects depend on what
+        happened before. Other tools of one batch can run together.
+        """
+        binding = self._refs.get(tool_ref) if isinstance(tool_ref, str) else None
+        if binding is None:
+            return None
+        registration, definition = binding
+        if definition.effects or getattr(registration.source, "computer_target", None):
+            return registration.source_id
+        return None
+
+    def keeps_order(self, *, tool_ref=None, source_id=None, name=None) -> bool:
+        """Whether a requested tool is unknown or belongs to a source that needs order."""
+        found = [ref for ref, (registration, definition) in self._refs.items()
+                 if ref == tool_ref or (not tool_ref and registration.source_id == source_id and definition.name == name)]
+        return not found or any(self.ordered_source(ref) for ref in found)
+
+    def missing_arguments(self, tool_ref: str, arguments: Mapping[str, Any]) -> list[str]:
+        """Required arguments that a call left out, so that it can be corrected before it runs."""
+        binding = self._refs.get(tool_ref) if isinstance(tool_ref, str) else None
+        schema = binding[1].input_schema if binding else None
+        required = schema.get("required") if isinstance(schema, Mapping) else None
+        if not isinstance(required, (list, tuple)):
+            return []
+        properties = schema.get("properties")
+        properties = properties if isinstance(properties, Mapping) else {}
+        return [name for name in required if isinstance(name, str) and name not in arguments
+                and not (isinstance(properties.get(name), Mapping) and "default" in properties[name])]
+
     async def discover_reference(self, tool_ref: str, context: ExecutionContext) -> ToolDescriptor | None:
         """The current descriptor of one reference, asking only its own source."""
         source_id = self.reference_source(tool_ref)

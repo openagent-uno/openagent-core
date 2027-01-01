@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from openagent_core.capabilities import CapabilityCatalog, ToolDefinition
+from openagent_core.capabilities import CapabilityCatalog, FunctionSource, ToolDefinition
 from openagent_core.contracts import ExecutionContext, PrincipalRef, require_authorized
 from openagent_core.core.dry_run import is_dry_run
 from openagent_core.runtime import execution_scope
@@ -60,6 +60,31 @@ class PtcExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['output'].startswith('None\nNone\n'))
         self.assertIn("'_meta': {'full': True}",result['output'])
         self.assertEqual(self.calls,[({'value':3},self.context,True)])
+
+    async def test_script_can_use_the_discovery_name_and_read_the_data_of_a_result(self):
+        reference=(await self.catalog.discover(self.context))[0].tool_ref
+        result=await self.run_code(
+            f'r=tool_search_call_tool(tool_ref={reference!r},args={{"value":3,"content":"own"}})\n'
+            'print(r["value"], r.get("value"), "value" in r, r["content"][0]["text"], r.get("missing"), "missing" in r)\n'
+            'try: r["missing"]\nexcept KeyError: print("no such field")\n'
+            'from openagent_tools import ToolResult\n'
+            'text=ToolResult(content=[{"type":"text","text":"[4, 5]"}])\nprint(text[1], text.get(9), text.get("a"))\n'
+            'print(ToolResult(content=[{"type":"text","text":"plain"}]).get("a"), ToolResult(content=[]).get("a"))')
+        self.assertEqual('3 3 True complete None False\nno such field\n5 None None\nNone None\n',result['output'],result)
+
+    async def test_script_learns_the_argument_it_left_out_before_the_tool_runs(self):
+        async def weigh(arguments,context):
+            self.calls.append(arguments)
+            return {'weight':13}
+        source=FunctionSource((ToolDefinition('weigh','Weigh',{'type':'object','required':['parcel'],
+            'properties':{'parcel':{},'note':{}}}),),{'weigh':weigh})
+        self.catalog.register('scale',source,source,target_label='Scale')
+        reference,=[t.tool_ref for t in await self.catalog.discover(self.context) if t.name=='weigh']
+        result=await self.run_code(f'try: call_tool({reference!r},{{"id":"P03"}})\nexcept Exception as error: print(error)\n'
+                                   f'print(call_tool({reference!r},{{"parcel":"P03"}})["weight"])')
+        self.assertIn('weigh did not run. Missing: parcel. Its arguments: parcel, note',result['output'],result)
+        self.assertIn('\n13\n',result['output'])
+        self.assertEqual(self.calls,[{'parcel':'P03'}])
 
     async def test_missing_executor_or_isolation_never_executes(self):
         self.runtime.services.code_executor=None

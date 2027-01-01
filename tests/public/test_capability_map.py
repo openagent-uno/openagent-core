@@ -162,7 +162,9 @@ class CapabilityMapAndDiscovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["schedules"], [row["source_ref"] for row in by_old_name])
         self.assertEqual(["schedules"], [row["source_ref"] for row in by_use_case])
         self.assertEqual(["shell"], [row["source_ref"] for row in by_device])
-        self.assertEqual([], nothing)
+        self.assertEqual(([], None), (nothing["sources"], nothing["next_offset"]))
+        self.assertIn("tool_search_list_tools", nothing["hint"])
+        self.assertNotIn("hidden", nothing["hint"])
         self.assertTrue(all(row.get("description") for row in everything))
 
     async def test_tool_search_resolves_old_source_names_and_suggests_on_misses(self):

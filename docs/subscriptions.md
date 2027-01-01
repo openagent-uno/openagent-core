@@ -119,6 +119,18 @@ Raw upstream errors retain quota headers even for non-JSON error bodies; redirec
 and process proxy settings do not redirect subscription credentials. Raw SSE
 lines and total output are bounded, including malformed and ignored lines.
 
+## Reuse of the prompt and parallel calls (1.2.17)
+
+A Codex request carries a `prompt_cache_key`, which tells the provider which
+requests share a beginning. The key is a hash of the stable part of the system
+prompt, the tools and one of four lanes. The lane comes from the session, so
+conversations of the same assistant share the cached beginning without sending
+all traffic to one place. The key contains no readable text.
+
+Requests also allow parallel tool calls, unless the caller sets
+`parallel_tool_calls` to false. See
+[several calls in one reply](tool-catalog.md#several-calls-in-one-reply).
+
 ## Structured replies
 
 Set `response_format` on a Chat Completions request, including requests

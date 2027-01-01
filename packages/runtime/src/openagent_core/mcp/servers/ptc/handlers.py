@@ -310,7 +310,11 @@ def _make_dispatch(*, pool, token, dry_run, allowed_tools, max_tool_calls, state
                     raise LookupError("Unknown or revoked tool reference")
                 if allowed is not None and not ({reference, descriptor.name, descriptor.source_id + "/" + descriptor.name} & allowed):
                     raise PermissionError("Tool is outside ptc.allowed_tools")
-                result = await _call_scoped_tool_impl(pool, reference, _decode_tool_args(req.get("args")))
+                arguments = _decode_tool_args(req.get("args"))
+                if missing := runtime.capabilities.missing_arguments(reference, arguments):
+                    raise ValueError(f"{descriptor.name} did not run. Missing: {', '.join(missing)}. "
+                                     f"Its arguments: {', '.join(descriptor.input_schema.get('properties') or missing)}")
+                result = await _call_scoped_tool_impl(pool, reference, arguments)
             return {"ok": True, "result": result}
         except Exception as exc:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}

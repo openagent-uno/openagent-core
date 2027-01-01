@@ -607,6 +607,13 @@ async def _coordinate(room, row):
                         raise ValueError("Overlong result")
                     numeric = not decision and requires_number(task["instruction"])
                     if answer is None:
+                        if decision and (done_page := decision.settled(task["index"], value)):
+                            # The reserved call of the second reader is free again.
+                            task["attempts"][-1]["reviewer"] = ""
+                            row["spent"] -= 1
+                            answer, task["verification"] = done_page
+                            task.update(state="checked", answer=answer, feedback="")
+                            continue
                         task["state"] = "reviewing"
                         request = dict(data, feedback="")
                         if not numeric and (
@@ -748,7 +755,7 @@ async def _coordinate(room, row):
                 task.update(
                     state="retry" if task["round"] < 2 else "blocked", feedback=reason
                 )
-            row = await _save(room, row, tasks=tasks)
+            row = await _save(room, row, tasks=tasks, spent=row["spent"])
     finally:
         for job in pending:
             job.cancel()

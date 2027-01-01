@@ -565,18 +565,36 @@ _INLINE_SCHEMA_PAGE = 3
 _INLINE_SCHEMA_CHARS = 4000
 
 
+_ARGUMENT_NAMES = 12
+
+
+def _argument_names(schema) -> dict[str, list[str]]:
+    """The exact names alone. Without them a model invents names such as ``user_id`` for ``user``.
+
+    A marker inside a name is copied into the call, so the two kinds are separate.
+    """
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or not properties:
+        return {}
+    required = schema.get("required")
+    required = [name for name in required if name in properties] if isinstance(required, (list, tuple)) else []
+    optional = [str(name) for name in properties if name not in required]
+    return {key: names[:_ARGUMENT_NAMES] for key, names in
+            (("required_arguments", required), ("optional_arguments", optional)) if names}
+
+
 def _listed_descriptor_wire(tool, *, include_schema: bool) -> dict[str, Any]:
-    compact = _compact_descriptor_wire(tool)
+    schema = dict(tool.input_schema)
+    compact = {**_compact_descriptor_wire(tool), **_argument_names(schema)}
     if not include_schema:
         return compact
-    schema = dict(tool.input_schema)
     try:
         size = len(json.dumps(schema, default=str))
     except (TypeError, ValueError):
         return compact
     if size > _INLINE_SCHEMA_CHARS:
         return compact
-    return {**compact, "input_schema": schema}
+    return {**_compact_descriptor_wire(tool), "input_schema": schema}
 
 
 async def _list_scoped_tools_impl(
@@ -665,6 +683,12 @@ async def _list_scoped_tools_impl(
     if any("input_schema" not in tool for tool in result["tools"]):
         result["schema_hint"] = ("For a missing schema call tool_search_describe_tool with source_ref "
                                  "and tool_name. Include target_label when multiple targets match.")
+    from openagent_core.read_convergence import repeated_search
+    exact = [tool for tool in page if tool.name == name]
+    if len(exact) == 1 and repeated_search(context.coalescing_key, name):
+        # Some models search for a tool again and again instead of calling it.
+        result["hint"] = (f"You already found {name}. A search does not run it. Call tool_search_call_tool with "
+                          f"{json.dumps({'tool_ref': exact[0].tool_ref})} and its args.")
     if not ranked and (query or "").strip():
         if source_ref is None:
             unavailable = await catalog.temporarily_unavailable_sources(context)
@@ -692,6 +716,42 @@ def _discovery_status(status, **fields):
                 "The source is temporarily unavailable. Do not retry immediately or switch targets.")
     return ToolResult(content=_json_dump({**result, "dispatched": False, "recovery": recovery}),
                       mcp_result={"isError": True})
+
+
+def _incomplete_call(tool, arguments, missing):
+    """Say what to correct. The tool did not run, so the same call is safe to repeat."""
+    from openagent_core.mcp._runtime.function import ToolResult
+    properties = tool.input_schema.get("properties")
+    unknown = [name for name in arguments if isinstance(properties, dict) and name not in properties]
+    return ToolResult(content=_json_dump({
+        "status": "invalid_arguments", "dispatched": False, "tool": tool.name, "missing": missing,
+        **({"unknown": unknown[:_ARGUMENT_NAMES]} if unknown else {}),
+        **_listed_schema(tool),
+        "recovery": "The tool did not run. Correct the arguments and call it again. "
+                    "Get a value you do not know from another tool or from the user.",
+    }), mcp_result={"isError": True})
+
+
+async def _name_as_reference(catalog, context, tool_ref):
+    """A model can pass the name of a tool as its reference. Show the right one and run nothing."""
+    if not isinstance(tool_ref, str) or catalog.reference_source(tool_ref) is not None:
+        return None
+    named = [tool for tool in await catalog.discover(context) if tool.name == tool_ref]
+    if not named:
+        return None
+    from openagent_core.mcp._runtime.function import ToolResult
+    return ToolResult(content=_json_dump({
+        "status": "invalid_reference", "dispatched": False,
+        "tools": [_compact_descriptor_wire(tool) for tool in named[:_INLINE_SCHEMA_PAGE]], "total": len(named),
+        "recovery": f"The tool did not run. {tool_ref} is a name, not a tool_ref. " + (
+            f"Call it with {json.dumps({'tool_ref': named[0].tool_ref})} and the same args." if len(named) == 1 else
+            "Several targets have this tool. Copy the tool_ref of the right one."),
+    }), mcp_result={"isError": True})
+
+
+def _listed_schema(tool):
+    listed = _listed_descriptor_wire(tool, include_schema=True)
+    return {key: listed[key] for key in ("input_schema", "required_arguments", "optional_arguments") if key in listed}
 
 
 async def _named_descriptor(catalog, context, source_ref, tool_name, target_label):
@@ -1206,7 +1266,7 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
     async def invoke_for_model(catalog, context, tool_ref, args):
         invocation = secrets.token_urlsafe(24)
         from openagent_core.capabilities import CapabilityUnavailable, PreDispatchReferenceError
-        from openagent_core.read_convergence import model_tool_request
+        from openagent_core.read_convergence import in_request_order, model_tool_request
         try:
             with model_tool_request(invocation):
                 # Resolve only the destination already bound to this reference.
@@ -1215,7 +1275,15 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
                 if binding := catalog.reference_target(tool_ref):
                     source, label, details = binding
                     target = {**details, "target_label": label, "source_ref": source}
-                value = await catalog.call_tool(tool_ref, _decode_tool_args(args), context, call_id=invocation)
+                if (named := await _name_as_reference(catalog, context, tool_ref)) is not None:
+                    return named
+                arguments = _decode_tool_args(args)
+                if missing := catalog.missing_arguments(tool_ref, arguments):
+                    descriptor = await catalog.discover_reference(tool_ref, context)
+                    if descriptor is not None:
+                        return _incomplete_call(descriptor, arguments, missing)
+                async with in_request_order(catalog.ordered_source(tool_ref)):
+                    value = await catalog.call_tool(tool_ref, arguments, context, call_id=invocation)
                 envelope = coerce_mcp_result_to_jsonable(value)
                 result = pages.first(envelope, context=context, tool_ref=tool_ref, invocation=invocation)
                 return await present_result(result, target)
@@ -1256,7 +1324,13 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
             if not isinstance(query, str) or len(query) > 512:
                 raise ValueError("query must be a string of at most 512 characters")
             from .ranking import filter_sources
-            sources = filter_sources(sources, query)
+            found = filter_sources(sources, query)
+            if sources and not found:
+                # Models often search here for a tool. Do not leave them with an empty list.
+                return {"sources": [], "next_offset": None, "hint": (
+                    "No source matched every word. Call tool_search_list_tools with the same query to find a "
+                    "tool, or call this tool without a query to list the sources.")}
+            sources = found
         page = collection_page(sources, offset, limit, page_character_budget())
         end = offset + len(page)
         if offset == 0 and end == len(sources):
@@ -1346,12 +1420,17 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
                 pages for a case-insensitive substring. Continue with the new cursor.
         """
         catalog, context = _authorized_catalog(pool)
+        from openagent_core.read_convergence import result_cursors
+        if tool_ref and result_cursors() == {}:
+            # No page exists in this run, so an invented cursor can only mean a new call.
+            result_cursor = result_query = None
         if result_cursor is not None:
             # Without a tool_ref this cannot be a new invocation, so arguments
             # repeated from the original call are ignored. With a tool_ref the
             # intent is ambiguous: say so instead of guessing.
             if tool_ref is not None:
-                raise ValueError("Pass only result_cursor to read another result page")
+                raise ValueError("Pass only result_cursor to read another result page. "
+                                 "To call the tool again, leave result_cursor out.")
             return await pages.next(result_cursor, catalog=catalog, context=context, query=result_query)
         if result_query is not None:
             raise ValueError("result_query requires a result_cursor, not a new invocation")

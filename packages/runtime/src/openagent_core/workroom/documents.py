@@ -209,6 +209,19 @@ class Decision:
         """A model conclusion can only name a source span or an allowed abstention."""
         return _answer(reading.conclusion(text), self.sources, self.unknown)
 
+    def settled(self, index, reply):
+        """Passages of a long page that need no second reader.
+
+        Another reader only ever adds filler to a clear selection. NONE is
+        different: it can hide the one line that matters, so it is checked again.
+        Rare names and codes from other pages are followed by pages.evidence().
+        """
+        if index >= len(self.pages) or self.pages[index].total == 1:
+            return None
+        page = self.pages[index]
+        found = _refs(_pointer(reply), page.stop - page.start)
+        return (", ".join(map(str, sorted(found))), "passage-references") if found else None
+
     def reconcile(self, index, first, second, *, computed=None, previous=()):
         if index < len(self.pages):
             page = self.pages[index]

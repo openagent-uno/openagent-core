@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
@@ -38,6 +40,8 @@ class _ToolTurn:
     dispatched: set[str] = field(default_factory=set)
     uncertain: set[bytes] = field(default_factory=set)
     cursors: dict[str, str] = field(default_factory=dict)
+    order: dict[str, asyncio.Lock] = field(default_factory=dict)
+    searches: set[tuple] = field(default_factory=set)
 
 
 _active = ContextVar("openagent_verified_reads", default=None)
@@ -69,6 +73,25 @@ def verified_read_turn(runtime, context, run_id):
 def model_desktop(invocation):
     state = _active.get()
     return state.desktop if state is not None and invocation in state.pending else None
+
+
+def in_request_order(source):
+    """Run the calls of one batch to this source one after the other, first asked first."""
+    state = _active.get()
+    if state is None or source is None:
+        return nullcontext()
+    return state.order.setdefault(source, asyncio.Lock())
+
+
+def repeated_search(*search):
+    """Whether this turn already made the same tool search."""
+    state = _active.get()
+    if state is None:
+        return False
+    repeated = search in state.searches
+    if len(state.searches) < 256:
+        state.searches.add(search)
+    return repeated
 
 
 def result_cursors():
@@ -181,7 +204,137 @@ def _obstacle_decision(messages, obstacles):
     return None
 
 
+_GATEWAY = ("tool_search_call_tool", "tool_search_call_named_tool")
+
+
+def _item(message):
+    """Which tool one discovered call used, and with which arguments."""
+    calls = message.tool_calls or []
+    if message.role != "assistant" or len(calls) != 1:
+        return None, None
+    function = calls[0].get("function") or {}
+    if function.get("name") not in _GATEWAY:
+        return None, None
+    try:
+        given = json.loads(function.get("arguments") or "")
+    except (TypeError, ValueError):
+        return None, None
+    if not isinstance(given, dict) or not (given.get("tool_ref") or given.get("tool_name")):
+        return None, None
+    return [given.get(k) for k in ("tool_ref", "source_ref", "tool_name", "target_label")], given.get("args")
+
+
+_TOGETHER = ("openagent_notice: Send the calls for all the remaining items together in your next reply, "
+             "unless one depends on the result of another.")
+
+
+_LABEL = 200
+
+
+def _request_of(call):
+    """The tool and the arguments of one call, looking through the discovery tools."""
+    function = call.get("function") or {}
+    try:
+        given = json.loads(function.get("arguments") or "{}")
+    except (TypeError, ValueError):
+        return None, None
+    if not isinstance(given, dict):
+        return None, None
+    if function.get("name") in _GATEWAY:
+        # A saved page is named by its cursor and its query.
+        args = given.get("args") or {k: given[k] for k in ("result_query", "result_cursor") if given.get(k)}
+        return tuple(str(given.get(k)) for k in ("tool_ref", "source_ref", "tool_name", "target_label")), args
+    return function.get("name"), given
+
+
+def _name_batched_results(messages):
+    """Say which call each result of a batch answers, if the result does not say it itself.
+
+    Providers link both by an ID, but the chat templates of many open models drop
+    it. The model then has to count positions and mixes up similar results. The
+    name comes first: behind a result, models read it as the name of the next one.
+    The same history always gives the same text, so prompt caches keep working.
+    """
+    asked, updated = {}, None
+    for index, message in enumerate(messages):
+        if message.role == "assistant":
+            asked = {}
+            requests = [(call.get("id"), *_request_of(call)) for call in message.tool_calls or [] if isinstance(call, dict)]
+            tools = [tool for _, tool, _ in requests]
+            for call_id, tool, arguments in requests:
+                if call_id and arguments and tools.count(tool) > 1:
+                    asked[call_id] = arguments
+        elif message.role == "tool" and message.tool_call_id in asked and isinstance(message.content, str):
+            arguments = asked[message.tool_call_id]
+            values = arguments.values() if isinstance(arguments, dict) else [arguments]
+            if all(isinstance(v, str) and len(v) > 2 and v in message.content for v in values):
+                continue
+            label = json.dumps(arguments, ensure_ascii=False, default=str)
+            label = label if len(label) <= _LABEL else label[:_LABEL] + "..."
+            updated = list(messages) if updated is None else updated
+            updated[index] = message.model_copy(update={"content": f"openagent_call: {label}\n{message.content}"})
+    return updated
+
+
+def _reports_error(text):
+    """A tool can report a failure inside an ordinary result. This only withholds advice."""
+    if not isinstance(text, str):
+        return True
+    if not text.lstrip().startswith("{") or len(text) > 10_000:
+        return False
+    for read in (json.loads, ast.literal_eval):  # a mapping can also arrive as Python text
+        try:
+            value = read(text.strip())
+            break
+        except (ValueError, SyntaxError, RecursionError, MemoryError):
+            value = None
+    if isinstance(value, dict) and isinstance(value.get("result"), dict):
+        value = value["result"]
+    return isinstance(value, dict) and any(value.get(key) for key in ("error", "isError", "error_code"))
+
+
+def _one_by_one(request, state):
+    """Ask for a batch when the model spends a whole decision on each item of a list.
+
+    The note goes behind the newest result and is not stored, so the provider
+    can still read everything before it from its cache.
+    """
+    messages = request.get("messages") or []
+    seen, tool, index = [], None, len(messages)
+    while index >= 2 and len(seen) < 5:
+        assistant, result = messages[index - 2:index]
+        used, arguments = _item(assistant)
+        if (used is None or result.role != "tool" or result.tool_call_error or (tool and used != tool)
+                or _reports_error(result.content)
+                or assistant.tool_calls[0].get("id") != result.tool_call_id or arguments in seen):
+            break
+        tool = used
+        seen.append(arguments)
+        index -= 2
+    # A model that ignored the note does not need it forever.
+    if not 2 <= len(seen) <= 4:
+        return request
+    # Computer input and declared effects often depend on what happened before.
+    catalog = getattr(state.identity[0], "capabilities", None)
+    if catalog is None or catalog.keeps_order(tool_ref=tool[0], source_id=tool[1], name=tool[2]):
+        return request
+    updated = list(messages)
+    updated[-1] = updated[-1].model_copy(update={"content": (
+        f"{updated[-1].content}\n\n{_TOGETHER}")})
+    return {**request, "messages": updated}
+
+
 async def decision_after_reads(request, *, schema_transport=False):
+    guided, final = await _decision_after_reads(request, schema_transport=schema_transport)
+    state = _active.get()
+    if guided is request and state and request.get("tools") and request.get("tool_choice") in (None, "auto"):
+        guided = _one_by_one(request, state)
+    if state and (named := _name_batched_results(guided.get("messages") or [])):
+        guided = {**guided, "messages": named}
+    return guided, final
+
+
+async def _decision_after_reads(request, *, schema_transport=False):
     state = _active.get()
     if not state or not request.get("tools") or request.get("tool_choice") not in (None, "auto"):
         return request, False

@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.17](releases/v1.2.17.md) needs fewer calls and tokens, and keeps large results and exact names available. See the [measurements](qualification/efficiency.md).
+
 [Core 1.2.16](releases/v1.2.16.md) reads long private files, checks answers against passages, waits for events and refuses cut-off actions. See the [qualification](qualification/verified-work.md).
 
 [Core 1.2.15](releases/v1.2.15.md) cross-checks multi-document answers. See the [paired model trials](qualification/semantic-reading.md).

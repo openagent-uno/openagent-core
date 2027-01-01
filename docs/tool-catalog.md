@@ -12,6 +12,7 @@ description metadata without replacing adapters, schemas or invocation routing.
 By default, the model receives four discovery functions:
 
 - `tool_search_list_servers()` returns authorized source references and target labels.
+  A `query` that matches no source returns a hint to search the tools instead.
 - `tool_search_list_tools(source_ref?, query?, limit?, offset?)` returns a compact,
   ranked page of opaque references. [Short pages and unique exact names](discovery-presentation.md#schemas-in-short-pages-and-exact-searches)
   can include `input_schema`. Narrow large sources with an exact name or
@@ -239,12 +240,71 @@ Pages hold up to 20 items and aim for an 8,000-character budget. Items stay
 intact and the provider ceiling still applies to an exceptionally large item
 or a response whose scalar fields already exceed the ceiling.
 
+Since 1.2.17 a long text is paged as well, for example a complete log or
+document. Text stays whole while the result fits the provider ceiling (50,000
+characters by default). Past it, earlier versions cut the middle out for good.
+Now the model receives the first 8,000 characters and a cursor. The entry
+carries `"unit": "characters"`. The next page returns `text`, `offset` and
+`total`. With `result_query` each item is a match with two lines on each side,
+from anywhere in the saved text. If no line contains the whole phrase, the lines
+with the most of its words are returned, and a notice says so. The exact next
+call is repeated after the text, where the model sees it last. The same run, authority and binding rules
+apply, and no file is written.
+
 The runtime stores the original result in its invocation ledger. Reading a
 page uses that saved result, revalidates session access and the exact live tool
 binding, and never repeats the action. Cursors belong to the originating run
 and authority and expire when it ends. Hosts without a saved-invocation
-reader keep the original response. Programmatic calls, artifacts, media and
-opaque text keep their existing wire contracts.
+reader keep the original response. Programmatic calls, artifacts and media
+keep their existing wire contracts.
+
+## Several calls in one reply
+
+A model can ask for several tools in one reply, and they run at the same time.
+Since 1.2.17 calls in one reply that act on a computer, or whose definition
+declares trusted effects, run one after the other for each source, in the order the
+model wrote them. Reads still overlap.
+
+Small models often ask for the items of a list one at a time and send the whole
+conversation again for each item. After two such decisions with the same tool,
+Core adds one line behind the newest result that asks for the remaining items
+together. The line is not stored and does not change what the provider has
+cached before it. Core leaves it out for tools on a computer or with declared
+effects, after a result that reports an error, and once the model has ignored it
+three times.
+
+A result of such a batch often does not say which item it belongs to. Providers
+link a result to its call by an ID, but the chat templates of many open models
+drop the ID, and the model then mixes up similar results. When one reply holds
+several calls to the same tool, Core puts a line such as
+`openagent_call: {"parcel": "P03"}` above each result that does not name its
+arguments itself. This line exists only in the model request. The stored result
+stays as the tool returned it.
+
+## Calls with a missing argument (1.2.17)
+
+A call that leaves out a required argument does not run. The reply has
+`status: invalid_arguments`, `dispatched: false`, the missing and unknown names
+and the schema, so the model can correct it at once. Earlier the tool ran, its
+failure counted as an unconfirmed outcome, and the model was told not to repeat
+the action. An argument with a default is not required. The check looks at names
+only. The tool still validates the values.
+
+A call that passes the name of a tool as `tool_ref` does not run either. The reply
+has `status: invalid_reference` and the current reference of each authorized tool
+with that name. Core never chooses the tool itself.
+
+Compact list entries without `input_schema` carry the names in
+`required_arguments` and `optional_arguments`, at most twelve in each. The full
+schema stays one call away.
+
+A second search for the exact name of a tool in one turn returns a `hint` with the
+call that runs it. Some small models otherwise keep searching for the tool and
+never call it.
+
+A `result_cursor` sent together with a `tool_ref` is ignored while the run has no
+saved page, because it can only be invented. Once a page exists the call is
+refused as ambiguous, as before.
 
 ## Recovering from failed model requests
 
