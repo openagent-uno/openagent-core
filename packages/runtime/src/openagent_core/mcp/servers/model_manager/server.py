@@ -93,7 +93,7 @@ async def list_providers() -> list[dict[str, Any]]:
     rows = await db.list_providers()
     # Count models per provider in a single GROUP BY so this tool stays
     # O(1) queries regardless of how many provider rows exist.
-    conn = await db._ensure_connected()
+    conn = await db._catalog_reader()
     cursor = await conn.execute(
         "SELECT provider_id, COUNT(*) FROM models GROUP BY provider_id"
     )
@@ -448,7 +448,7 @@ async def remove_model(model_id: int) -> dict[str, Any]:
     if existing is None:
         raise ValueError(f"Model id={model_id} not found")
     # Count remaining enabled (model AND its provider enabled).
-    conn = await db._ensure_connected()
+    conn = await db._catalog_reader()
     cursor = await conn.execute(
         "SELECT COUNT(*) FROM models m "
         "JOIN providers p ON p.id = m.provider_id "

@@ -1231,6 +1231,8 @@ class MemoryDB:
         self._scope_reads: dict[tuple, asyncio.Task] = {}
         self._scope_tasks: set[asyncio.Task] = set()
         self._conn: aiosqlite.Connection | None = None
+        # Reads providers, models and MCP servers: see ``_catalog_reader``.
+        self._catalog_conn: aiosqlite.Connection | None = None
         self._owns_connection = True
         # Monotonic time at which the shared connection was first seen inside
         # a transaction; reset whenever it is seen outside one.
@@ -1268,12 +1270,14 @@ class MemoryDB:
         except BaseException:
             # A failed/cancelled bootstrap never exposes a half-open database
             # or leaves an aiosqlite worker pinning its transaction/process.
-            connection, self._conn = self._conn, None
-            if connection is not None:
-                try:
-                    await asyncio.shield(connection.close())
-                except BaseException:
-                    logger.debug("Failed database bootstrap cleanup", exc_info=True)
+            opened = (self._catalog_conn, self._conn)
+            self._catalog_conn = self._conn = None
+            for connection in opened:
+                if connection is not None:
+                    try:
+                        await asyncio.shield(connection.close())
+                    except BaseException:
+                        logger.debug("Failed database bootstrap cleanup", exc_info=True)
             raise
 
     def _open_connection(self, *, timeout: float):
@@ -1292,6 +1296,13 @@ class MemoryDB:
         # connect waits a few seconds instead of deadlocking the event loop.
         self._conn = await self._open_connection(timeout=sqlite_busy_timeout_s())
         self._conn.row_factory = aiosqlite.Row
+        # Every coroutine reads through this connection. A read that stays
+        # unfinished between two steps of the worker keeps the snapshot of
+        # that moment for all of them. Reads that fit the read-ahead end in
+        # the step that runs them: see ``shared_reads`` for the ones that do not.
+        from openagent_core.memory.shared_reads import finish_started_reads
+
+        await finish_started_reads(self._conn)
         # ``busy_timeout`` gives the same guarantee at every subsequent
         # statement on this connection — not just the initial open.
         #
@@ -1411,6 +1422,42 @@ class MemoryDB:
         except Exception as exc:  # shadow reads remain legacy-safe
             await self._conn.rollback()
             logger.warning("operational storage startup reconciliation failed: %s", exc)
+        await self._open_catalog_reader()
+
+    async def _open_catalog_reader(self) -> None:
+        """Open the connection that reads providers, models and MCP servers.
+
+        Their writes commit on short connections of their own
+        (``_isolated_write``), and the code that made one reads the catalog
+        back at once. On the shared connection that read can miss the commit
+        while any other coroutine keeps a statement open there. This
+        connection reads each whole result in the step that runs its
+        statement, so it never has an open statement and each read sees every
+        commit made before it. It only reads.
+
+        A private in-memory database has no snapshots to fall behind, and a
+        borrowed connection reads inside its host's transaction: both keep
+        reading the catalog through their one connection.
+        """
+        if self._memory_uri is not None:
+            return
+        from openagent_core.memory.shared_reads import finish_started_reads
+
+        reader = await self._open_connection(timeout=sqlite_busy_timeout_s())
+        try:
+            reader.row_factory = aiosqlite.Row
+            await reader.execute(f"PRAGMA busy_timeout = {sqlite_busy_timeout_ms()}")
+            await reader.execute("PRAGMA query_only = ON")
+            await finish_started_reads(reader, budget=None)
+        except BaseException:
+            await asyncio.shield(reader.close())
+            raise
+        self._catalog_conn = reader
+
+    async def _catalog_reader(self) -> aiosqlite.Connection:
+        """The connection for a read of providers, models or MCP servers."""
+        conn = await self._ensure_connected()
+        return self._catalog_conn or conn
 
 
 
@@ -2747,6 +2794,9 @@ class MemoryDB:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        catalog, self._catalog_conn = self._catalog_conn, None
+        if catalog is not None:
+            await catalog.close()
         if self._conn:
             if self._owns_connection:
                 await self._conn.close()
@@ -5964,7 +6014,7 @@ class MemoryDB:
         return d
 
     async def list_mcps(self, enabled_only: bool = False) -> list[dict]:
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         if enabled_only:
             cursor = await conn.execute(
                 "SELECT * FROM mcps WHERE enabled = 1 ORDER BY name ASC"
@@ -5975,7 +6025,7 @@ class MemoryDB:
         return [self._row_to_mcp(r) for r in rows]
 
     async def get_mcp(self, name: str) -> dict | None:
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute("SELECT * FROM mcps WHERE name = ?", (name,))
         row = await cursor.fetchone()
         return self._row_to_mcp(row) if row else None
@@ -6078,7 +6128,7 @@ class MemoryDB:
         it increases. 0.0 when the table is empty — first boot will see
         a bump to the bootstrap write and reload once, which is fine.
         """
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute("SELECT MAX(CAST(updated_at AS REAL)) FROM mcps")
         row = await cursor.fetchone()
         return _as_epoch(row[0]) if row else 0.0
@@ -6120,7 +6170,7 @@ class MemoryDB:
         framework: str | None = None,
         kind: str | None = None,
     ) -> list[dict[str, Any]]:
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         clauses: list[str] = []
         params: list[Any] = []
         if enabled_only:
@@ -6141,7 +6191,7 @@ class MemoryDB:
 
     async def get_provider(self, provider_id: int) -> dict[str, Any] | None:
         """Fetch one provider row by its surrogate id."""
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             "SELECT * FROM providers WHERE id = ?", (int(provider_id),),
         )
@@ -6152,7 +6202,7 @@ class MemoryDB:
         self, name: str, framework: str,
     ) -> dict[str, Any] | None:
         """Fetch the provider row for a (name, framework) pair."""
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             "SELECT * FROM providers WHERE name = ? AND framework = ?",
             (name, framework),
@@ -6327,7 +6377,7 @@ class MemoryDB:
             )
 
     async def providers_max_updated(self) -> float:
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute("SELECT MAX(CAST(updated_at AS REAL)) FROM providers")
         row = await cursor.fetchone()
         return _as_epoch(row[0]) if row else 0.0
@@ -6359,7 +6409,7 @@ class MemoryDB:
         enabled_only: bool = False,
         kind: str | None = None,
     ) -> list[dict]:
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         clauses: list[str] = []
         params: list[Any] = []
         if provider_id is not None:
@@ -6388,7 +6438,7 @@ class MemoryDB:
         """
         if kind not in ("tts", "stt"):
             raise ValueError(f"latest_audio_model: invalid kind {kind!r}")
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             self._ENRICHED_MODEL_SELECT
             + " WHERE m.kind = ? AND m.enabled = 1 AND p.enabled = 1"
@@ -6458,7 +6508,7 @@ class MemoryDB:
         This is the shape consumed by ``iter_configured_models`` and the REST
         ``/api/models`` list endpoint.
         """
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         clauses: list[str] = []
         params: list[Any] = []
         if enabled_only:
@@ -6492,7 +6542,7 @@ class MemoryDB:
         REST read / create / update / toggle handlers to avoid
         scanning the full catalog for one row.
         """
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             f"{self._ENRICHED_MODEL_SELECT} WHERE m.id = ?",
             (int(model_id),),
@@ -6515,7 +6565,7 @@ class MemoryDB:
         with no models still shows up (important for the UI's "empty
         provider" state).
         """
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         # LLM-dispatch hydration must skip TTS/STT model rows (they share
         # the table but route through LiteLLM, not the LLM frameworks).
         # The discriminator lives on ``models.kind``. The deprecated provider
@@ -6591,7 +6641,7 @@ class MemoryDB:
 
     async def get_model(self, model_id: int) -> dict | None:
         """Fetch one model row by its surrogate id."""
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             "SELECT * FROM models WHERE id = ?", (int(model_id),),
         )
@@ -6602,7 +6652,7 @@ class MemoryDB:
         self, provider_id: int, model: str,
     ) -> dict | None:
         """Fetch a model row by its (provider_id, bare model) pair."""
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             "SELECT * FROM models WHERE provider_id = ? AND model = ?",
             (int(provider_id), model),
@@ -6626,7 +6676,7 @@ class MemoryDB:
         framework = framework_of(runtime_id)
         provider_name, model = split_runtime_id(runtime_id)
         canonical_id = f"{provider_name}:{model}"
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             f"{self._ENRICHED_MODEL_SELECT} "
             "WHERE p.name = ? AND p.framework = ? AND m.model IN (?, ?, ?) "
@@ -6786,7 +6836,7 @@ class MemoryDB:
             await conn.execute("DELETE FROM models WHERE id = ?", (int(model_id),))
 
     async def models_max_updated(self) -> float:
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute("SELECT MAX(CAST(updated_at AS REAL)) FROM models")
         row = await cursor.fetchone()
         return _as_epoch(row[0]) if row else 0.0
@@ -6802,7 +6852,7 @@ class MemoryDB:
         parent provider to be enabled — a model under a disabled
         provider can't dispatch anyway.
         """
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             "SELECT "
             "  COALESCE((SELECT MAX(CAST(updated_at AS REAL)) FROM mcps), 0), "
