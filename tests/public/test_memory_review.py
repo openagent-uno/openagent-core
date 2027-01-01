@@ -817,6 +817,7 @@ async def test_no_review_is_owed_for_a_turn_whose_end_the_journal_did_not_take(t
         await c.say(session, "Nothing marks where this turn ended")
         await asyncio.sleep(.1)
         assert not c.waiting and not c.reviews and session._memory_turn is None
+        assert not c.logged("memory_review.start") and not c.logged("memory_review.done")
         assert session._memory_open is True  # the stretch goes on: no boundary was written
 
 
@@ -1609,7 +1610,8 @@ async def test_a_review_that_outlasts_the_grace_is_cancelled_and_its_turns_stay_
         await asyncio.wait_for(c.provider.reviewing.wait(), 10)
         running = c.pending().task
         started = asyncio.get_running_loop().time()
-        await c.agent.drain_memory_reviews(.3)
+        async with asyncio.timeout(5):
+            await c.agent.drain_memory_reviews(.3)
         assert .25 <= asyncio.get_running_loop().time() - started < 2
         assert running.cancelled() and not c.waiting and await position(c) == 0
         assert await rows(c, "SELECT session_id FROM sessions WHERE session_id != 's'") == []
