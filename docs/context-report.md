@@ -25,3 +25,25 @@ next message never waits for the measurement of the previous turn; see
 Regression coverage is in `tests/public/test_async_context_report.py`: complete
 report parity and freshness, event-loop availability, runtime context, worker
 cancellation, empty/error fallbacks, lazy refresh and post-read authorization.
+
+## Token vocabulary on a host without outbound access
+
+Token counts use the `tiktoken` encoding of the model. The first use of an
+encoding reads its vocabulary from the cache directory (`TIKTOKEN_CACHE_DIR`,
+else the temporary directory) and downloads it when the cache lacks it. The
+download has no time limit of its own, so the loader bounds it:
+
+- one load waits at most 8 seconds; counts that arrive together share it;
+- when the load fails or does not answer in time, counts are estimated from
+  the text length (four characters per token) and one warning names
+  `TIKTOKEN_CACHE_DIR`;
+- the vocabulary is asked for again after 10 minutes, never by every count,
+  and never while an earlier download still hangs;
+- a download that ends after the wait is used by the next count;
+- a missing `tiktoken` package is reported once per model and is not retried.
+
+The report therefore always returns, with estimated figures when the
+vocabulary is absent. An image or host that must count exactly without
+outbound access stores the vocabulary at build time and sets
+`TIKTOKEN_CACHE_DIR` to that directory. Regression coverage:
+`tests/public/test_tokenizer_unavailable.py`.

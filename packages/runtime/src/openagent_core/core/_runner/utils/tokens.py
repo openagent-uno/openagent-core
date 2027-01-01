@@ -1,5 +1,7 @@
 import json
 import math
+import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
@@ -18,21 +20,95 @@ DEFAULT_IMAGE_WIDTH = 1024
 DEFAULT_IMAGE_HEIGHT = 1024
 
 
+# The first use of an encoding downloads its vocabulary unless a cache holds it
+# (``TIKTOKEN_CACHE_DIR``, or the temporary directory). The download has no time
+# limit of its own: on a host whose outbound traffic is dropped it would hold
+# the calling worker for minutes, and a failed one would be tried again by
+# every count. So one load waits this long at most ...
+_TIKTOKEN_LOAD_SECONDS = 8.0
+# ... and after a load that failed or ran out of time, counts use the estimate
+# for this long before the vocabulary is asked for again.
+_TIKTOKEN_RETRY_SECONDS = 600.0
+_tiktoken_retry_at = 0.0
+_tiktoken_encodings: Dict[str, Any] = {}
+# One load per encoding at a time. A download that never ends keeps its thread;
+# a later count must wait for that one, not start another beside it.
+_tiktoken_loads: Dict[str, Tuple[threading.Thread, Dict[str, Any]]] = {}
+_tiktoken_lock = threading.Lock()
+
+
 # Different models use different encodings
 @lru_cache(maxsize=16)
-def _get_tiktoken_encoding(model_id: str):
-    model_id = model_id.lower()
-    try:
-        import tiktoken
+def _load_tiktoken_encoding(model_id: str):
+    import tiktoken
 
-        try:
-            # Use model-specific encoding
-            return tiktoken.encoding_for_model(model_id)
-        except KeyError:
-            return tiktoken.get_encoding("o200k_base")
-    except ImportError as e:
-        log_warning(f"tiktoken not installed. Please install it using `pip install tiktoken`.: {str(e)}")
+    try:
+        # Use model-specific encoding
+        return tiktoken.encoding_for_model(model_id)
+    except KeyError:
+        return tiktoken.get_encoding("o200k_base")
+
+
+def _get_tiktoken_encoding(model_id: str):
+    """The encoding for *model_id*, or ``None`` when it cannot be had now.
+
+    ``None`` makes the caller estimate from the text length. It never raises
+    and never waits longer than ``_TIKTOKEN_LOAD_SECONDS``.
+    """
+    global _tiktoken_retry_at
+    model_id = model_id.lower()
+    with _tiktoken_lock:
+        if model_id in _tiktoken_encodings:
+            return _tiktoken_encodings[model_id]
+        if time.monotonic() < _tiktoken_retry_at:
+            return None
+        load = _tiktoken_loads.get(model_id)
+        if load is None:
+            outcome: Dict[str, Any] = {}
+
+            def run() -> None:
+                try:
+                    encoding = _load_tiktoken_encoding(model_id)
+                except BaseException as e:  # noqa: BLE001 - reported by the thread that waits
+                    outcome["error"] = e
+                    with _tiktoken_lock:
+                        _tiktoken_loads.pop(model_id, None)
+                    return
+                # Stored here, not by the caller: a load that outlives the wait
+                # still serves every later count.
+                with _tiktoken_lock:
+                    _tiktoken_encodings[model_id] = outcome["encoding"] = encoding
+                    _tiktoken_loads.pop(model_id, None)
+
+            # A daemon thread: a download that never ends must not keep the process alive.
+            worker = threading.Thread(target=run, name="tiktoken-load", daemon=True)
+            load = _tiktoken_loads[model_id] = (worker, outcome)
+            worker.start()
+    worker, outcome = load
+    worker.join(_TIKTOKEN_LOAD_SECONDS)
+    if "encoding" in outcome:
+        return outcome["encoding"]
+    error = outcome.get("error")
+    with _tiktoken_lock:
+        if isinstance(error, ImportError):
+            known = model_id in _tiktoken_encodings
+            _tiktoken_encodings[model_id] = None
+        else:
+            known = time.monotonic() < _tiktoken_retry_at
+            _tiktoken_retry_at = time.monotonic() + _TIKTOKEN_RETRY_SECONDS
+    if known:
+        # Another count waited on the same load and has reported it.
         return None
+    if isinstance(error, ImportError):
+        log_warning(f"tiktoken not installed. Please install it using `pip install tiktoken`.: {str(error)}")
+        return None
+    cause = type(error).__name__ if error is not None else f"no answer in {_TIKTOKEN_LOAD_SECONDS:g} s"
+    log_warning(
+        f"tiktoken vocabulary unavailable ({cause}); token counts are estimated from the text length "
+        f"for the next {_TIKTOKEN_RETRY_SECONDS:g} s. A host without outbound access needs the vocabulary "
+        "in TIKTOKEN_CACHE_DIR."
+    )
+    return None
 
 
 @lru_cache(maxsize=16)
