@@ -101,6 +101,29 @@ class AccountRoutes:
     available: Any = None
     models: dict[str, Any] = field(default_factory=dict)
 
+    def _candidate(self, primary, runtime_id):
+        if runtime_id == self.requested:
+            return primary
+        if runtime_id not in self.models:
+            self.models[runtime_id] = self.build(runtime_id)
+        candidate = self.models[runtime_id]
+        retry = getattr(primary, "_openagent_recovery", None)
+        if retry is None:
+            return candidate
+        from .output_limits import has_explicit_limit, model_for_attempt, request_limit
+
+        attempt, room, usage = retry
+        if attempt and has_explicit_limit(candidate):
+            return None
+        check = getattr(self.guard, "recovery_allowance", None)
+        if check is not None and usage is not None:
+            allowance = check(runtime_id, *usage)
+            if allowance is not None:
+                if allowance <= 0 or (attempt and request_limit(candidate, attempt) is None):
+                    return None
+                room = min(room, allowance) if room is not None else allowance
+        return model_for_attempt(candidate, attempt, max_tokens=room)
+
     def candidates(self, primary):
         blocked = self.guard.blocked_runtime_ids(self.entries) if self.guard is not None else set()
         for entry in self.entries:
@@ -108,12 +131,9 @@ class AccountRoutes:
                 continue
             if self.available is not None and not self.available(entry.runtime_id):
                 continue
-            if entry.runtime_id == self.requested:
-                yield entry.runtime_id, primary
-            else:
-                if entry.runtime_id not in self.models:
-                    self.models[entry.runtime_id] = self.build(entry.runtime_id)
-                yield entry.runtime_id, self.models[entry.runtime_id]
+            candidate = self._candidate(primary, entry.runtime_id)
+            if candidate is not None:
+                yield entry.runtime_id, candidate
 
 
     async def acandidates(self, primary):
@@ -124,12 +144,9 @@ class AccountRoutes:
                 continue
             if self.available is not None and not await run_sync(self.available, entry.runtime_id):
                 continue
-            if entry.runtime_id == self.requested:
-                yield entry.runtime_id, primary
-            else:
-                if entry.runtime_id not in self.models:
-                    self.models[entry.runtime_id] = self.build(entry.runtime_id)
-                yield entry.runtime_id, self.models[entry.runtime_id]
+            candidate = self._candidate(primary, entry.runtime_id)
+            if candidate is not None:
+                yield entry.runtime_id, candidate
 
 
 def _can_retry(error):

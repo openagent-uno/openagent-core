@@ -21,7 +21,7 @@ from openagent_core.models.providers.google.utils import MALFORMED_FUNCTION_CALL
 from openagent_core.models.providers.message import Citations, Message, UrlCitation
 from openagent_core.models.providers.metrics import MessageMetrics
 from openagent_core.models.providers.response import ModelResponse
-from openagent_core.models.providers.truncation import cut_reason
+from openagent_core.models.providers.truncation import cut_reason, token_limit_reason
 from openagent_core.core._run_state.agent import RunOutput
 from openagent_core.mcp._runtime.function import Function
 from openagent_core.core._runner.utils.gemini import (
@@ -331,7 +331,7 @@ class Gemini(Model):
             if isinstance(self.generation_config, GenerateContentConfig):
                 config = self.generation_config.model_dump()
             else:
-                config = self.generation_config
+                config = dict(self.generation_config)
         else:
             config = {}
 
@@ -344,7 +344,9 @@ class Gemini(Model):
                 "temperature": self.temperature,
                 "top_p": self.top_p,
                 "top_k": self.top_k,
-                "max_output_tokens": self.max_output_tokens,
+                "max_output_tokens": (
+                    self.max_output_tokens if self.max_output_tokens is not None else config.get("max_output_tokens")
+                ),
                 "stop_sequences": self.stop_sequences,
                 "logprobs": self.logprobs,
                 "presence_penalty": self.presence_penalty,
@@ -1179,6 +1181,7 @@ class Gemini(Model):
         if response.candidates and len(response.candidates) > 0:
             candidate = response.candidates[0]
             model_response.output_cut = cut_reason(candidate.finish_reason)
+            model_response.output_limited = token_limit_reason(candidate.finish_reason)
 
             # Raise if the request failed because of a malformed function call
             if hasattr(candidate, "finish_reason") and candidate.finish_reason:
@@ -1343,6 +1346,7 @@ class Gemini(Model):
         if response_delta.candidates and len(response_delta.candidates) > 0:
             candidate = response_delta.candidates[0]
             model_response.output_cut = cut_reason(candidate.finish_reason)
+            model_response.output_limited = token_limit_reason(candidate.finish_reason)
             candidate_content = candidate.content
 
             # Raise if the request failed because of a malformed function call

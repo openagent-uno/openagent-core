@@ -1616,7 +1616,8 @@ class NativeProvider(ProviderResources, BaseModel):
             # _resolve_max_context already looks first. Without this the qwen
             # row declared 40960 and compaction still budgeted against the
             # 200k default, so history overflowed before it ever compacted.
-            declared_context = (self._model_row_metadata() or {}).get("context")
+            row_metadata = self._model_row_metadata()
+            declared_context = row_metadata.get("context")
             if isinstance(declared_context, (int, float)) and declared_context > 0:
                 try:
                     model.context_window = int(declared_context)
@@ -1657,6 +1658,10 @@ class NativeProvider(ProviderResources, BaseModel):
             model._openagent_requires_admission = distributed
             model._openagent_health_scope = str(self._db_path) if self._db_path else f'catalog:{id(self._providers_config)}'
             source = self._provider_config()
+            from .output_limits import configure_output_limit
+            catalog_metadata = (catalog_entry.metadata or {}) if catalog_entry else {}
+            configure_output_limit(model, {"name": provider_name, **source}, {**catalog_metadata, **row_metadata})
+            model._openagent_budget_guard = self._account_budget_guard
             meta = source.get("metadata") or {}
             model._openagent_connection_key = (
                 (meta.get("vendor"), str(getattr(getattr(subscription, "settings", None), "creds_file", source.get("base_url"))),

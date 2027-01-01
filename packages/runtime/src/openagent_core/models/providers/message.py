@@ -109,6 +109,8 @@ class Message(BaseModel):
     stop_after_tool_call: bool = False
     # The provider stopped before this message was complete. Lives only for the run.
     output_cut: bool = Field(default=False, exclude=True)
+    # Only a provider-confirmed generation limit permits more output.
+    output_limited: Optional[bool] = Field(default=None, exclude=True)
     # When True, the message will be added to the agent's memory.
     add_to_agent_memory: bool = True
     # This flag is enabled when a message is fetched from the agent's memory.

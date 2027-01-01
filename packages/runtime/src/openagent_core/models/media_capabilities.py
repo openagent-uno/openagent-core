@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from .output_limits import advertised_limit
 from .video_frames import FfmpegVideoFrameExtractor, MAX_VIDEO_PREVIEWS_PER_TURN
 
 
@@ -231,6 +232,7 @@ def refreshed_model_metadata(
     out = dict(metadata or {})
     if out.get(MODALITIES_SOURCE_KEY) == "manual":
         return out
+    out.update(advertised_limit(discovered))
     declared = declared_capabilities(discovered)
     if "capabilities" in declared:
         out["capabilities"] = declared["capabilities"]

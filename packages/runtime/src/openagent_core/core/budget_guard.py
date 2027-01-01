@@ -504,6 +504,41 @@ class BudgetGuard:
                 keys.add((st.scope_kind, st.scope_value))
         return keys
 
+    @property
+    def has_output_rules(self) -> bool:
+        return bool(self._snapshot)
+
+    def recovery_allowance(self, runtime_id: str, input_tokens: int, output_tokens: int,
+                           next_input: int) -> int | None:
+        """Output affordable for the next call, including this turn's unposted usage."""
+        if not self._snapshot:
+            return None
+        from types import SimpleNamespace
+        from openagent_core.models.catalog import get_model_pricing, iter_configured_models
+
+        entry = next((e for e in iter_configured_models(self._providers_config) if e.runtime_id == runtime_id),
+                     SimpleNamespace(runtime_id=runtime_id, provider=runtime_id.split(":", 1)[0]))
+        keys = budget_scope_keys(entry, self._providers_config) | {("global", "")}
+        now = time.time()
+        ceilings = []
+        for state in self._snapshot:
+            if (state.scope_kind, state.scope_value) not in keys or not state.window_start <= now < state.window_end:
+                continue
+            remaining = state.amount - state.spend
+            if remaining <= 0 or state.over:
+                return 0
+            if state.metric == "tokens":
+                ceilings.append(int(remaining) - input_tokens - output_tokens - next_input)
+            else:
+                pricing = get_model_pricing(runtime_id, self._providers_config)
+                rate = pricing["output_cost_per_million"]
+                left = remaining * 1_000_000 - (input_tokens + next_input) * pricing["input_cost_per_million"]
+                if left <= 0:
+                    return 0
+                if rate > 0:
+                    ceilings.append(int(left / rate) - output_tokens)
+        return min(ceilings, default=None)
+
     def blocked_runtime_ids(self, entries) -> set[str]:
         """Concrete runtime_ids to exclude from ``entries`` — the UNION of what
         every tripped rule blocks (a global rule blocks all; a provider rule all

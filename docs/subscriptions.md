@@ -23,6 +23,13 @@ conservative `settings_schema`; hosts should render these fields instead of
 assuming every adapter supports temperature, reasoning or output-token limits.
 Existing unchanged overrides remain editable without destructive migration.
 
+For Claude subscriptions, older registrations include the historical
+`default_max_tokens` value of 16,384. Core treats that default as automatic
+on recognized models. Set a model's `max_tokens` to 16,384 to pin that value.
+Other configured provider defaults remain in effect. Codex subscriptions
+choose their own generation limit and reject a wire override. See
+[output recovery](final-answer.md#when-a-model-reaches-its-output-limit).
+
 Runtime identities are `<connection-name>:<model-id>`. A model id may contain
 slashes or effort suffixes; only a prefix matching the actual connection is
 already qualified. Separate accounts therefore never share runtime identities

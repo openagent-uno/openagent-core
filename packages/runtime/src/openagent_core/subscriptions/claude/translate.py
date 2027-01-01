@@ -33,6 +33,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from .cc_anthropic import CLAUDE_CODE_SYSTEM_PREFIX, billing_block
 from ..response_format import output_format
 from openagent_core.models.connections import subscription_model_id
+from openagent_core.models.output_limits import claude_default_limit
 
 logger = logging.getLogger("claude_sub_proxy.translate")
 
@@ -74,7 +75,8 @@ _STOP_MAP = {
     "tool_use": "tool_calls",
     "stop_sequence": "stop",
     "pause_turn": "stop",
-    "refusal": "stop",
+    "refusal": "content_filter",
+    "model_context_window_exceeded": "content_filter",
 }
 
 
@@ -141,9 +143,11 @@ def openai_to_anthropic(
         if isinstance(_last_block, dict) and _last_block.get("type") in ("text", "tool_result", "tool_use"):
             _last_block["cache_control"] = {"type": "ephemeral"}
 
+    model = _upstream_model(req.get("model", ""), model_map)
     payload: Dict[str, Any] = {
-        "model": _upstream_model(req.get("model", ""), model_map),
-        "max_tokens": int(req.get("max_tokens") or req.get("max_completion_tokens") or default_max_tokens),
+        "model": model,
+        "max_tokens": int(req.get("max_tokens") or req.get("max_completion_tokens")
+                          or claude_default_limit(model, default_max_tokens)),
         "system": [billing_block()],
         "messages": convo,
     }

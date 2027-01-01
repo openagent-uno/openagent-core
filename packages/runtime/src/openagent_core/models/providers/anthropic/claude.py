@@ -13,7 +13,7 @@ from openagent_core.models.providers.base import Model
 from openagent_core.models.providers.message import Citations, DocumentCitation, Message, UrlCitation
 from openagent_core.models.providers.metrics import MessageMetrics
 from openagent_core.models.providers.response import ModelResponse
-from openagent_core.models.providers.truncation import cut_reason
+from openagent_core.models.providers.truncation import cut_reason, token_limit_reason
 from openagent_core.core._run_state.agent import RunOutput
 from openagent_core.mcp._runtime.function import Function
 from openagent_core.core._runner.utils.log import log_debug, log_error, log_warning
@@ -75,6 +75,10 @@ except ImportError as e:
 # is a hard 400. Every breakpoint this class places is counted against this cap
 # before it is placed — see ``_apply_cache_messages``.
 _MAX_CACHE_BREAKPOINTS = 4
+
+# The SDK refuses long non-streaming requests, starting just above 8K on
+# some models. Accumulate a single stream for callers expecting one reply.
+_MAX_NONSTREAMING_TOKENS = 8192
 
 # The ``<session-id>`` tag the orchestrator appends to the framework system
 # prompt (``openagent_core.core.agent.Agent._combined_system_prompt``). It is the ONLY
@@ -186,7 +190,7 @@ class Claude(Model):
     provider: str = "Anthropic"
 
     # Request parameters
-    max_tokens: Optional[int] = 8192
+    max_tokens: Optional[int] = None
     thinking: Optional[Dict[str, Any]] = None
     output_config: Optional[Dict[str, Any]] = None
     temperature: Optional[float] = None
@@ -623,9 +627,8 @@ class Claude(Model):
         if self.thinking:
             self._validate_thinking_support()
 
-        _request_params: Dict[str, Any] = {}
-        if self.max_tokens:
-            _request_params["max_tokens"] = self.max_tokens
+        # Keep the API fallback separate from explicit ceilings, including an explicit 8192.
+        _request_params: Dict[str, Any] = {"max_tokens": self.max_tokens if self.max_tokens is not None else 8192}
         if self.thinking:
             _request_params["thinking"] = self.thinking
         if self.output_config:
@@ -956,20 +959,15 @@ class Claude(Model):
             )
             self._apply_cache_messages(chat_messages, request_kwargs)
 
-            if self._has_beta_features(response_format=response_format, tools=tools):
-                assistant_message.metrics.start_timer()
-                provider_response = self.get_client().beta.messages.create(
-                    model=self.id,
-                    messages=chat_messages,  # type: ignore
-                    **request_kwargs,
-                )
+            client = self.get_client()
+            beta = self._has_beta_features(response_format=response_format, tools=tools)
+            endpoint = client.beta.messages if beta else client.messages
+            assistant_message.metrics.start_timer()
+            if request_kwargs["max_tokens"] > _MAX_NONSTREAMING_TOKENS:
+                with endpoint.stream(model=self.id, messages=chat_messages, **request_kwargs) as stream:
+                    provider_response = stream.get_final_message()
             else:
-                assistant_message.metrics.start_timer()
-                provider_response = self.get_client().messages.create(
-                    model=self.id,
-                    messages=chat_messages,  # type: ignore
-                    **request_kwargs,
-                )
+                provider_response = endpoint.create(model=self.id, messages=chat_messages, **request_kwargs)
 
             assistant_message.metrics.stop_timer()
 
@@ -1069,21 +1067,15 @@ class Claude(Model):
             )
             self._apply_cache_messages(chat_messages, request_kwargs)
 
-            # Beta features
-            if self._has_beta_features(response_format=response_format, tools=tools):
-                assistant_message.metrics.start_timer()
-                provider_response = await self.get_async_client().beta.messages.create(
-                    model=self.id,
-                    messages=chat_messages,  # type: ignore
-                    **request_kwargs,
-                )
+            client = self.get_async_client()
+            beta = self._has_beta_features(response_format=response_format, tools=tools)
+            endpoint = client.beta.messages if beta else client.messages
+            assistant_message.metrics.start_timer()
+            if request_kwargs["max_tokens"] > _MAX_NONSTREAMING_TOKENS:
+                async with endpoint.stream(model=self.id, messages=chat_messages, **request_kwargs) as stream:
+                    provider_response = await stream.get_final_message()
             else:
-                assistant_message.metrics.start_timer()
-                provider_response = await self.get_async_client().messages.create(
-                    model=self.id,
-                    messages=chat_messages,  # type: ignore
-                    **request_kwargs,
-                )
+                provider_response = await endpoint.create(model=self.id, messages=chat_messages, **request_kwargs)
 
             assistant_message.metrics.stop_timer()
 
@@ -1246,6 +1238,7 @@ class Claude(Model):
         # Extract tool calls from the response
         # Keep the calls of a cut message so that each one gets an explicit result.
         model_response.output_cut = cut_reason(response.stop_reason)
+        model_response.output_limited = token_limit_reason(response.stop_reason)
         if response.stop_reason == "tool_use" or model_response.output_cut:
             for block in response.content:
                 if block.type == "tool_use":
@@ -1377,6 +1370,7 @@ class Claude(Model):
             model_response.content = ""
             # The SDK closes partial JSON itself: a cut call arrives as a valid object.
             model_response.output_cut = cut_reason(response.message.stop_reason)  # type: ignore
+            model_response.output_limited = token_limit_reason(response.message.stop_reason)  # type: ignore
             model_response.citations = Citations(raw=[], urls=[], documents=[])
 
             # Accumulate text content for structured output parsing (but don't set model_response.content)

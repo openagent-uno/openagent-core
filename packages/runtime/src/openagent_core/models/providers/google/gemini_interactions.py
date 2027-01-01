@@ -26,6 +26,7 @@ from openagent_core.models.providers.google.utils import media_to_content_item
 from openagent_core.models.providers.message import Citations, Message, UrlCitation
 from openagent_core.models.providers.metrics import MessageMetrics
 from openagent_core.models.providers.response import ModelResponse, ModelResponseEvent, ToolExecution
+from openagent_core.models.providers.truncation import token_limit_reason
 from openagent_core.core._run_state.agent import RunOutput
 from openagent_core.core._runner.utils.gemini import inject_openagent_client_header
 from openagent_core.core._runner.utils.log import log_debug, log_error, log_info, log_warning
@@ -54,35 +55,39 @@ try:
         ThoughtStep,
         URLContextCallStep,
         URLContextResultStep,
-        step_delta,
     )
 
-    # step_delta is exposed as a submodule attribute, not a sub-package, so
-    # the Delta* types need attribute access rather than a direct import.
-    DeltaArgumentsDelta = step_delta.DeltaArgumentsDelta
-    DeltaImage = step_delta.DeltaImage
-    DeltaText = step_delta.DeltaText
-    DeltaThoughtSignature = step_delta.DeltaThoughtSignature
-    DeltaThoughtSummary = step_delta.DeltaThoughtSummary
+    def _delta(name: str):
+        # The SDK moved step_delta.DeltaText to interactions.TextDelta, etc.
+        legacy = getattr(interaction_types, "step_delta", None)
+        if legacy is not None:
+            return getattr(legacy, "Delta" + name)
+        return getattr(interaction_types, name.removesuffix("Delta") + "Delta")
+
+    DeltaArgumentsDelta = _delta("ArgumentsDelta")
+    DeltaImage = _delta("Image")
+    DeltaText = _delta("Text")
+    DeltaThoughtSignature = _delta("ThoughtSignature")
+    DeltaThoughtSummary = _delta("ThoughtSummary")
     # Typed call deltas. Non-function call families stream their typed
     # Arguments object here (DeltaArgumentsDelta only fires for functions).
-    DeltaCodeExecutionCall = step_delta.DeltaCodeExecutionCall
-    DeltaFileSearchCall = step_delta.DeltaFileSearchCall
-    DeltaGoogleMapsCall = step_delta.DeltaGoogleMapsCall
-    DeltaGoogleSearchCall = step_delta.DeltaGoogleSearchCall
-    DeltaMCPServerToolCall = step_delta.DeltaMCPServerToolCall
-    DeltaURLContextCall = step_delta.DeltaURLContextCall
+    DeltaCodeExecutionCall = _delta("CodeExecutionCall")
+    DeltaFileSearchCall = _delta("FileSearchCall")
+    DeltaGoogleMapsCall = _delta("GoogleMapsCall")
+    DeltaGoogleSearchCall = _delta("GoogleSearchCall")
+    DeltaMCPServerToolCall = _delta("MCPServerToolCall")
+    DeltaURLContextCall = _delta("URLContextCall")
     # Result deltas. Every *ResultStep arrives empty at StepStart and its
     # actual payload streams here (one or more deltas, then StepStop).
-    DeltaCodeExecutionResult = step_delta.DeltaCodeExecutionResult
-    DeltaFileSearchResult = step_delta.DeltaFileSearchResult
-    DeltaFunctionResult = step_delta.DeltaFunctionResult
-    DeltaGoogleMapsResult = step_delta.DeltaGoogleMapsResult
-    DeltaGoogleSearchResult = step_delta.DeltaGoogleSearchResult
-    DeltaMCPServerToolResult = step_delta.DeltaMCPServerToolResult
-    DeltaURLContextResult = step_delta.DeltaURLContextResult
+    DeltaCodeExecutionResult = _delta("CodeExecutionResult")
+    DeltaFileSearchResult = _delta("FileSearchResult")
+    DeltaFunctionResult = _delta("FunctionResult")
+    DeltaGoogleMapsResult = _delta("GoogleMapsResult")
+    DeltaGoogleSearchResult = _delta("GoogleSearchResult")
+    DeltaMCPServerToolResult = _delta("MCPServerToolResult")
+    DeltaURLContextResult = _delta("URLContextResult")
     _GENAI_INTERACTIONS_IMPORT_ERROR: Optional[str] = None
-except ImportError as _e:
+except (ImportError, AttributeError) as _e:
     # google-genai is optional — defer the failure until someone actually
     # tries to instantiate the model.
     _GENAI_INTERACTIONS_IMPORT_ERROR = (
@@ -93,7 +98,6 @@ except ImportError as _e:
     genai = None  # type: ignore[assignment]
     GeminiClient = None  # type: ignore[assignment,misc]
     interaction_types = None  # type: ignore[assignment]
-    step_delta = None  # type: ignore[assignment]
     # Step types — referenced inside isinstance tuples but only executed
     # in code paths that run an active interaction (i.e. after the import
     # would have already succeeded).
@@ -262,7 +266,9 @@ class GeminiInteractions(Model):
     # Terminal statuses for a background agent interaction. "completed" /
     # "failed" are documented; the rest are defensive. ClassVar so the
     # dataclass does not treat it as an instance field.
-    _TERMINAL_STATUSES: ClassVar[Tuple[str, ...]] = ("completed", "failed", "cancelled", "incomplete")
+    _TERMINAL_STATUSES: ClassVar[Tuple[str, ...]] = (
+        "completed", "failed", "cancelled", "incomplete", "budget_exceeded", "requires_continuation",
+    )
 
     # Inference tier: "flex" (lower cost, higher latency), "standard", or "priority" (lowest latency)
     service_tier: Optional[Literal["flex", "standard", "priority"]] = None
@@ -815,6 +821,18 @@ class GeminiInteractions(Model):
         else:
             pending_result["text_parts"].append(str(raw))
 
+    def _mark_incomplete(self, interaction: Any, result: ModelResponse) -> None:
+        status = getattr(interaction, "status", None)
+        if status != "completed" and status in self._TERMINAL_STATUSES:
+            result.output_cut = True
+            # A background agent may have taken actions. Never replay it to
+            # recover an incomplete answer or a provider-side spending limit.
+            errors = getattr(interaction, "errors", None)
+            result.output_limited = (
+                self.agent is None and status == "incomplete" and bool(errors)
+                and all(token_limit_reason(getattr(error, "code", None)) for error in errors)
+            )
+
     def _parse_provider_response(self, response: Any, **kwargs: Any) -> ModelResponse:
         """Parse an Interaction response into a ModelResponse."""
         model_response = ModelResponse()
@@ -822,13 +840,9 @@ class GeminiInteractions(Model):
 
         interaction_id = getattr(response, "id", None)
 
-        # Surface any non-success terminal status as an error rather than
-        # returning a silently empty/partial response. "completed" is the
-        # only success state; "failed" carries an error reason, while
-        # "cancelled" / "incomplete" indicate the autonomous loop stopped
-        # before finishing the work.
-        status = getattr(response, "status", None)
-        if status in ("failed", "cancelled", "incomplete"):
+        self._mark_incomplete(response, model_response)
+        if model_response.output_cut and not model_response.output_limited:
+            status = response.status
             error_detail = getattr(response, "error", None)
             raise ModelProviderError(
                 message=f"Interaction ended with status '{status}': {error_detail or 'no error detail provided'}",
@@ -1219,7 +1233,7 @@ class GeminiInteractions(Model):
                 model_response.tool_calls.append(tool_call)
             pending_agent_calls.clear()
             if stream_event.interaction:
-                model_response.output_cut = getattr(stream_event.interaction, "status", None) == "incomplete"
+                self._mark_incomplete(stream_event.interaction, model_response)
                 if hasattr(stream_event.interaction, "usage") and stream_event.interaction.usage:
                     usage = stream_event.interaction.usage
                     model_response.response_usage = MessageMetrics(

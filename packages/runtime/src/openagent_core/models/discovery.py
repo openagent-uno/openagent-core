@@ -32,6 +32,7 @@ import time
 from typing import Any
 
 from openagent_core.core.logging import elog
+from .output_limits import advertised_limit
 
 
 # Per-provider discovery endpoint config. Every OpenAI-compatible
@@ -168,6 +169,7 @@ def _parse_openai_style(payload: Any) -> list[dict[str, Any]]:
         image_model_id = entry.get("image_model_id")
         if isinstance(image_model_id, str) and image_model_id:
             discovered["image_model_id"] = image_model_id
+        discovered.update(advertised_limit(entry))
         out.append(discovered)
     return out
 
@@ -187,6 +189,7 @@ def _parse_google(payload: Any) -> list[dict[str, Any]]:
         out.append({
             "id": name,
             "display_name": str(entry.get("displayName") or name),
+            **advertised_limit(entry),
         })
     return out
 
@@ -314,6 +317,7 @@ def _openrouter_filter_for(
             "display_name": str(entry.get("name") or bare),
             "input_cost_per_million": input_cost or None,
             "output_cost_per_million": output_cost or None,
+            **advertised_limit(entry),
         })
     return out
 

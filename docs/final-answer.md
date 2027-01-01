@@ -59,6 +59,30 @@ and check that a failed synthesis publishes no successful completion.
 `test_engine_executor.py` cover retries, cancellation, legacy streams,
 selected files, previews and missing deltas.
 
+## When a model reaches its output limit
+
+Core uses a model's discovered `output_token_limit` or a known family limit
+on a supported transport. Without either, it keeps the provider default.
+A configured model limit takes priority and disables automatic extension.
+The context window also contains the prompt and tool results. It cannot
+serve as a model's output capacity.
+
+On an explicit token stop, the native runner can request the missing text
+with tools disabled, up to three requests including the original. It starts
+at most at 8,192, 16,384 or 32,768 tokens for capacities up to 32,768, up to
+65,536 or larger, respectively. Each recovery can double that allowance up
+to the known model ceiling. Available context and active token and cost
+budgets can reduce it further. Core skips additional requests if a finite
+budget cannot be enforced on the transport. Every request contributes usage.
+
+The original text stays visible while the continuation is buffered. Core
+joins the suffix to the prefix, discards exact restarts and removes
+substantial exact overlaps. Rephrased text may still overlap. Only the
+combined answer enters history. The extra instruction stays private.
+A normal stop, a refusal, a context error or a network interruption is
+insufficient evidence of a token cut. Core never stitches partial JSON,
+media or tool arguments. See [failure handling](provider-failure-messages.md).
+
 ## Reading the final answer directly
 
 `GET /api/v1/runs/{id}/final-answer` requires the same read and replay grants

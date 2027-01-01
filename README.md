@@ -1,9 +1,9 @@
 <!-- Concrete host labels in this historical record are anonymized; original bytes and hashes are retained in the protected operator audit. -->
 # OpenAgent core
 
-[Core 1.2.17](docs/releases/v1.2.17.md) is the stable embedding release.
-It uses fewer model calls and tokens for long private documents, keeps large
-results readable and shares the prompt cache between similar requests.
+[Core 1.2.18](docs/releases/v1.2.18.md) is the stable embedding release.
+Core sizes output requests for the selected model and can finish a reply
+cut short by a token limit without repeating completed actions.
 
 Read [agnostic architecture](docs/AGNOSTICISM.md), [components](docs/COMPONENTS.md)
 and [usage](docs/USAGE.md) before integration or development.

@@ -496,6 +496,9 @@ class TurnAssembler:
             reason = (response.get("incomplete_details") or {}).get("reason")
             if reason == "max_output_tokens":
                 self.finish_reason = "length"
+            elif kind == "response.incomplete" or response.get("status") == "incomplete":
+                # Refuse the entire batch even if a streamed tool has valid-looking JSON.
+                self.finish_reason = "content_filter"
             elif self.tool_calls:
                 self.finish_reason = "tool_calls"
 

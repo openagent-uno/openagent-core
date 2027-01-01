@@ -32,7 +32,7 @@ tell a host whether to offer a retry. The agent and team runners also honor
 this classification before starting another run attempt, including when a
 host has configured multiple attempts.
 
-## Output cut off during a tool call (1.2.16)
+## Output cut off during a tool call
 
 A token limit or a content filter can stop generation inside the arguments of a
 tool call. Some SDKs close the partial JSON, so a cut call can look valid while
@@ -41,11 +41,14 @@ fields are missing.
 - When the provider reports a cut, or the last call ends inside its JSON, Core
   executes no call of that message. An earlier call in the same message is
   not executed either.
-- Every call receives an explicit "NOT executed" result, without the partial
-  arguments, and the model can send it again. After three consecutive cut
-  messages the run fails with `output_limit`.
-- When tools are offered and a cut message contains no text, call or media, the
-  run fails with `output_limit`. It does not end as an empty success.
-- A cut message with visible text and no calls stays an ordinary answer.
+- For a recoverable cut, each rejected call receives a "NOT executed"
+  result without its partial arguments. The model can propose a new batch.
+  Three consecutive cut messages end the run with `output_limit`. A hard
+  stop, such as a filter, can end it earlier.
+- A provider's explicit output-token stop can also trigger a
+  [tool-free continuation](final-answer.md#when-a-model-reaches-its-output-limit)
+  of an empty or partial text answer. An unclassified stop alone cannot
+  trigger an increase. A blocked continuation, exhausted attempts or an
+  explicit output cap produces an error instead of attesting a partial reply.
 
-Run `python -m pytest -q tests/public/test_truncated_tool_calls.py`.
+Run `python -m pytest -q tests/public/test_truncated_tool_calls.py tests/public/test_output_recovery.py`.

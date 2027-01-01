@@ -162,6 +162,8 @@ class ModelResponse:
 
     # The provider ended this generation at a limit, before the message was complete.
     output_cut: bool = False
+    # Only a provider-confirmed generation limit permits more output.
+    output_limited: Optional[bool] = None
 
     # Compression stats
     compression_stats: Optional[Dict[str, Any]] = None

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from .capabilities import ToolDefinition
 from .contracts import PrincipalRef, canonical_json
 from .inference import InferenceRequest
+from .models.output_limits import automatic_limit, known_limit
 from .mcp.scoped_http import ScopedHttpMcpSource
 from .provider_catalog import AuthScheme, provider_headers, trusted_http_url
 
@@ -233,6 +234,12 @@ class OpenAIChatTurnProvider:
     async def reply(self, context: EphemeralTurnContext, messages: list[dict],
                     tools: tuple[ToolDefinition, ...]) -> Mapping[str, Any]:
         body = _chat_body(self.model, messages, tools)
+        # Custom compatible endpoints keep their own defaults.
+        from urllib.parse import urlsplit
+        if urlsplit(self.endpoint).hostname == "api.openai.com":
+            capacity = known_limit("openai", self.model)
+            if capacity:
+                body["max_completion_tokens"] = automatic_limit(capacity)
         data = await _request_json(self.endpoint, self._headers, body, self._on_quota)
         return _chat_reply(data)
 
@@ -270,7 +277,9 @@ class AnthropicMessagesTurnProvider:
                 turns[-1]["content"].extend(blocks)
             else:
                 turns.append({"role": role, "content": blocks})
-        body = {"model": self.model, "messages": turns, "max_tokens": 4096, "stream": False}
+        capacity = known_limit("anthropic", self.model)
+        body = {"model": self.model, "messages": turns, "stream": False,
+                "max_tokens": automatic_limit(capacity) if capacity else 4096}
         if system:
             body["system"] = "\n\n".join(system)
         if tools:

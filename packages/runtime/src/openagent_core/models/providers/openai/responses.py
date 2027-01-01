@@ -14,6 +14,7 @@ from openagent_core.models.providers.base import Model
 from openagent_core.models.providers.message import Citations, Message, UrlCitation
 from openagent_core.models.providers.metrics import MessageMetrics
 from openagent_core.models.providers.response import ModelResponse
+from openagent_core.models.providers.truncation import token_limit_reason
 from openagent_core.core._run_state.agent import RunOutput
 from openagent_core.mcp._runtime.function import Function
 from openagent_core.core._runner.utils.log import log_debug, log_error, log_warning
@@ -26,6 +27,12 @@ try:
     from openai.types.responses import Response, ResponseReasoningItem, ResponseStreamEvent, ResponseUsage
 except ImportError as e:
     raise ImportError("`openai` not installed. Please install using `pip install openai -U`") from e
+
+
+def _incomplete_output_limit(response: Response) -> bool:
+    details = getattr(response, "incomplete_details", None)
+    reason = details.get("reason") if isinstance(details, dict) else getattr(details, "reason", None)
+    return token_limit_reason(reason)
 
 
 @dataclass
@@ -1173,6 +1180,7 @@ class OpenAIResponses(Model):
             model_response.provider_data["response_id"] = response.id
 
         model_response.output_cut = response.status == "incomplete"
+        model_response.output_limited = model_response.output_cut and _incomplete_output_limit(response)
 
         # Add role
         model_response.role = "assistant"
@@ -1336,8 +1344,9 @@ class OpenAIResponses(Model):
         # 5. Add metrics
         elif stream_event.type in ("response.completed", "response.incomplete"):
             model_response = ModelResponse()
-            if stream_event.type == "response.incomplete":
+            if stream_event.type == "response.incomplete" or getattr(stream_event.response, "status", None) == "incomplete":
                 model_response.output_cut = True
+                model_response.output_limited = _incomplete_output_limit(stream_event.response)
                 if tool_use:
                     # Its closing event never arrived. Report the call, never run it.
                     model_response.tool_calls = [tool_use]

@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.18](releases/v1.2.18.md) adapts output limits and recovers interrupted text answers. See [final answers](final-answer.md#when-a-model-reaches-its-output-limit).
+
 [Core 1.2.17](releases/v1.2.17.md) needs fewer calls and tokens, and keeps large results and exact names available. See the [measurements](qualification/efficiency.md).
 
 [Core 1.2.16](releases/v1.2.16.md) reads long private files, checks answers against passages, waits for events and refuses cut-off actions. See the [qualification](qualification/verified-work.md).

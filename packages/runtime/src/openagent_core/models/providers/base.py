@@ -42,6 +42,7 @@ from openagent_core.core.runtime_errors import (
 from openagent_core.stream.media import Audio, File, Image, Video
 from openagent_core.core.metrics import MessageMetrics, ModelType, ToolCallMetrics
 from openagent_core.models.providers import truncation
+from openagent_core.models.providers.output_recovery import OutputRecovery
 from openagent_core.models.providers.message import Citations, Message
 from openagent_core.models.providers.response import ModelResponse, ModelResponseEvent, ToolExecution
 from openagent_core.models.providers.tool_previews import TOOL_PREVIEW_NOTICE, limit_tool_previews
@@ -131,6 +132,8 @@ class MessageData:
     extra: Optional[Dict[str, Any]] = None
     previous_message_end: str = ""
     output_cut: bool = False
+    # Only a provider-confirmed generation limit permits more output.
+    output_limited: Optional[bool] = None
 
 
 def _log_messages(messages: List[Message]) -> None:
@@ -393,18 +396,23 @@ class Model(ABC):
         Invoke the model stream with retry logic for ModelProviderError.
 
         This method wraps the invoke_stream() call and retries on ModelProviderError
-        with optional exponential backoff. Note that retries restart the entire stream.
+        with optional exponential backoff. Never restart a stream after its first frame.
         """
         from openagent_core.provider_admission import require_async_admission
         require_async_admission(self)
         last_exception: Optional[ModelProviderError] = None
 
         for attempt in range(self.retries + 1):
+            emitted = False
             try:
                 retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
-                yield from self.invoke_stream(**kwargs)
+                for response in self.invoke_stream(**kwargs):
+                    emitted = True
+                    yield response
                 return  # Success, exit the retry loop
             except ModelProviderError as e:
+                if emitted:
+                    raise
                 last_exception = self.classify_error(e)
                 # Check if error is non-retryable (e.g., context window exceeded, auth errors)
                 if not self._is_retryable_error(last_exception):
@@ -422,6 +430,8 @@ class Model(ABC):
                     if self.retries > 0:
                         log_error(f"Model provider error after {self.retries + 1} attempts: {str(e)}")
             except RetryableModelProviderError as e:
+                if emitted:
+                    raise
                 current_count = retries_with_guidance_count
                 if current_count >= self.retry_with_guidance_limit:
                     raise ModelProviderError(
@@ -447,17 +457,16 @@ class Model(ABC):
         Asynchronously invoke the model stream with retry logic for ModelProviderError.
 
         This method wraps the ainvoke_stream() call and retries on ModelProviderError
-        with optional exponential backoff. Note that retries restart the entire stream.
+        with optional exponential backoff. Never restart a stream after its first frame.
         """
         last_exception: Optional[ModelProviderError] = None
         idle_timeout = _provider_stream_idle_timeout()
 
         for attempt in range(self.retries + 1):
             emitted = False
-            timed_out = False
             try:
                 retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
-                from openagent_core.provider_admission import provider_attempt, current_admission
+                from openagent_core.provider_admission import provider_attempt
                 async with provider_attempt(self) as admitted:
                     from openagent_core.read_convergence import decision_after_reads, require_final_text
                     request, final = await decision_after_reads(
@@ -475,7 +484,6 @@ class Model(ABC):
                             except TimeoutError:
                                 if not idle.expired():
                                     raise
-                                timed_out = True
                                 raise ModelProviderError(
                                     message="The model provider stream timed out waiting for output",
                                     status_code=504, model_name=self.name, model_id=self.id,
@@ -489,7 +497,7 @@ class Model(ABC):
                             await close()
                 return  # Success, exit the retry loop
             except ModelProviderError as e:
-                if emitted and (timed_out or current_admission() is not None):
+                if emitted:
                     raise
                 last_exception = self.classify_error(e)
                 # Check if error is non-retryable
@@ -508,7 +516,7 @@ class Model(ABC):
                     if self.retries > 0:
                         log_error(f"Model provider error after {self.retries + 1} attempts: {str(e)}")
             except RetryableModelProviderError as e:
-                if emitted and current_admission() is not None:
+                if emitted:
                     raise
                 current_count = retries_with_guidance_count
                 if current_count >= self.retry_with_guidance_limit:
@@ -560,8 +568,12 @@ class Model(ABC):
         # Include tools parameter in cache key
         has_tools = bool(kwargs.get("tools"))
 
+        from openagent_core.models.output_limits import has_explicit_limit, request_limit
+
         cache_data = {
             "model_id": self.id,
+            "output_limit": request_limit(self),
+            "explicit_limit": has_explicit_limit(self),
             "messages": message_data,
             "has_tools": has_tools,
             "response_format": kwargs.get("response_format"),
@@ -790,6 +802,7 @@ class Model(ABC):
             model_response = ModelResponse()
 
             function_call_count = 0
+            recovery = OutputRecovery(self)
 
             _tool_dicts = self._format_tools(tools) if tools is not None else []
             _functions = {tool.name: tool for tool in tools if isinstance(tool, Function)} if tools is not None else {}
@@ -811,16 +824,18 @@ class Model(ABC):
                 assistant_message = Message(role=self.assistant_message_role)
                 # Initialize message metrics and start timer before model call
                 self._ensure_message_metrics_initialized(assistant_message)
-                self._process_model_response(
-                    messages=messages,
-                    assistant_message=assistant_message,
-                    model_response=model_response,
-                    response_format=response_format,
-                    tools=_tool_dicts,
-                    tool_choice=tool_choice or self._tool_choice,
-                    run_response=run_response,
-                    compress_tool_results=_compress_tool_results,
-                )
+                prior = model_response.content or ""
+                model_response.response_usage = None
+                provider = recovery.request_model(messages, _tool_dicts)
+                with recovery.request(messages, _tool_dicts, tool_choice or self._tool_choice, model_response) as request:
+                    provider._process_model_response(
+                        **request,
+                        assistant_message=assistant_message,
+                        model_response=model_response,
+                        response_format=response_format,
+                        run_response=run_response,
+                        compress_tool_results=_compress_tool_results,
+                    )
 
                 review_run.observe_response(model_response.response_usage)
                 # Accumulate metrics for non-stream responses
@@ -828,6 +843,16 @@ class Model(ABC):
                     from openagent_core.core.metrics import accumulate_model_metrics
 
                     accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
+
+                if recovery.continuing:
+                    suffix = recovery.join(assistant_message, model_response)
+                    separator = "" if recovery.prefix else _message_separator(prior, suffix)
+                    model_response.content = prior + separator + suffix
+                if recovery.observe(
+                    assistant_message, after_tools=bool(run_response is not None and function_call_count),
+                    structured=response_format is not None,
+                ):
+                    continue
 
                 # Add assistant message to messages
                 messages.append(assistant_message)
@@ -966,6 +991,8 @@ class Model(ABC):
 
             log_debug(f"{self.get_provider()} Response End", center=True, symbol="-")
 
+            if recovery.usage is not None:
+                model_response.response_usage = recovery.usage
             # Save to cache if enabled
             if self.cache_response:
                 self._save_model_response_to_cache(cache_key, model_response, is_streaming=False)
@@ -982,50 +1009,6 @@ class Model(ABC):
                     )
 
         return model_response
-
-    @staticmethod
-    def _missing_tool_reply(message: Message) -> bool:
-        if message.tool_calls or any((message.audio_output, message.image_output,
-                                      message.video_output, message.file_output)):
-            return False
-        return not message.content or (isinstance(message.content, str) and not message.content.strip())
-
-    async def _answer_from_tool_results(
-        self, messages, response_format, run_response, compress_tool_results,
-    ) -> Tuple[Message, ModelResponse]:
-        """Finish inside the original run while its tool results are available.
-
-        Raw provider calls without a run retain their original transcript.
-        Only the provider sees the reminder. Never persist it as a new user
-        turn, enter the function loop again, or replace the run in storage.
-        """
-        from openagent_core.core.metrics import accumulate_model_metrics
-        from openagent_core.models.final_answer import ANSWER_FROM_RESULTS, incomplete_after_tools
-        from openagent_core.tool_scope import capability_scope
-
-        task = asyncio.current_task()
-        if task is not None and task.cancelling():
-            raise asyncio.CancelledError
-        answer = Message(role=self.assistant_message_role)
-        self._ensure_message_metrics_initialized(answer)
-        result = ModelResponse()
-        try:
-            review_run.before_request()
-            with capability_scope(()):
-                await self._aprocess_model_response(
-                    messages=[*messages, Message(role="user", content=ANSWER_FROM_RESULTS)],
-                    assistant_message=answer, model_response=result,
-                    response_format=response_format, tools=[], tool_choice="none",
-                    run_response=run_response, compress_tool_results=compress_tool_results,
-                )
-        except Exception as exc:
-            raise incomplete_after_tools() from exc
-        review_run.observe_response(result.response_usage)
-        if run_response is not None and result.response_usage is not None:
-            accumulate_model_metrics(result, self, self.model_type, run_response.metrics)
-        if answer.tool_calls or result.tool_executions or not (result.content or "").strip():
-            raise incomplete_after_tools()
-        return answer, result
 
     async def aresponse(
         self,
@@ -1067,6 +1050,7 @@ class Model(ABC):
             _compression_manager = compression_manager if _compress_tool_results else None
 
             function_call_count = 0
+            recovery = OutputRecovery(self)
 
             while True:
                 review_run.before_request()
@@ -1082,16 +1066,18 @@ class Model(ABC):
                 assistant_message = Message(role=self.assistant_message_role)
                 # Initialize message metrics and start timer before model call
                 self._ensure_message_metrics_initialized(assistant_message)
-                await self._aprocess_model_response(
-                    messages=messages,
-                    assistant_message=assistant_message,
-                    model_response=model_response,
-                    response_format=response_format,
-                    tools=_tool_dicts,
-                    tool_choice=tool_choice or self._tool_choice,
-                    run_response=run_response,
-                    compress_tool_results=_compress_tool_results,
-                )
+                prior = model_response.content or ""
+                model_response.response_usage = None
+                provider = await recovery.async_model(messages, _tool_dicts)
+                with recovery.request(messages, _tool_dicts, tool_choice or self._tool_choice, model_response) as request:
+                    await provider._aprocess_model_response(
+                        **request,
+                        assistant_message=assistant_message,
+                        model_response=model_response,
+                        response_format=response_format,
+                        run_response=run_response,
+                        compress_tool_results=_compress_tool_results,
+                    )
 
                 review_run.observe_response(model_response.response_usage)
                 # Accumulate metrics for non-stream responses
@@ -1100,12 +1086,15 @@ class Model(ABC):
 
                     accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
 
-                if run_response is not None and function_call_count and self._missing_tool_reply(assistant_message):
-                    assistant_message, answer = await self._answer_from_tool_results(
-                        messages, response_format, run_response, _compress_tool_results,
-                    )
-                    previous = model_response.content or ""
-                    model_response.content = previous + _message_separator(previous, answer.content) + answer.content
+                if recovery.continuing:
+                    suffix = recovery.join(assistant_message, model_response)
+                    separator = "" if recovery.prefix else _message_separator(prior, suffix)
+                    model_response.content = prior + separator + suffix
+                if recovery.observe(
+                    assistant_message, after_tools=bool(run_response is not None and function_call_count),
+                    structured=response_format is not None,
+                ):
+                    continue
 
                 # Add assistant message to messages
                 messages.append(assistant_message)
@@ -1243,6 +1232,8 @@ class Model(ABC):
 
             log_debug(f"{self.get_provider()} Async Response End", center=True, symbol="-")
 
+            if recovery.usage is not None:
+                model_response.response_usage = recovery.usage
             # Save to cache if enabled
             if self.cache_response:
                 self._save_model_response_to_cache(cache_key, model_response, is_streaming=False)
@@ -1423,7 +1414,8 @@ class Model(ABC):
             if assistant_message.metrics is not None and assistant_message.metrics.time_to_first_token is None:
                 assistant_message.metrics.set_time_to_first_token()
 
-        assistant_message.output_cut = provider_response.output_cut
+        assistant_message.output_cut = provider_response.output_cut or bool(provider_response.output_limited)
+        assistant_message.output_limited = provider_response.output_limited
 
         # Add tool calls to assistant message
         if provider_response.tool_calls is not None and len(provider_response.tool_calls) > 0:
@@ -1568,6 +1560,7 @@ class Model(ABC):
             _compression_manager = compression_manager if _compress_tool_results else None
 
             function_call_count = 0
+            recovery = OutputRecovery(self)
             previous_message_end = ""
 
             while True:
@@ -1592,17 +1585,17 @@ class Model(ABC):
                 stream_data = MessageData(previous_message_end=previous_message_end)
                 model_response = ModelResponse()
 
-                # Emit LLM request started event
+                provider = recovery.request_model(messages, _tool_dicts)
                 yield ModelResponse(event=ModelResponseEvent.model_request_started.value)
-
-                if stream_model_response:
+                streamed = stream_model_response and not recovery.continuing
+                if streamed:
                     # Initialize message metrics and start timer before model call
                     stream_data.response_metrics = MessageMetrics()
                     stream_data.response_metrics.start_timer()
                     # Initialize assistant_message.metrics for provider invoke_stream calls
                     self._ensure_message_metrics_initialized(assistant_message)
                     # Generate response
-                    for response in self.process_response_stream(
+                    for response in provider.process_response_stream(
                         messages=messages,
                         assistant_message=assistant_message,
                         stream_data=stream_data,
@@ -1628,32 +1621,47 @@ class Model(ABC):
                 else:
                     # Initialize message metrics and start timer before model call
                     self._ensure_message_metrics_initialized(assistant_message)
-                    self._process_model_response(
-                        messages=messages,
-                        assistant_message=assistant_message,
-                        model_response=model_response,
-                        response_format=response_format,
-                        tools=_tool_dicts,
-                        tool_choice=tool_choice or self._tool_choice,
-                        run_response=run_response,
-                        compress_tool_results=_compress_tool_results,
-                    )
+                    with recovery.request(messages, _tool_dicts, tool_choice or self._tool_choice, model_response) as request:
+                        provider._process_model_response(
+                            **request,
+                            assistant_message=assistant_message,
+                            model_response=model_response,
+                            response_format=response_format,
+                            run_response=run_response,
+                            compress_tool_results=_compress_tool_results,
+                        )
                     review_run.observe_response(model_response.response_usage)
                     # Accumulate metrics for non-streamed response within stream
                     if run_response is not None and model_response.response_usage is not None:
                         from openagent_core.core.metrics import accumulate_model_metrics
 
                         accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
-                    if isinstance(model_response.content, str):
+
+                try:
+                    if recovery.continuing:
+                        model_response.content = recovery.join(assistant_message, model_response)
+                    if not streamed and isinstance(model_response.content, str) and not recovery.prefix:
                         separator = _message_separator(previous_message_end, model_response.content)
                         model_response.content = separator + model_response.content
+                    resume = recovery.observe(
+                        assistant_message, after_tools=bool(run_response is not None and function_call_count),
+                        structured=response_format is not None,
+                    )
+                except Exception:
+                    yield _request_completed(assistant_message.metrics)
+                    raise
+                if not streamed:
                     if self.cache_response:
                         streaming_responses.append(model_response)
                     yield model_response
 
-                visible_text = stream_data.response_content if stream_model_response else model_response.content
+                visible_text = stream_data.response_content if streamed else model_response.content
                 if isinstance(visible_text, str) and visible_text:
                     previous_message_end = visible_text[-1]
+                if resume:
+                    yield _request_completed(assistant_message.metrics)
+                    continue
+
                 # Add assistant message to messages
                 messages.append(assistant_message)
                 assistant_message.log(metrics=True)
@@ -1846,6 +1854,7 @@ class Model(ABC):
             _compression_manager = compression_manager if _compress_tool_results else None
 
             function_call_count = 0
+            recovery = OutputRecovery(self)
             previous_message_end = ""
 
             while True:
@@ -1870,17 +1879,17 @@ class Model(ABC):
                 stream_data = MessageData(previous_message_end=previous_message_end)
                 model_response = ModelResponse()
 
-                # Emit LLM request started event
+                provider = await recovery.async_model(messages, _tool_dicts)
                 yield ModelResponse(event=ModelResponseEvent.model_request_started.value)
-
-                if stream_model_response:
+                streamed = stream_model_response and not recovery.continuing
+                if streamed:
                     # Initialize message metrics and start timer before model call
                     stream_data.response_metrics = MessageMetrics()
                     stream_data.response_metrics.start_timer()
                     # Initialize assistant_message.metrics for provider ainvoke_stream calls
                     self._ensure_message_metrics_initialized(assistant_message)
                     # Generate response
-                    async for model_response_delta in self.aprocess_response_stream(
+                    async for model_response_delta in provider.aprocess_response_stream(
                         messages=messages,
                         assistant_message=assistant_message,
                         stream_data=stream_data,
@@ -1906,42 +1915,46 @@ class Model(ABC):
                 else:
                     # Initialize message metrics and start timer before model call
                     self._ensure_message_metrics_initialized(assistant_message)
-                    await self._aprocess_model_response(
-                        messages=messages,
-                        assistant_message=assistant_message,
-                        model_response=model_response,
-                        response_format=response_format,
-                        tools=_tool_dicts,
-                        tool_choice=tool_choice or self._tool_choice,
-                        run_response=run_response,
-                        compress_tool_results=_compress_tool_results,
-                    )
+                    with recovery.request(messages, _tool_dicts, tool_choice or self._tool_choice, model_response) as request:
+                        await provider._aprocess_model_response(
+                            **request,
+                            assistant_message=assistant_message,
+                            model_response=model_response,
+                            response_format=response_format,
+                            run_response=run_response,
+                            compress_tool_results=_compress_tool_results,
+                        )
                     review_run.observe_response(model_response.response_usage)
                     # Accumulate metrics for non-streamed response within stream
                     if run_response is not None and model_response.response_usage is not None:
                         from openagent_core.core.metrics import accumulate_model_metrics
 
                         accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
-                    if isinstance(model_response.content, str):
+
+                try:
+                    if recovery.continuing:
+                        model_response.content = recovery.join(assistant_message, model_response)
+                    if not streamed and isinstance(model_response.content, str) and not recovery.prefix:
                         separator = _message_separator(previous_message_end, model_response.content)
                         model_response.content = separator + model_response.content
+                    resume = recovery.observe(
+                        assistant_message, after_tools=bool(run_response is not None and function_call_count),
+                        structured=response_format is not None,
+                    )
+                except Exception:
+                    yield _request_completed(assistant_message.metrics)
+                    raise
+                if not streamed:
                     if self.cache_response:
                         streaming_responses.append(model_response)
                     yield model_response
 
-                visible_text = stream_data.response_content if stream_model_response else model_response.content
+                visible_text = stream_data.response_content if streamed else model_response.content
                 if isinstance(visible_text, str) and visible_text:
                     previous_message_end = visible_text[-1]
-                if run_response is not None and function_call_count and self._missing_tool_reply(assistant_message):
+                if resume:
                     yield _request_completed(assistant_message.metrics)
-                    yield ModelResponse(event=ModelResponseEvent.model_request_started.value)
-                    assistant_message, answer = await self._answer_from_tool_results(
-                        messages, response_format, run_response, _compress_tool_results,
-                    )
-                    answer.content = _message_separator(previous_message_end, answer.content) + answer.content
-                    if self.cache_response:
-                        streaming_responses.append(answer)
-                    yield answer
+                    continue
 
                 # Add assistant message to messages
                 messages.append(assistant_message)
@@ -2060,6 +2073,7 @@ class Model(ABC):
         Populate an assistant message with the stream data.
         """
         assistant_message.output_cut = stream_data.output_cut
+        assistant_message.output_limited = stream_data.output_limited
         if stream_data.response_role is not None:
             assistant_message.role = stream_data.response_role
         if stream_data.response_metrics is not None:
@@ -2096,7 +2110,8 @@ class Model(ABC):
         """Update the stream data and assistant message with the model response."""
 
         should_yield = False
-        if model_response_delta.output_cut:
+        if model_response_delta.output_cut or model_response_delta.output_limited:
+            stream_data.output_limited = model_response_delta.output_limited
             stream_data.output_cut = True
         if model_response_delta.role is not None:
             stream_data.response_role = model_response_delta.role  # type: ignore

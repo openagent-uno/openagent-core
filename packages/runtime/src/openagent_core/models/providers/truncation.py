@@ -13,14 +13,21 @@ from typing import Any
 
 MAX_CUT_ROUNDS = 3
 # Stop reasons that end a generation before the model finished its message.
-CUT_REASONS = frozenset(
-    {"length", "content_filter", "max_tokens", "max_output_tokens", "model_context_window_exceeded", "refusal"}
-)
+TOKEN_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+CUT_REASONS = TOKEN_REASONS | {
+    "content_filter", "model_context_window_exceeded", "refusal", "safety", "blocklist",
+    "prohibited_content", "recitation", "spii", "image_safety", "image_prohibited_content", "image_recitation",
+}
 NOT_EXECUTED = (
     "Error: this tool was NOT executed. The model output was cut off before the message was complete, "
     "so the arguments of this group of calls may be incomplete. No call in the group ran. "
     "If the action is still needed, send it again with shorter arguments, one call at a time."
 )
+
+
+def token_limit_reason(value: Any) -> bool:
+    """Context exhaustion and provider refusals must never trigger continuation."""
+    return str(getattr(value, "value", value)).lower() in TOKEN_REASONS
 
 
 def cut_reason(value: Any) -> bool:
