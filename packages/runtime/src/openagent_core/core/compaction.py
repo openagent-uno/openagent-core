@@ -398,7 +398,9 @@ def _is_native_tokenizer(model_id: str | None) -> bool:
         pass
     try:
         import tiktoken
-        tiktoken.encoding_for_model(mid)   # raises KeyError when unknown
+        # The name only: ``encoding_for_model`` would also load the vocabulary,
+        # from the network when no cache holds it, with no time limit.
+        tiktoken.encoding_name_for_model(mid)   # raises KeyError when unknown
         return True
     except Exception:  # noqa: BLE001 — KeyError, or tiktoken not installed
         return False
@@ -424,9 +426,14 @@ def _estimate_text_tokens(text: str, model_id: str | None) -> int:
         return 0
     native = _is_native_tokenizer(model_id)
     try:
-        from openagent_core.core._runner.utils.tokens import count_text_tokens
-        measured = count_text_tokens(text, model_id or "gpt-4o")
+        from openagent_core.core._runner.utils.tokens import measure_text_tokens
+        measured = measure_text_tokens(text, model_id or "gpt-4o")
     except Exception:  # noqa: BLE001 — never let measurement block a turn
+        measured = None
+    if measured is None:
+        # No tokenizer to be had (its vocabulary cannot be loaded, or the
+        # count failed): size by the dense ratio, not by the four characters
+        # per token a plain count falls back to.
         measured = int(len(text) / _DENSE_CHARS_PER_TOKEN)
         native = True   # already the pessimistic ratio; don't inflate twice
     margin = 1.0 if native else _PROXY_COUNT_MARGIN

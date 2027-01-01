@@ -33,7 +33,7 @@ _tiktoken_retry_at = 0.0
 _tiktoken_encodings: Dict[str, Any] = {}
 # One load per encoding at a time. A download that never ends keeps its thread;
 # a later count must wait for that one, not start another beside it.
-_tiktoken_loads: Dict[str, Tuple[threading.Thread, Dict[str, Any]]] = {}
+_tiktoken_loads: Dict[str, Tuple[threading.Thread, Dict[str, Any], float]] = {}
 _tiktoken_lock = threading.Lock()
 
 
@@ -53,7 +53,9 @@ def _get_tiktoken_encoding(model_id: str):
     """The encoding for *model_id*, or ``None`` when it cannot be had now.
 
     ``None`` makes the caller estimate from the text length. It never raises
-    and never waits longer than ``_TIKTOKEN_LOAD_SECONDS``.
+    and never waits longer than ``_TIKTOKEN_LOAD_SECONDS``. The wait is counted
+    from the start of the load, so a count that finds an older load still
+    hanging does not wait at all.
     """
     global _tiktoken_retry_at
     model_id = model_id.lower()
@@ -82,10 +84,12 @@ def _get_tiktoken_encoding(model_id: str):
 
             # A daemon thread: a download that never ends must not keep the process alive.
             worker = threading.Thread(target=run, name="tiktoken-load", daemon=True)
-            load = _tiktoken_loads[model_id] = (worker, outcome)
+            load = _tiktoken_loads[model_id] = (worker, outcome, time.monotonic())
             worker.start()
-    worker, outcome = load
-    worker.join(_TIKTOKEN_LOAD_SECONDS)
+    worker, outcome, started = load
+    remaining = _TIKTOKEN_LOAD_SECONDS - (time.monotonic() - started)
+    if remaining > 0:
+        worker.join(remaining)
     if "encoding" in outcome:
         return outcome["encoding"]
     error = outcome.get("error")
@@ -472,18 +476,29 @@ def count_schema_tokens(
         return 0
 
 
-def count_text_tokens(text: str, model_id: str = "gpt-4o") -> int:
+def measure_text_tokens(text: str, model_id: str = "gpt-4o") -> Optional[int]:
+    """The tokens of *text* as a tokenizer counts them, or ``None`` without one.
+
+    For a caller that must know a count from an estimate, such as one that
+    sizes what has to fit a model window.
+    """
     if not text:
         return 0
     tokenizer_type, tokenizer = _select_tokenizer(model_id)
     if tokenizer_type == "huggingface":
         return len(tokenizer.encode(text).ids)
-    elif tokenizer_type == "tiktoken":
+    if tokenizer_type == "tiktoken":
         # disallowed_special=() allows all special tokens to be encoded
         return len(tokenizer.encode(text, disallowed_special=()))
-    else:
+    return None
+
+
+def count_text_tokens(text: str, model_id: str = "gpt-4o") -> int:
+    measured = measure_text_tokens(text, model_id)
+    if measured is None:
         # Fallback: ~4 characters per token (typical for English text)
         return len(text) // 4
+    return measured
 
 
 # =============================================================================

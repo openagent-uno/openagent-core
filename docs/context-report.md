@@ -33,7 +33,9 @@ encoding reads its vocabulary from the cache directory (`TIKTOKEN_CACHE_DIR`,
 else the temporary directory) and downloads it when the cache lacks it. The
 download has no time limit of its own, so the loader bounds it:
 
-- one load waits at most 8 seconds; counts that arrive together share it;
+- one load is waited for at most 8 seconds from its start; counts that arrive
+  together share it, and a count that finds an older load still hanging does
+  not wait;
 - when the load fails or does not answer in time, counts are estimated from
   the text length (four characters per token) and one warning names
   `TIKTOKEN_CACHE_DIR`;
@@ -43,7 +45,10 @@ download has no time limit of its own, so the loader bounds it:
 - a missing `tiktoken` package is reported once per model and is not retried.
 
 The report therefore always returns, with estimated figures when the
-vocabulary is absent. An image or host that must count exactly without
+vocabulary is absent. Compaction sizes a fold for a model window, so without
+a tokenizer it uses its dense ratio (two characters per token) instead of
+that estimate, as it did when the load raised; and it asks whether a model
+has a tokenizer of its own by name, without loading a vocabulary. An image or host that must count exactly without
 outbound access stores the vocabulary at build time and sets
 `TIKTOKEN_CACHE_DIR` to that directory. Regression coverage:
 `tests/public/test_tokenizer_unavailable.py`.
