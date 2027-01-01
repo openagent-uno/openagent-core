@@ -92,6 +92,10 @@ _CANCELLED_TURN_FALLBACK_TEXT = (
 _USE_CURRENT_TURN_INGRESS = object()
 _PRINCIPAL_OF_INGRESS = object()
 
+# How much of a message the session journal keeps.
+_JOURNAL_USER_CHARS = 4000
+_JOURNAL_ANSWER_CHARS = 8000
+
 
 @dataclass(frozen=True, slots=True)
 class _STTInput:
@@ -284,11 +288,19 @@ class StreamSession:
         # ``_memory_stretch`` counts those turn ends, and ``_memory_owed`` keeps
         # the turn whose own end frame was withheld (a stop, a follow-up): the
         # end that closes the same stretch carries it instead.
+        # ``_memory_cut`` says the journal kept only the start of a user
+        # message of this stretch, and ``_memory_keys`` who wrote its user
+        # messages. A stretch that is cut, written by more than one principal
+        # or protected is not left to a review: its turn gets the checkpoint.
+        # Protected also means a turn that never ended, left in the journal by
+        # a process that stopped: nothing is known of what it showed.
         self._memory_turn: tuple[Any, dict[str, Any]] | None = None
         self._memory_owed: dict[str, Any] | None = None
         self._memory_open = False
         self._memory_protected = False
         self._memory_stretch = 0
+        self._memory_cut = False
+        self._memory_keys: set[str | None] = set()
         self._context_report_lock: asyncio.Lock = asyncio.Lock()
 
         self._video_buffers: dict[tuple[tuple[Any, ...], str], deque[VideoFrame]] = defaultdict(
@@ -515,8 +527,14 @@ class StreamSession:
         if isinstance(evt, TextFinal) and getattr(evt, "text", ""):
             self._review_epoch = object()
             memory_key = self._memory_key(ingress_identity)
+            if memory_key:
+                # Before this message is in the journal: what is there now?
+                await self._check_memory_stretch()
+            cut = len(evt.text) - _JOURNAL_USER_CHARS
             if await self._journal("user/message", {
-                "text": evt.text[:4000],
+                "text": evt.text[:_JOURNAL_USER_CHARS],
+                # How much of the message the journal does not hold.
+                **({"cut": cut} if cut > 0 else {}),
                 # Witness written before dispatch. Only the admission
                 # ledger can authenticate it as a particular run.
                 "ingress_only": True,
@@ -528,6 +546,9 @@ class StreamSession:
                 **({"memory_key": memory_key} if memory_key else {}),
             }):
                 self._memory_open = True
+                self._memory_keys.add(memory_key)
+                if cut > 0:
+                    self._memory_cut = True
             # The journal write yields. A live revocation may have installed a
             # barrier while it was in flight, so do not enqueue trusted state
             # from the now-stale socket afterwards.
@@ -618,10 +639,11 @@ class StreamSession:
             and self._drop_context_report() is not None
         ):
             affected = True
-        # The memory review of a finished turn runs for that turn's device too.
+        # The memory review of a finished turn runs for that turn's device
+        # too, on this conversation and on every other one of the store.
         try:
-            from openagent_core.learning.memory_review import drop_revoked
-            await drop_revoked(self._memory_db(), self.session_id, is_revoked_owner)
+            from openagent_core.learning.memory_review import revoke_device
+            await revoke_device(self._memory_db(), device_id, revocation_epoch)
         except Exception as e:  # noqa: BLE001 - revocation of the turn itself goes on
             logger.debug("memory review revocation failed: %s", type(e).__name__)
 
@@ -787,14 +809,19 @@ class StreamSession:
                 (turn_token is not None and self._current_turn_token is not turn_token)
                 or self._closed
                 # A review reads the journal: without the user's message there
-                # it has nothing to read.
+                # it has nothing to read, and it reads nothing of a stretch
+                # that holds an unfinished turn or a message cut short.
                 or not self._memory_open
-                or db is None or getattr(db, "list_session_events", None) is None
+                or self._memory_cut
+                or self._memory_protected
+                or self._memory_turn_was_protected(written=False)
+                or db is None
                 or procedure_read_only()
             ):
                 return None
             key = self._memory_key(ingress_identity, principal)
-            if key is None:
+            if key is None or self._memory_keys - {key}:
+                # Nobody to review it as, or somebody else wrote into it too.
                 return None
             # Before the mark, which binds itself to this task.
             context = turn_context()
@@ -823,6 +850,15 @@ class StreamSession:
             logger.debug("memory review settle failed: %s", type(e).__name__)
             return None
         return {**turn, "saved": saved} if taken else None
+
+    async def _check_memory_stretch(self) -> None:
+        """Once per conversation and process: a turn that never ended counts as protected."""
+        try:
+            from openagent_core.learning.memory_review import check_stretch
+            await check_stretch(self._memory_db(), self.session_id)
+        except Exception as e:  # noqa: BLE001 - what cannot be checked is not reviewed
+            logger.debug("memory review stretch check failed: %s", type(e).__name__)
+            self._memory_protected = True
 
     def _memory_turn_was_protected(self, *, written: bool) -> bool:
         """Whether any session object of this id showed protected content in this turn."""
@@ -1120,8 +1156,12 @@ class StreamSession:
         if isinstance(evt, OutTextFinal):
             from openagent_core.memory.artifacts import public_attachment_ref
 
+            answer = evt.text or ""
             await self._journal("assistant/message", {
-                "text": (evt.text or "")[:8000],
+                "text": answer[:_JOURNAL_ANSWER_CHARS],
+                # How much of the answer the journal does not hold.
+                **({"cut": len(answer) - _JOURNAL_ANSWER_CHARS}
+                   if len(answer) > _JOURNAL_ANSWER_CHARS else {}),
                 "model": getattr(evt, "model", None) or "",
                 "attachments": [
                     public_attachment_ref(a) for a in (evt.attachments or ())
@@ -1154,6 +1194,13 @@ class StreamSession:
                 memory_turn = None
             if self._memory_protected or self._memory_turn_was_protected(written=False):
                 memory_turn = None
+            if memory_turn is not None and self._ingress_is_revoked(memory_turn.get("ingress")):
+                # Its device was revoked while the turn ran: nothing reviews it.
+                memory_turn = None
+            if memory_turn is not None and self._memory_keys - {memory_turn["key"]}:
+                # Somebody else wrote into the stretch after the turn was
+                # marked: a review of one principal reads none of it.
+                memory_turn = None
             end_seq = await self._journal("turn/end", {
                 "reason": evt.reason,
                 "error": (evt.error or "")[:500],
@@ -1166,6 +1213,8 @@ class StreamSession:
                 # The journal has its boundary: what follows is a new stretch.
                 self._memory_open = False
                 self._memory_protected = False
+                self._memory_cut = False
+                self._memory_keys = set()
                 self._memory_turn_was_protected(written=True)
                 self._memory_stretch += 1
             idle = epoch is getattr(self, "_review_epoch", None)

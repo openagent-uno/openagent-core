@@ -50,6 +50,40 @@ def procedure_reads(pairs):
         _procedure_reads.reset(token)
 
 
+_denied_tools = ContextVar("openagent_denied_tools", default=frozenset())
+
+
+@contextmanager
+def denied_tools(names):
+    """During this work these tools cannot run, whatever else allows them.
+
+    A name matches as its source offers it, and with the source in front of it
+    (``delete_note`` of ``vault`` is ``vault_delete_note``). Scopes add up: an
+    inner one can only refuse more.
+    """
+    token = _denied_tools.set(_denied_tools.get() | frozenset(names))
+    try:
+        yield
+    finally:
+        _denied_tools.reset(token)
+
+
+def _tool_denied(source_id: str, name: str) -> bool:
+    denied = _denied_tools.get()
+    if not denied:
+        return False
+    prefix = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in source_id)
+    return name in denied or prefix + "_" + name in denied
+
+
+DENIED_TOOL_ERROR = "This work is not allowed to call this tool"
+
+
+def tool_denied(name: str) -> bool:
+    """Whether the work in progress is refused the tool a model calls by this name."""
+    return name in _denied_tools.get()
+
+
 async def run_read_probe(callback, argument):
     """Run a trusted observation under the same capability boundary as a WaitStep."""
     token = _repeatable_read_probe.set(True)
@@ -900,6 +934,8 @@ class CapabilityCatalog:
             raise PermissionError("This procedure allows only attested reads")
         if _repeatable_read_probe.get() and definition.effects:
             raise PermissionError("A wait probe cannot invoke a tool declaring effects")
+        if _tool_denied(registration.source_id, definition.name):
+            raise PermissionError(DENIED_TOOL_ERROR)
         resource = ResourceRef("tool", context.tenant_id, registration.source_id + "/" + definition.name)
         from .runtime import current_runtime, current_run_id, current_provider_tool_call_id
         runtime = current_runtime()

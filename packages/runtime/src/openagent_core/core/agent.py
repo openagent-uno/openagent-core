@@ -1527,6 +1527,9 @@ class Agent:
             return
         if self._db:
             await self._db.connect()
+            # A stop said this agent was going away; it is back.
+            from openagent_core.learning.memory_review import started
+            started(self._db, self)
         await self._mcp.connect_all()
         self._init_skills_registry()
         self._prepare_model_runtime(self.model)
@@ -1654,8 +1657,18 @@ class Agent:
                 except Exception as e:
                     logger.debug("Idle cleanup error: %s", e)
 
+    @property
+    def memory_review_scope(self) -> "Agent":
+        """The agent the memory reviews of its sessions belong to: this one.
+
+        A host may give its sessions an object that stands in front of this
+        agent. Its reviews are still this agent's to drain and to stop.
+        """
+        return self
+
     async def drain_memory_reviews(
         self, grace_seconds: float | None = None, *, start_waiting: bool = False,
+        stopping: bool = False,
     ) -> None:
         """Let the memory review that is running finish before a stop, for a bounded time.
 
@@ -1665,16 +1678,31 @@ class Agent:
         ``start_waiting`` says the host has that time for the reviews that
         have not started as well. What has not finished is cancelled and its
         turns stay open for a later review, also when this call is cancelled.
-        Calling it again is harmless.
+        ``stopping`` says this agent is going away: no review is scheduled
+        for it after this call. Calling it again is harmless.
         """
         try:
             from openagent_core.learning.memory_review import MemoryReviewSettings, drain
             if grace_seconds is None:
                 grace_seconds = MemoryReviewSettings.from_config(
                     getattr(self, "config", None)).stop_grace_seconds
-            await drain(self._db, grace_seconds, agent=self, start_waiting=start_waiting)
+            await drain(self._db, grace_seconds, agent=self, start_waiting=start_waiting,
+                        stopping=stopping)
         except Exception as e:  # noqa: BLE001 - a review never holds a stop
             logger.debug("memory review drain failed: %s", type(e).__name__)
+
+    async def revoke_memory_reviews(self, device_id: str, revocation_epoch: int | None = None) -> None:
+        """A device was revoked: no memory review runs for the turns it wrote.
+
+        A session that is open revokes its own device already. A host calls
+        this for the conversations whose sessions are closed: their reviews
+        wait on the store, not on a session.
+        """
+        try:
+            from openagent_core.learning.memory_review import revoke_device
+            await revoke_device(self._db, device_id, revocation_epoch)
+        except Exception as e:  # noqa: BLE001 - revocation of everything else goes on
+            logger.debug("memory review revocation failed: %s", type(e).__name__)
 
     async def shutdown(self) -> None:
         """Close all connections."""
@@ -1684,7 +1712,7 @@ class Agent:
         # that gives up during that wait still gets everything below closed.
         cancelled = False
         try:
-            await self.drain_memory_reviews()
+            await self.drain_memory_reviews(stopping=True)
         except asyncio.CancelledError:
             cancelled = True
         try:

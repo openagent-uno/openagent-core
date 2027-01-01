@@ -387,7 +387,7 @@ repository remains the canonical source for Core contracts and evidence.
 - [Storage tenant checks and verified legacy projection domains](storage-tenant-domains.md)
 - [Public history after interrupted execution and canonical ancestry](session-history.md)
 - [Memory visibility and durable indexing](memory-access.md)
-- [Memory review after the answer](memory-review.md): a session turn answers first and a review saves afterwards.
+- [Memory review after the answer](memory-review.md): a session turn answers first and leaves its memory to a review that follows.
 - [Incremental operational maintenance and idle resource bounds](operational-maintenance.md)
 - [Derived content privacy contracts and current coverage](content-privacy.md)
 - [Authorized vault administration](vault-administration.md)

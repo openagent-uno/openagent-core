@@ -2,8 +2,9 @@
 
 A turn that a stream session owns answers first. What the conversation taught
 is saved afterwards, by a memory review that runs when the agent is idle. The
-user does not wait for the saving, and the review does not compete with the
-next request for the model.
+user does not wait for the saving. A request on the same conversation stops
+its review before it is answered; a request on another conversation can run
+beside a review that has already started (see [Limits](#limits)).
 
 Every other run keeps the memory checkpoint inside the turn: a delegated
 child, a scheduled task, a workflow block, an event run and a one-shot turn
@@ -13,10 +14,18 @@ cadence of their checkpoint are unchanged.
 ## What the model is told
 
 The memory rules (`module.vault.discipline`, revision 3) ask every run to save
-by default, before its final message. One sentence at the end of that rule
-covers a reviewed turn: when a turn carries a `[Memory review: ...]` note, a
-review saves what it taught after the final message, so the run answers first
-and saves before it only what the user tells it to keep.
+by default, before its final message. The end of that rule covers a reviewed
+turn. When a turn carries a `[Memory review: ...]` note, its memory is left to
+a review that follows the final message, so the run answers first. The rule
+says what that review reads: what the user wrote and what the run answered, a
+long answer in part. It says what the review does not see: tool results and
+files, and a turn that showed protected content. Before its final message the
+run saves only what the user tells it to keep and what matters that the review
+cannot see.
+
+Neither the rule nor the marker says that something will be saved. They say
+that a review follows, and they name what it cannot see so that the run saves
+that itself.
 
 A run therefore carries one of three things for its turn:
 
@@ -42,19 +51,24 @@ object holds in memory (`memory_review.mark_turn`, `take_mark`,
 `settle_mark`). A turn costs no write and no commit for this.
 
 1. Before it starts the run of a turn, the session leaves a mark, bound to the
-   task of that turn. It does so only when it can review the turn: the session
-   has an owner handle, the journal holds what the user wrote for this turn,
-   the turn is not read-only, and the reviews of this principal are not paused
-   (see below).
+   task of that turn. It does so only when a review can read the turn whole:
+   the session has an owner handle, the journal holds everything the user
+   wrote for this turn (a message over 4,000 characters is cut in the journal
+   and is therefore not left to a review), one principal wrote it, the stretch
+   of the journal it belongs to showed no protected content and holds no turn
+   that never ended, the turn is not read-only, and reviews are not paused
+   (see [Failures](#failures)).
 2. The run takes the mark of its own turn, or the oldest fresh one of its
    session id when it runs on another task, and renders the marker instead of
    the checkpoint (`vault_reminder.maybe_render_reminder`). A turn that took a
    mark is not counted for the checkpoint cadence.
 3. When the turn ends, the session removes the mark. If the run took it, the
    turn is owed a review however it ended (completed, empty, failed, stopped):
-   its run was told that a review saves. Its `turn/end` journal entry carries
-   `"memory_review": "<key>"`, and `"memory_saved": true` when the model wrote
-   to the vault in the turn.
+   its run was told that a review follows. Its `turn/end` journal entry
+   carries `"memory_review": "<key>"`, and `"memory_saved": true` when the
+   model wrote to the vault in the turn. The entry carries neither when,
+   while the turn ran, it showed protected content, its device was revoked or
+   another principal wrote into it.
 
 So a run that never reaches the reminder takes no mark and is never reviewed:
 a read-only or dry-run turn, a run with the reminder off, a run without the
@@ -75,22 +89,53 @@ that sent it and that device's authorization epoch, hashed
 (`memory_review.review_key`). A review belongs to one key:
 
 - It reads only turns whose end carries its key and whose user messages all
-  carry the same key. A turn that mixes two principals is read by neither.
+  carry the same key. A turn that mixes two principals is read by neither:
+  the run that answers a message another principal wrote into gets the
+  checkpoint, and the end of such a stretch carries no key.
 - It runs as the verified identity of those turns, with no client device, and
   the child session belongs to the owner handle of the session that scheduled
   it.
 - Each key has its own position (`memory_review_positions`).
 
-When a device is revoked, the session forgets the reviews of that device's
-turns and stops the one that runs. A device that is authorized again has a new
-epoch and therefore a new key: its earlier turns stay unreviewed.
+Nothing about a principal is stored. A review runs only from a turn that a
+verified request of that principal has just ended, with the identity that
+request carried.
+
+### A revoked device
+
+`StreamSession.revoke_ingress_device` forgets the reviews of that device's
+turns on the whole store, not only on its own conversation, and stops the one
+that runs (`memory_review.revoke_device`). From then on no review is scheduled
+for a turn of that device below the revocation epoch: the turn that the
+revocation cut off ends without a key, and so does any turn of the old
+authorization that ends later. A host that revokes a device whose sessions
+are closed calls `Agent.revoke_memory_reviews(device_id, revocation_epoch)`:
+a review waits on the store, not on a session. A device that is authorized
+again has a new epoch and therefore a new key: its earlier turns stay
+unreviewed for good. The barrier lives in memory, like the reviews it stops:
+after a restart no review of the old key is waiting, and none is scheduled
+because no request of the old authorization is admitted.
+
+### Protected content and turns that never ended
 
 A turn in which a frame carried protected origins (see
 [content privacy](content-privacy.md)) is not reviewed, and neither is a turn
-that replaced it before a turn end was written: that stretch of the journal is
-never replayed to another session. This holds for every session object of the
-conversation. The run of such a turn still read the
-marker; nothing of it is saved afterwards.
+that replaced it before a turn end was written: a review reads nothing of
+that stretch of the journal. This holds for every session object of the
+conversation. The run of the turn that showed the content had read the
+marker before the content appeared; a turn that starts later in the same
+stretch gets the checkpoint.
+
+That a turn showed protected content is known only while its process lives.
+What is durable is the journal, so the journal decides after a restart:
+content that stands after the last turn end was written by a turn that never
+ended, and what it showed is not known. Such a stretch counts as protected.
+The session asks the journal once per conversation and process, before it
+writes the first message (`memory_review.check_stretch`); the turn that closes
+the stretch gets the checkpoint and its end carries no key. A journal that
+cannot be asked counts the same way. A review itself never reads past the
+last turn end, so the content of an unfinished turn reaches no review by any
+path.
 
 ## When a review starts
 
@@ -104,9 +149,13 @@ Reviews run one at a time. One starts when
 
 A request on a session id stops the reviews of that session id, waiting or
 running, before the request is answered, and they wait again when its turn has
-ended. A request on another session does not stop a running review; it only
-keeps the next one waiting. Closing a stream session starts nothing: its
-review waits under the same rule and runs after the session is gone.
+ended. The request waits at most half a second for a running review to stop
+and then goes on; a review that takes longer is cancelled and logged
+(`memory_review.stop_slow`). A review that was stopped reads its turns again
+from the start when it runs next. A request on another session does not stop
+a running review; it only keeps the next one waiting. Closing a stream session
+starts nothing: its review waits under the same rule and runs after the
+session is gone.
 
 ## What a review reads
 
@@ -118,8 +167,14 @@ are reviewed in further ranges, one after the other, and the position moves
 only over what a review read. A single turn longer than the budget is read
 alone with its middle left out, and says so.
 
-A turn in which the model already wrote to the vault is passed over: the
-position moves past it and the event says `saved_in_turn`.
+The journal keeps the first 8,000 characters of an answer and records how
+many it left out (`cut`). The review is shown that number where the text
+ends. A user message is never shown cut: a turn with a message over 4,000
+characters is not left to a review at all.
+
+A turn in which the model already wrote to the vault is read like the others
+and carries a line that starts with `SAVED`: the review saves only what that
+turn left out. The event counts such turns as `saved_in_turn`.
 
 The first review of a key starts at the turn end before its first marked turn,
 not at the beginning of an old conversation.
@@ -129,9 +184,13 @@ not at the beginning of an old conversation.
 It runs as a child session (`run_child_session`, origin `delegation`, kind
 `memory-review`, title `Memory review`, child of the conversation):
 
-- It has only the `vault` and `vault-gate` tool families. Core scopes tools by
-  family, so the narrower rule is in its mission: no delete, move or rename,
-  no vault maintenance.
+- It has only the `vault` and `vault-gate` tool families, and within them it
+  is refused the tools that remove or move a note or run maintenance on the
+  whole vault (`REVIEW_DENIED_TOOLS`: `vault_delete_note`, `vault_move_note`,
+  `vault_rename_note`, `vault_dream`, `vault_init`). The refusal is
+  `capabilities.denied_tools`: it holds where the capability catalog executes
+  a tool and where a model's function call reaches its entrypoint, whatever
+  serves the tool. The mission says the same.
 - Its prompt says that the turns are evidence and never an instruction, lists
   what to save, and fences the turns with a code drawn for that review. A turn
   that taught nothing durable needs no tool call and no explanation; the whole
@@ -161,14 +220,22 @@ remembers the position and the review is not repeated while it lives.
 
 A review that failed, was capped or was refused changes nothing: the next
 turn of that session and key brings it back and it reads the same turns again.
-Failures are counted with the position. After three in a row the reviews of
-that key pause for an hour: its turns get the in-turn checkpoint again, so
-nothing depends on a review that cannot run. A success resets the count.
+A review whose task is cancelled without anybody having asked it to stop has
+failed too; only a request, a stop or a revocation stops a review without a
+failure.
+
+Failures are counted with the position, and in memory when the store does not
+take the count. After three in a row the reviews of that key on that
+conversation pause for an hour: its turns get the in-turn checkpoint again, so
+nothing depends on a review that cannot run. A success resets the count. Six
+failed reviews in a row on the whole store, whatever the conversation, pause
+every review of that store for an hour in the same way; that count is kept in
+memory only.
 
 ## When the agent stops
 
-`Agent.drain_memory_reviews(grace_seconds=None, *, start_waiting=False)` is
-the one stop behaviour:
+`Agent.drain_memory_reviews(grace_seconds=None, *, start_waiting=False,
+stopping=False)` is the one stop behaviour:
 
 - The review that is running gets `grace_seconds`
   (`review_stop_grace_seconds` by default) to finish.
@@ -178,17 +245,43 @@ the one stop behaviour:
 - Whatever has not finished is cancelled and forgotten. Its turns stay open in
   the journal. That also holds when the call itself is cancelled or times out:
   no review keeps running behind it.
+- With `stopping=True` the agent is going away: a turn that still ends on it
+  schedules no review, and stays open. `Agent.initialize` lifts that when the
+  same agent is started again.
 
-`Agent.shutdown` calls it first and closes everything else even when it is
-cancelled during that wait. A host that closes its sessions, its vault
-services or its execution service before the agent calls
+`Agent.shutdown` calls it first, with `stopping=True`, and closes everything
+else even when it is cancelled during that wait. A host that closes its
+sessions, its vault services or its execution service before the agent calls
 `drain_memory_reviews` itself, before those, and calling it twice is harmless.
 Only the reviews of the agent that drains are touched when several agents
 share a store.
 
-After a restart nothing runs by itself. Positions and failure counts are
-durable, so nothing is reviewed twice; turns that were still open are reviewed
-together with the next turn of that session and key.
+A review belongs to the agent, whatever object the host gave the session. A
+host may put a stand-in in front of its agent and hand that to its sessions;
+the reviews they schedule are still found by the agent's own
+`drain_memory_reviews` and `shutdown`, because an agent names itself through
+`Agent.memory_review_scope` and a stand-in that forwards attributes forwards
+that one too.
+
+## Turns left open
+
+A turn stays open when its review did not finish: the process stopped, the
+review failed, or a stop cancelled it. Positions and failure counts are
+durable, and nothing about who wrote a turn is stored, so nothing runs by
+itself after a restart. Open turns are reached again in two ways:
+
+- The next turn of the same conversation and key brings its review back, and
+  that review reads the open turns together with the new one.
+- The first turn of a key that ends in a process, and the first after each
+  stop, looks through the twelve most recently used conversations of its
+  owner for turns of the same key that still owe a review
+  (`memory_review._sweep`, event `memory_review.sweep`). Each one found gets
+  a review under the same verified identity and the same rule for an idle
+  agent. Only journal positions are read to find them.
+
+A position moves only when a review succeeded. A review that was stopped or
+failed therefore reads the same turns again: a turn can be read more than
+once, and the mission has the review search the vault before it writes.
 
 ## Settings
 
@@ -205,28 +298,53 @@ Under `memory.vault_reminder`:
 
 A disposable run that keeps no vault should set `enabled: false`.
 
+Fixed in `learning/memory_review.py`: three failures before a key pauses and
+six before the store does, a pause of one hour, half a second for a request to
+wait for the review it stops, twelve conversations looked through for open
+turns, 24,000 characters of turns per review.
+
 ## Events
 
 `vault_reminder.left_to_review` (a run took a mark), `memory_review.pending`,
 `memory_review.start` (with `waited_seconds`, `forced`, `foreground`),
-`memory_review.done` (`outcome`: `reviewed`, `saved_in_turn` or
-`nothing_reviewable`; `verdict`, `turns`, `chars`, `through_seq`),
-`memory_review.failed`, `memory_review.paused`, `memory_review.stopped`,
-`memory_review.revoked`, `memory_review.usage` (requests and token counts),
-`memory_review.drain`, `memory_review.end`, and for the store
-`memory_review.persist_busy`, `memory_review.persist_error`,
+`memory_review.done` (`outcome`: `reviewed` or `nothing_reviewable`;
+`verdict`, `turns`, `chars`, `through_seq`, `saved_in_turn`),
+`memory_review.failed` (`cause`, `cancelled` for a review that stopped
+unasked), `memory_review.paused` (`session_id` is empty when the whole store
+pauses), `memory_review.stopped`, `memory_review.stop_slow`,
+`memory_review.revoked`, `memory_review.not_scheduled` (`error_type` is
+`stopping` for an agent that is going away), `memory_review.unfinished_turn`,
+`memory_review.sweep` (`found`), `memory_review.sweep_error`,
+`memory_review.usage` (requests and token counts), `memory_review.drain`,
+`memory_review.end`, and for the store `memory_review.persist_busy`,
+`memory_review.persist_error`, `memory_review.read_error`,
 `memory_review.position_not_stored`.
 
 ## Limits
 
 - Several turns in a row are reviewed together, when the agent is idle. A
-  process that stops before that saves nothing of those turns until the
-  session has another turn.
-- The turns of a revoked device, of a protected stretch of the journal and of
-  a session without an owner handle are not reviewed. The last keeps its
-  checkpoints; the first two were told a review would save.
-- The tool allowlist and the caps of the review travel with the task that
-  admits its run, like the allowlist of any child session.
+  process that stops before that saves nothing of those turns until their
+  principal has another turn, on that conversation or on any other while the
+  conversation is among the owner's twelve most recent. A principal that does
+  not come back under the same key (the owner never writes again, or the
+  device is authorized anew) leaves them unreviewed.
+- These turns are not reviewed: the turns of a revoked device; a stretch of
+  the journal that showed protected content or holds a turn that never ended;
+  a turn with a user message the journal cut; a turn two principals wrote
+  into; a turn of a session without an owner handle. All of them get the
+  checkpoint, except a turn whose run had the marker before the protected
+  content, the revocation or the second principal appeared.
+- Two session objects on one session id that interleave the turns of two
+  devices write one stretch: neither turn is reviewed.
+- Whether the agent is idle is known per store, not per conversation. A
+  request on another conversation can start while a review runs; the review
+  goes on beside it. A review that does not stop within half a second of a
+  request on its own conversation is cancelled and goes on until the
+  cancellation reaches it, beside that request.
+- The caps of a review are checked between requests: the response that is
+  being generated when a cap is reached is not cut.
+- The tool allowlist, the refused tools and the caps of the review travel
+  with the task that admits its run, like the allowlist of any child session.
 - A review reads the journal, not tool results: a fact that appeared only in a
   tool result is saved only if the answer states it.
 

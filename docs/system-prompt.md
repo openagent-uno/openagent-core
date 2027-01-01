@@ -93,8 +93,10 @@ A turn of a stream session that a memory review covers
 ([memory-review.md](memory-review.md)) carries a one-line marker in the place
 of the checkpoint, in every such turn: `[Memory review: …]`. The memory rules
 (`module.vault.discipline`, revision 3) name it: with the marker the run
-answers first and the review saves afterwards. Every other run keeps the
-checkpoint described here, and the rule to save by default.
+answers first and leaves the memory of the turn to the review that follows.
+The rule says what that review reads and what it cannot see, which the run
+saves itself. Every other run keeps the checkpoint described here, and the
+rule to save by default.
 
 ## Budget
 
