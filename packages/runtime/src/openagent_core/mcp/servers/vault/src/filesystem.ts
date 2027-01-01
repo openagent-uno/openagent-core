@@ -5,7 +5,7 @@ import trash from 'trash';
 import { FrontmatterHandler } from './frontmatter.js';
 import { PathFilter } from './pathfilter.js';
 import { generateObsidianUri } from './uri.js';
-import { validateAndFix, validationEnabled, type Violation } from './validate.js';
+import { storedBodyForm, validateAndFix, validationEnabled, type Violation } from './validate.js';
 
 /** What the quality gate did to a write the agent should hear about. */
 export interface WriteQuality { applied: string[]; warnings: Violation[]; }
@@ -294,7 +294,8 @@ export class FileSystemService {
   }
 
   async patchNote(params: PatchNoteParams): Promise<PatchNoteResult> {
-    const { path, oldString, newString, replaceAll = false } = params;
+    const { path, newString, replaceAll = false } = params;
+    let { oldString } = params;
 
     if (!this.pathFilter.isAllowed(path)) {
       return {
@@ -338,7 +339,13 @@ export class FileSystemService {
       const fullContent = note.originalContent;
 
       // Count occurrences of oldString
-      const occurrences = fullContent.split(oldString).length - 1;
+      let occurrences = fullContent.split(oldString).length - 1;
+      if (occurrences === 0) {
+        // A caller often repeats the text it wrote, before it was normalized.
+        const stored = storedBodyForm(oldString);
+        const found = fullContent.split(stored).length - 1;
+        if (found > 0) [oldString, occurrences] = [stored, found];
+      }
 
       if (occurrences === 0) {
         return {
@@ -362,7 +369,7 @@ export class FileSystemService {
       // Perform the replacement
       const updatedContent = replaceAll
         ? fullContent.split(oldString).join(newString)
-        : fullContent.replace(oldString, newString);
+        : fullContent.replace(oldString, () => newString);
 
       // Write the updated content
       const fullPath = this.resolvePath(path);

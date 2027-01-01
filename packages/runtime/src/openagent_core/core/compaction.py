@@ -527,6 +527,9 @@ def replayed_tokens(runs: list[dict[str, Any]], model_id: str | None) -> int:
                                     for part in content)
             if content:
                 parts.append(str(content))
+            note = (message.get("provider_data") or {}).get("openagent_turn_note")
+            if note:  # sent again in front of this message in every later turn
+                parts.append(str(note))
             if message.get("tool_calls"):
                 parts.append(json.dumps(message["tool_calls"], ensure_ascii=False, default=str))
             attached = len(message.get("images") or ())

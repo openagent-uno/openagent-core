@@ -117,7 +117,7 @@ class CapabilityMapAndDiscovery(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tool_search_call_named_tool(source_ref, tool_name, args)", named)
         self.assertIn("target_label", named)
 
-    def test_hot_tools_are_ready_to_call_with_their_arguments_and_only_when_authorized(self):
+    def test_hot_tools_are_named_as_declared_functions_and_only_when_authorized(self):
         search = SimpleNamespace(source_id="vault-gate", target_label="agent", name="vault_search", metadata={},
                                  description="Ranked search over notes. Extra detail.",
                                  input_schema={"type": "object", "properties": {"query": {}, "limit": {}},
@@ -127,10 +127,10 @@ class CapabilityMapAndDiscovery(unittest.IsolatedAsyncioTestCase):
         groups = capability_map.group_sources([search, other])
 
         text = capability_map.render(groups, named_calls=True, ready=[search])
-        self.assertIn("Ready to call by name", text)
-        self.assertIn("- vault-gate/vault_search(query*, limit) @ agent: Ranked search over notes.", text)
-        self.assertNotIn("acme/list(", text)
-        self.assertNotIn("Ready to call", capability_map.render(groups, ready=[search]))
+        self.assertIn("In your function list", text)
+        self.assertIn("- vault_search: vault-gate @ agent", text)
+        self.assertNotIn("- list: acme", text)
+        self.assertNotIn("In your function list", capability_map.render(groups, ready=[search]))
 
     async def test_only_authorized_hot_tools_reach_the_turn_map(self):
         tools = [SimpleNamespace(source_id="vault-gate", target_label="agent", name="vault_search",
@@ -139,8 +139,30 @@ class CapabilityMapAndDiscovery(unittest.IsolatedAsyncioTestCase):
         text = await capability_map.render_for_turn(
             runtime, object(), named_calls=True,
             hot_tools=[("vault-gate", "vault_search"), ("secret", "private_tool")])
-        self.assertIn("vault-gate/vault_search(", text)
+        self.assertIn("- vault_search: vault-gate", text)
         self.assertNotIn("private_tool", text)
+
+    async def test_the_map_promises_a_function_only_where_the_request_declares_one(self):
+        def tool(source, name, target=None):
+            return SimpleNamespace(source_id=source, target_label=target, name=name, metadata={},
+                                   description="Run.", input_schema={})
+
+        tools = [tool("shell", "exec", "agent"), tool("shell", "exec", "Alice's Mac"), tool("acme", "files.read"),
+                 tool("vault-gate", "vault_search"), tool("notes", "denied")]
+        runtime = SimpleNamespace(capabilities=SimpleNamespace(discover=lambda context: _awaitable(tools)))
+        hot = [("shell", "exec"), ("acme", "files.read"), ("vault-gate", "vault_search"), ("notes", "denied")]
+        text = await capability_map.render_for_turn(runtime, object(), named_calls=True, hot_tools=hot)
+        ready = text.split("In your function list")[1]
+        # One name on two targets and a name that no provider accepts are not declared.
+        self.assertIn("- vault_search: vault-gate", ready)
+        self.assertNotIn("exec", ready)
+        self.assertNotIn("files.read", ready)
+        # The run may be refused a tool that the catalog lists. Then the request does not declare it either.
+        text = await capability_map.render_for_turn(runtime, object(), named_calls=True, hot_tools=hot,
+                                                    authorized=[tools[3]])
+        self.assertNotIn("- denied", text.split("In your function list")[1])
+        text = await capability_map.render_for_turn(runtime, object(), named_calls=True, hot_tools=hot, authorized=[])
+        self.assertNotIn("In your function list", text)
 
     def test_stems_and_aliases(self):
         self.assertEqual(capability_map.stem("schedule"), capability_map.stem("scheduled"))

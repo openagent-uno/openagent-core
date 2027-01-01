@@ -253,7 +253,7 @@ def render(groups: list[dict[str, Any]], *, max_chars: int = _DEFAULT_MAP_CHARS,
     tail = "</capabilities>"
     ready_lines = _ready_lines(ready) if named_calls else []
     if ready_lines:
-        ready_lines.insert(0, "Ready to call by name, no search needed (source/tool(arguments, * required)):")
+        ready_lines.insert(0, "In your function list, call them directly, no search needed:")
     ready_size = sum(len(line) + 1 for line in ready_lines)
     budget = max_chars - len(head) - len(tail) - 620 - ready_size  # room for "Also available"
     kept, used = [], 0
@@ -275,26 +275,23 @@ _READY_LINE_CHARS = 260
 
 
 def _ready_lines(tools: Iterable[Any]) -> list[str]:
-    """One line per host-chosen hot tool the turn may call: its exact name and arguments."""
+    """One line per host-chosen hot tool the turn may call. Its declaration holds the arguments."""
     lines = []
     for tool in list(tools)[:_READY_LIMIT]:
-        schema = getattr(tool, "input_schema", None) or {}
-        properties = schema.get("properties") if isinstance(schema, Mapping) else None
-        required = set(schema.get("required") or ()) if isinstance(schema, Mapping) else set()
-        names = [f"{name}*" if name in required else str(name) for name in (properties or {})]
         target = f" @ {tool.target_label}" if getattr(tool, "target_label", None) else ""
-        first = re.split(r"(?<=[.!?])\s", " ".join(str(getattr(tool, "description", "") or "").split()), maxsplit=1)[0]
-        line = f"- {tool.source_id}/{tool.name}({', '.join(names)}){target}"
-        if first:
-            line += f": {first}"
-        lines.append(_clip(line, _READY_LINE_CHARS))
+        lines.append(_clip(f"- {tool.name}: {tool.source_id}{target}", _READY_LINE_CHARS))
     return lines
 
 
 async def render_for_turn(runtime: Any, context: Any, *, overrides: Optional[Mapping[str, str]] = None,
                           max_chars: int = _DEFAULT_MAP_CHARS, named_calls: bool = False,
-                          hot_tools: Iterable[tuple[str, str]] = ()) -> str:
-    """The capability map for the current execution, or ``""`` when unavailable."""
+                          hot_tools: Iterable[tuple[str, str]] = (),
+                          authorized: Optional[Iterable[Any]] = None) -> str:
+    """The capability map for the current execution, or ``""`` when unavailable.
+
+    ``authorized`` is the list of frequent tools that the run may call, as the model
+    request declares them. Without it the map takes them from the discovery below.
+    """
     if runtime is None or context is None:
         return ""
     catalog = getattr(runtime, "capabilities", None)
@@ -306,9 +303,14 @@ async def render_for_turn(runtime: Any, context: Any, *, overrides: Optional[Map
         from .core.logging import elog
         elog("capability.map_unavailable", level="warning", error_type=type(error).__name__)
         return ""
+    # The map may promise a function only where the request declares one: see ``ready_tools``.
+    from .mcp.direct_calls import ready_tools
     wanted = list(hot_tools)
-    ready = [tool for pair in wanted for tool in tools
-             if (getattr(tool, "source_id", None), getattr(tool, "name", None)) == pair]
+    declared = {id(tool) for tool, _ in ready_tools(
+        [tool for tool in (tools if authorized is None else authorized)
+         if (getattr(tool, "source_id", None), getattr(tool, "name", None)) in wanted], offered=())}
+    ready = [tool for pair in wanted for tool in (tools if authorized is None else authorized)
+             if id(tool) in declared and (tool.source_id, tool.name) == pair]
     groups = group_sources(tools, overrides)
     status = getattr(catalog, "temporarily_unavailable_sources", None)
     if callable(status):

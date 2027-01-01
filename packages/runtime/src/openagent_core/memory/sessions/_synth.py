@@ -65,3 +65,19 @@ def promote_interrupted_run(run: Any) -> None:
         run.messages = synth_interrupted_messages(run)
     if run.messages:
         run.status = RunStatus.completed
+
+
+def mark_history(session, run, copies) -> None:
+    """Mark the copies of stored messages as history, except the earlier part of this run.
+
+    A turn can ask the model more than once: after a shell command has finished, for a
+    goal, or to repair a delivery. Each request is stored under the id of the run, so
+    the later one replaces the earlier one, and history is left out when a run is
+    stored. What the run did before it asked again therefore stays a part of the run.
+    Without this the next turn would not see the question of the user or the work
+    done for it.
+    """
+    stored = session.get_run(run.run_id) if getattr(run, "run_id", None) else None
+    own = {message.id for message in getattr(stored, "messages", None) or () if not message.from_history}
+    for message in copies:
+        message.from_history = message.id not in own

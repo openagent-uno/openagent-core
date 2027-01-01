@@ -4,6 +4,7 @@ stay stable, including in stores that predate interleaved presentation.
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -17,6 +18,9 @@ _LOGICAL = frozenset({
     "tool_search_list_tools", "tool_search_list_servers", "tool_search_describe_tool",
     "tool_search_call_named_tool", "tool_search_call_tool", "delegate_task_to_member",
 })
+# A tool called by its own name that never reached a tool, for example an unknown name.
+# It leaves no tool row, so its card would be gone after a reload.
+_CALLED_BY_NAME = re.compile(r"[A-Za-z0-9_.:/-]{1,64}")
 _LIMIT = 512
 _MAX_TEXT = 128 * 1024
 _STOP = {"cancelled": "cancelled", "interrupted": "interrupted",
@@ -153,7 +157,8 @@ async def _append_turn(conn, access, session_id, page, run, result):
                 if not isinstance(info, dict):
                     continue
                 name, call = info.get("tool_name"), info.get("tool_call_id")
-                if not (isinstance(name, str) and name in _LOGICAL and isinstance(call, str) and 0 < len(call) <= 256):
+                if not (isinstance(name, str) and isinstance(call, str) and 0 < len(call) <= 256 and (
+                        name in _LOGICAL or (info.get("tool_call_error") and _CALLED_BY_NAME.fullmatch(name)))):
                     continue
                 outcome = ("error" if info.get("tool_call_error") else
                            "success" if info.get("result") is not None else None)

@@ -479,6 +479,45 @@ def _authorized_catalog(pool):
     return runtime.capabilities, context
 
 
+_RUNS_REMEMBERED = 64
+
+
+async def hot_tools_for_run(pool):
+    """The frequent tools of the host that this run may call.
+
+    One discovery serves the whole run: a source that does not answer would delay every
+    request, and the function list that the model reads must not change without a reason.
+    The policy is asked each time, so a tool refused during the run leaves the list at once.
+    """
+    from openagent_core.contracts import ResourceRef
+    from openagent_core.runtime import current_run_id, current_runtime
+    wanted = set(pool.discovery_presentation.hot_tools)
+    if not wanted:
+        return []
+    catalog, context = _authorized_catalog(pool)
+    known, key = pool.__dict__.setdefault("_hot_tools_by_run", {}), (current_run_id(), context)
+    if key[0] is None or key not in known:
+        sources = dict.fromkeys(source_id for source_id, _ in pool.discovery_presentation.hot_tools)
+        found = await catalog.discover(context, source_id=next(iter(sources)) if len(sources) == 1 else None)
+        found = [descriptor for descriptor in found if (descriptor.source_id, descriptor.name) in wanted]
+        if key[0] is None:
+            known = {key: found}
+        else:
+            known[key] = found
+            while len(known) > _RUNS_REMEMBERED:
+                del known[next(iter(known))]
+    runtime, available = current_runtime(), []
+    for descriptor in known[key]:
+        try:
+            _require_server_allowed(descriptor.source_id)
+            resource = ResourceRef("tool", context.tenant_id, descriptor.source_id + "/" + descriptor.name)
+            await runtime.authorize(context, "tool.call", resource, audience=context.audience)
+        except PermissionError:
+            continue
+        available.append(descriptor)
+    return available
+
+
 async def _list_scoped_servers_impl(pool: Any) -> list[dict[str, Any]]:
     catalog, context = _authorized_catalog(pool)
     presentation = pool.discovery_presentation
@@ -1110,6 +1149,29 @@ def _attribute_result(envelope: Any, target: dict[str, str] | None) -> Any:
     return result
 
 
+def _without_echo(envelope: dict[str, Any]) -> Any:
+    """What a result without media says, once.
+
+    MCP servers repeat structured content as JSON text for older clients. The model
+    would read and pay for both, in every later request of the run. Text and structured
+    content that differ both stay.
+    """
+    from openagent_core.mcp.result_pages import _structured_payload
+
+    plain = {key: value for key, value in envelope.items() if value is not None and key != "isError"}
+    plain["content"] = [{key: value for key, value in block.items() if value is not None}
+                        if isinstance(block, dict) else block for block in envelope["content"]]
+    if set(plain) == {"content"} and len(plain["content"]) == 1:
+        block = plain["content"][0]
+        if isinstance(block, dict) and set(block) == {"type", "text"} and block["type"] == "text" and block["text"]:
+            return block["text"]
+    if set(plain) == {"content", "structuredContent"}:
+        structured = _structured_payload(plain)
+        if structured is not None and structured is not plain:
+            return structured
+    return plain if plain.keys() | {"isError"} != envelope.keys() | {"isError"} else envelope
+
+
 async def _model_visible_result(envelope: Any, *, video_frame_extractor=None, target=None) -> Any:
     """Give the model MCP images and opt-in video frames without altering the wire envelope.
 
@@ -1127,9 +1189,10 @@ async def _model_visible_result(envelope: Any, *, video_frame_extractor=None, ta
     if not any(isinstance(block, dict) and (
         block.get("type") == "image" or _embedded_video(block) is not None
     ) for block in blocks):
-        visible = _attribute_result(envelope, target)
+        visible = _attribute_result(_without_echo(envelope), target)
         if failed:
-            return ToolResult(content=f"Error from MCP tool: {_json_dump(visible)}", mcp_result=envelope)
+            shown = visible if isinstance(visible, str) else _json_dump(visible)
+            return ToolResult(content=f"Error from MCP tool: {shown}", mcp_result=envelope)
         return visible
 
     from openagent_core.stream.media import Image
@@ -1476,25 +1539,7 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
     toolkit._openagent_catalog_broker = True
     if pool.discovery_presentation.hot_tools:
         async def authorized_hot_tools():
-            from openagent_core.contracts import ResourceRef
-            from openagent_core.runtime import current_runtime
-            catalog, context = _authorized_catalog(pool)
-            runtime = current_runtime()
-            wanted = set(pool.discovery_presentation.hot_tools)
-            available = []
-            sources = dict.fromkeys(source_id for source_id, _ in pool.discovery_presentation.hot_tools)
-            descriptors = await catalog.discover(context, source_id=next(iter(sources)) if len(sources) == 1 else None)
-            for descriptor in descriptors:
-                if (descriptor.source_id, descriptor.name) not in wanted:
-                    continue
-                try:
-                    _require_server_allowed(descriptor.source_id)
-                    resource = ResourceRef("tool", context.tenant_id, descriptor.source_id + "/" + descriptor.name)
-                    await runtime.authorize(context, "tool.call", resource, audience=context.audience)
-                except PermissionError:
-                    continue
-                available.append(descriptor)
-            return available
+            return await hot_tools_for_run(pool)
         toolkit.authorized_hot_tools = authorized_hot_tools
     for function in _functions_dict(toolkit).values():
         function.process_entrypoint()

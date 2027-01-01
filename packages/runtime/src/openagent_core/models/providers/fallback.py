@@ -442,7 +442,7 @@ def _strip_schema_keys(node: Any, keys: tuple) -> int:
     removed = 0
     if isinstance(node, dict):
         for k in keys:
-            if k in node:
+            if isinstance(node.get(k), str):  # a keyword; a parameter of that name holds a schema
                 node.pop(k, None)
                 removed += 1
         for v in list(node.values()):

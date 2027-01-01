@@ -204,9 +204,26 @@ class ToolSearchMediaTests(unittest.IsolatedAsyncioTestCase):
                 await store.close()
                 await db.close()
 
-    async def test_text_only_result_keeps_existing_contract(self):
-        envelope = {"content": [{"type": "text", "text": "ok"}], "isError": False}
-        self.assertIs(await _model_visible_result(envelope), envelope)
+    async def test_a_result_is_read_once_and_differences_stay(self):
+        def text(value, **extra):
+            return {"type": "text", "text": value, **extra}
+
+        data = {"exit_code": 0, "stdout": "a\nb"}
+        echo = {"_meta": None, "content": [text(json.dumps(data, indent=2), annotations=None)],
+                "structuredContent": data, "isError": False}
+        self.assertEqual(await _model_visible_result({"content": [text("1.10\n")], "isError": False}), "1.10\n")
+        self.assertEqual(await _model_visible_result(echo), data)
+        self.assertEqual(await _model_visible_result({**echo, "content": [text("[1]")], "structuredContent": {"result": [1]}}),
+                         {"result": [1]})
+        target = {"source": "computer-control", "kind": "host", "platform": "linux"}
+        self.assertEqual(await _model_visible_result(echo, target=target), {"openagent_target": target, **data})
+        for kept in ({"content": [text("Saved. Restart it.")], "structuredContent": data}, {"content": [text("a"), text("b")]},
+                     {"content": [text("a")], "_meta": {"page": 2}}, {"content": [text("a", annotations={"audience": ["user"]})]},
+                     {"content": [text("")]}, {"content": []}, {"content": [text("a")], "truncated": False}):
+            self.assertIs(await _model_visible_result(kept), kept)
+        failed = await _model_visible_result({**echo, "isError": True})
+        self.assertEqual(json.loads(failed.content.removeprefix("Error from MCP tool: ")), data)
+        self.assertIs(failed.mcp_result["isError"], True)
 
     async def test_invalid_image_does_not_claim_pixels_are_visible(self):
         result = await _model_visible_result({"content": [{"type": "image", "data": "not-base64"}]})

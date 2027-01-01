@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
@@ -46,6 +47,15 @@ from openagent_core.stream.reply import BatchedReply
 logger = logging.getLogger(__name__)
 
 
+
+
+@dataclass
+class _Parked:
+    """Frames that wait for one closed connection, in order."""
+
+    since: float
+    deadline: float
+    frames: deque
 
 
 class RealtimeChannel:
@@ -85,6 +95,11 @@ class RealtimeChannel:
         self._pump_task: asyncio.Task | None = None
         self._on_outbound = on_outbound
         self._on_unrecoverable = on_unrecoverable
+        # Frames for a connection that is closed wait here, per connection.
+        # They hold back neither the other connections nor the session.
+        self._parked: dict[tuple[object, ...], _Parked] = {}
+        self._delivered_at: dict[tuple[object, ...], float] = {}
+        self._retry_task: asyncio.Task | None = None
 
     def rebind(self, send_wire: Callable[[dict], Awaitable[bool]]) -> None:
         """Swap the send target — used when the WS reconnects.
@@ -147,6 +162,7 @@ class RealtimeChannel:
         try:
             while True:
                 evt = await self._session.outbound.get()
+                held = False
                 try:
                     await _authorize_frame(self._session, evt)
                     ingress_identity = self._session.take_outbound_ingress(evt)
@@ -169,47 +185,110 @@ class RealtimeChannel:
                             self._on_outbound(payload)
                         except Exception as e:  # noqa: BLE001
                             logger.debug("realtime: outbound observer raised: %s", e)
+                    key = None if ingress_identity is None else _ingress_key(ingress_identity)
+                    if key in self._parked:
+                        # Keep the order of this connection's frames.
+                        self._parked[key].frames.append((evt, payload))
+                        held = True
+                        continue
                     deadline = time.monotonic() + self.UNRECOVERABLE_AFTER_S
                     while True:
                         await _authorize_frame(self._session, evt)
-                        try:
-                            send = self._send_for_ingress(ingress_identity)
-                            ok = await send(payload) if send is not None else False
-                        except Exception as e:  # noqa: BLE001
-                            logger.debug("realtime: send raised: %s", e)
-                            ok = False
-                        if ok:
+                        if await self._deliver(key, payload):
+                            break
+                        if key is not None:
+                            self._parked[key] = _Parked(time.monotonic(), deadline, deque([(evt, payload)]))
+                            held = True
+                            if self._retry_task is None or self._retry_task.done():
+                                self._retry_task = asyncio.create_task(
+                                    self._retry_parked(), name=f"realtime-retry:{self._session.session_id}")
                             break
                         if time.monotonic() >= deadline:
-                            logger.warning(
-                                "realtime: dropping frame, no live ws for %.0fs"
-                                " (session=%s)",
-                                self.UNRECOVERABLE_AFTER_S,
-                                self._session.session_id,
-                            )
-                            if self._on_unrecoverable is not None:
-                                try:
-                                    await self._on_unrecoverable()
-                                except Exception as e:  # noqa: BLE001
-                                    logger.debug(
-                                        "realtime: on_unrecoverable raised: %s", e
-                                    )
+                            await self._give_up()
                             return
                         await asyncio.sleep(self.RETRY_INTERVAL_S)
                 except (PrivacyFence, PrivacyConflict):
                     logger.debug("realtime: discarded a privacy-fenced frame")
                 finally:
-                    _release_frame(self._session, evt)
+                    if not held:
+                        _release_frame(self._session, evt)
+        except asyncio.CancelledError:
+            return
+
+    async def _deliver(self, key: tuple[object, ...] | None, payload: dict) -> bool:
+        try:
+            send = self._send if key is None else self._route_sends.get(key)
+            ok = await send(payload) if send is not None else False
+        except Exception as e:  # noqa: BLE001
+            logger.debug("realtime: send raised: %s", e)
+            ok = False
+        if ok and key is not None:
+            self._delivered_at[key] = time.monotonic()
+        return ok
+
+    async def _give_up(self) -> None:
+        logger.warning(
+            "realtime: dropping frame, no live ws for %.0fs (session=%s)",
+            self.UNRECOVERABLE_AFTER_S, self._session.session_id,
+        )
+        if self._on_unrecoverable is not None:
+            try:
+                await self._on_unrecoverable()
+            except Exception as e:  # noqa: BLE001
+                logger.debug("realtime: on_unrecoverable raised: %s", e)
+
+    async def _retry_parked(self) -> None:
+        """Deliver parked frames once their connection is back, or drop them.
+
+        A connection that never returns costs its own frames only. The session
+        is given up when no other connection received a frame in the meantime.
+        """
+        try:
+            while self._parked:
+                await asyncio.sleep(self.RETRY_INTERVAL_S)
+                for key in list(self._parked):
+                    parked = self._parked[key]
+                    while parked.frames:
+                        evt, payload = parked.frames[0]
+                        try:
+                            await _authorize_frame(self._session, evt)
+                            if not await self._deliver(key, payload):
+                                break
+                        except (PrivacyFence, PrivacyConflict):
+                            logger.debug("realtime: discarded a privacy-fenced frame")
+                        parked.frames.popleft()
+                        _release_frame(self._session, evt)
+                    if not parked.frames:
+                        del self._parked[key]
+                    elif time.monotonic() >= parked.deadline:
+                        for evt, _payload in parked.frames:
+                            _release_frame(self._session, evt)
+                        del self._parked[key]
+                        self._route_sends.pop(key, None)
+                        self._route_identities.pop(key, None)
+                        self._delivered_at.pop(key, None)
+                        if not any(at >= parked.since for at in self._delivered_at.values()):
+                            await self._give_up()
+                            if self._pump_task is not None:
+                                self._pump_task.cancel()
+                            return
+                        logger.info("realtime: dropped frames of a closed connection (session=%s)",
+                                    self._session.session_id)
         except asyncio.CancelledError:
             return
 
     async def close(self) -> None:
-        if self._pump_task is not None and not self._pump_task.done():
-            self._pump_task.cancel()
-            try:
-                await self._pump_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        for task in (self._pump_task, self._retry_task):
+            if task is not None and not task.done() and task is not asyncio.current_task():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        for parked in self._parked.values():
+            for evt, _payload in parked.frames:
+                _release_frame(self._session, evt)
+        self._parked.clear()
         await self._session.close()
 
 

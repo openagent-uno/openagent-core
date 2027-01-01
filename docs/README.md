@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.20](releases/v1.2.20.md) keeps the start of a request the same, calls frequent tools without a search and writes memory notes in one call. See the [measurements](qualification/efficiency.md#core-1220).
+
 [Core 1.2.19](releases/v1.2.19.md) adapts output limits and recovers interrupted text answers. See [final answers](final-answer.md#when-a-model-reaches-its-output-limit).
 
 [Core 1.2.17](releases/v1.2.17.md) needs fewer calls and tokens, and keeps large results and exact names available. See the [measurements](qualification/efficiency.md).

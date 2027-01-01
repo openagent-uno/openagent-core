@@ -10,6 +10,7 @@ from pathlib import Path
 from time import sleep, time
 from types import AsyncGeneratorType, GeneratorType
 from typing import (
+    Callable,
     TYPE_CHECKING,
     Any,
     AsyncIterator,
@@ -62,7 +63,9 @@ from openagent_core.mcp._runtime.function import (
 )
 from openagent_core.core._runner.utils.log import log_debug, log_error, log_info, log_warning
 from openagent_core.core._runner.utils.timer import Timer
-from openagent_core.core._runner.utils.tools import get_function_call_for_tool_call, get_function_call_for_tool_execution
+from openagent_core.core._runner.utils.tools import get_function_call_for_tool_execution
+from openagent_core.mcp.direct_calls import function_call_for, with_portable_names, with_ready_tools
+from openagent_core.turn_note import with_turn_notes
 
 
 def _provider_stream_idle_timeout() -> float | None:
@@ -238,6 +241,8 @@ class Model(ABC):
 
     # Set by catalog-backed runtimes. Direct SDK models retain their native behavior.
     tool_input_modalities: Optional[frozenset[str]] = field(default=None, init=False, repr=False)
+    # Lists the frequent tools of this turn. They are declared next to the discovery tools.
+    authorized_hot_tools: Optional[Callable[[], Any]] = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         if self.provider is None and self.name is not None:
@@ -299,7 +304,7 @@ class Model(ABC):
         for attempt in range(self.retries + 1):
             try:
                 retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
-                return self.invoke(**kwargs)
+                return self.invoke(**{**kwargs, "messages": with_turn_notes(kwargs["messages"])})
             except ModelProviderError as e:
                 last_exception = self.classify_error(e)
                 # Check if error is non-retryable
@@ -351,7 +356,9 @@ class Model(ABC):
                 async with provider_attempt(self) as admitted:
                     from openagent_core.read_convergence import decision_after_reads, require_final_text
                     request, final = await decision_after_reads(
-                        kwargs, schema_transport=getattr(admitted, "_structured_tool_decisions", False))
+                        {**kwargs, "messages": with_turn_notes(kwargs["messages"])},
+                        schema_transport=getattr(admitted, "_structured_tool_decisions", False))
+                    request = with_portable_names(await with_ready_tools(admitted, request))
                     response = await admitted.ainvoke(**request)
                     require_final_text(response, final)
                     return response
@@ -406,7 +413,7 @@ class Model(ABC):
             emitted = False
             try:
                 retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
-                for response in self.invoke_stream(**kwargs):
+                for response in self.invoke_stream(**{**kwargs, "messages": with_turn_notes(kwargs["messages"])}):
                     emitted = True
                     yield response
                 return  # Success, exit the retry loop
@@ -470,7 +477,9 @@ class Model(ABC):
                 async with provider_attempt(self) as admitted:
                     from openagent_core.read_convergence import decision_after_reads, require_final_text
                     request, final = await decision_after_reads(
-                        kwargs, schema_transport=getattr(admitted, "_structured_tool_decisions", False))
+                        {**kwargs, "messages": with_turn_notes(kwargs["messages"])},
+                        schema_transport=getattr(admitted, "_structured_tool_decisions", False))
+                    request = with_portable_names(await with_ready_tools(admitted, request))
                     frames = aiter(admitted.ainvoke_stream(**request))
                     try:
                         while True:
@@ -2270,7 +2279,7 @@ class Model(ABC):
             for tool_call in assistant_message.tool_calls:
                 _tool_call_id = tool_call.get("id")
                 _tool_call_name = tool_call.get("function", {}).get("name")
-                _function_call = get_function_call_for_tool_call(tool_call, functions)
+                _function_call = function_call_for(tool_call, functions, self.authorized_hot_tools)
                 if _function_call is None:
                     messages.append(
                         Message(

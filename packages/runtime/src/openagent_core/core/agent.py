@@ -28,6 +28,7 @@ from openagent_core.models.runtime import wire_model_runtime
 
 from openagent_core.core.logging import elog
 from openagent_core.persistence import closing_stream
+from openagent_core.turn_note import without_note
 
 
 def _now_local():
@@ -543,15 +544,16 @@ def _separate_checkpoint(agent, context, system, message, marked):
     from ..learning.preferences import private
 
     if getattr(getattr(agent, "extensions", None), "personal_workroom", False) and private(context) and message:
+        from ..turn_note import add_note
         from ..workroom.delivery import report_hint
         if marked != message and marked.endswith(message):
-            system += "\n\n" + marked[:-len(message)].rstrip()
-            system += ("\nTreat this as a silent internal instruction. Answer only the user's request. "
-                       "Use only stated facts. When summarizing changes, omit any unknown previous "
-                       "value, date, reason or decision.")
+            system = add_note(system, marked[:-len(message)].rstrip() +
+                              "\nTreat this as a silent internal instruction. Answer only the user's request. "
+                              "Use only stated facts. When summarizing changes, omit any unknown previous "
+                              "value, date, reason or decision.")
             marked = message
-        if "Private procedure for this task only" not in system:
-            system += report_hint(message)
+        if "Private procedure for this task only" not in system and (hint := report_hint(message)):
+            system = add_note(system, hint)
     return system, marked
 
 
@@ -1133,6 +1135,25 @@ StatusCallback = Callable[[str], Awaitable[None]]
 
 # Fields of the execution context that identify one run, not the conversation.
 _PER_RUN_CONTEXT = frozenset({"ingress_id", "parent_run_id"})
+
+
+def _context_for_model(context, session_id: str | None) -> dict[str, Any]:
+    """The facts of this context that a model can use, each one once.
+
+    Most conversations have one user, who is the author, the initiator, the
+    authority and the only audience. Repeating the identifiers costs every new
+    conversation several hundred tokens.
+    """
+    facts = {key: value for key, value in context.snapshot().items()
+             if key not in _PER_RUN_CONTEXT and value not in (None, False, "", [], (), {})}
+    if session_id and facts.get("session_id") == session_id:
+        del facts["session_id"]  # The turn context already has it.
+    user = facts.get("author")
+    if user and facts.get("initiator") == facts.get("authority") == user and [*facts.get("audience", ())] == [user]:
+        for key in ("author", "initiator", "authority", "audience"):
+            del facts[key]
+        facts["user"] = user
+    return facts
 
 
 class Agent:
@@ -1883,6 +1904,8 @@ class Agent:
         try:
             while True:
                 iter_count += 1
+                if iter_count == 2:
+                    system = without_note(system)  # it went out with the first request of this turn
                 if iter_count > cap:
                     elog(
                         "agent.run.autoloop_cap_hit",
@@ -2341,6 +2364,8 @@ class Agent:
                 iter_mark = len(accumulated)
                 goal_stream = _session_goal.GoalStream() if goal_revision is not None else None
                 iter_count += 1
+                if iter_count == 2:
+                    system = without_note(system)  # it went out with the first request of this turn
                 if iter_count > cap:
                     elog("agent.run_stream.autoloop_cap_hit",
                          session_id=session_id, cap=cap)
@@ -2851,9 +2876,7 @@ class Agent:
             # The system prompt precedes the transcript. A value that is new in
             # every run would keep providers from reading the transcript from
             # their cache on the next turn. Tools get the run from its scope.
-            dynamic["execution_context"] = {
-                key: value for key, value in context.snapshot().items()
-                if key not in _PER_RUN_CONTEXT}
+            dynamic["execution_context"] = _context_for_model(context, session_id)
         origin = current_execution_origin()
         if origin is not None:
             dynamic["origin_capability_lease"] = {
@@ -2942,10 +2965,19 @@ class Agent:
         # it the deferred catalog shows the model only the discovery tools.
         from openagent_core import capability_map
         presentation = getattr(self._mcp, "discovery_presentation", None)
+        hot_tools, authorized = getattr(presentation, "hot_tools", ()), None
+        if hot_tools and runtime is not None and context is not None:
+            # The same list that the model request declares, so the map names no function that is missing there.
+            from openagent_core.mcp.servers.tool_search.adapters import hot_tools_for_run
+            try:
+                authorized = await hot_tools_for_run(self._mcp) if (
+                    presentation.named_tools or presentation.named_calls == "authorized") else []
+            except PermissionError:
+                authorized = []
         capabilities = await capability_map.render_for_turn(
             runtime, context, overrides=getattr(presentation, "source_summaries", None),
             named_calls=getattr(presentation, "named_calls", "listed") == "authorized",
-            hot_tools=getattr(presentation, "hot_tools", ()))
+            hot_tools=hot_tools, authorized=authorized)
         if capabilities:
             text = f"{text}\n\n{capabilities}"
         from openagent_core.responses import ResponsePolicy, response_instructions

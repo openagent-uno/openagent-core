@@ -1474,9 +1474,7 @@ class NativeProvider(ProviderResources, BaseModel):
         module_name, class_name, extra_kwargs = spec
         if transport == "json_schema" and class_name == "OpenAILike":
             from .providers.openai.schema_tools import SchemaToolChat
-            callbacks = [kit.authorized_hot_tools for kit in self._mcp_toolkits
-                         if callable(getattr(kit, "authorized_hot_tools", None))]
-            return SchemaToolChat, {**extra_kwargs, "authorized_hot_tools": callbacks[0] if len(callbacks) == 1 else None}
+            return SchemaToolChat, dict(extra_kwargs)
         if transport != "native":
             raise ValueError("This provider cannot use the configured tool transport")
         module = importlib.import_module(module_name)
@@ -1610,6 +1608,9 @@ class NativeProvider(ProviderResources, BaseModel):
                 base_url=base_url,
                 **extra_kwargs,
             )
+            callbacks = [kit.authorized_hot_tools for kit in self._mcp_toolkits
+                         if callable(getattr(kit, "authorized_hot_tools", None))]
+            model.authorized_hot_tools = callbacks[0] if len(callbacks) == 1 else None
             # A self-hosted server's context window is a CAPABILITY, not a
             # sampling parameter, so it does not belong in _SAMPLING_KEYS.
             # Publish it on the model object instead, where compaction's

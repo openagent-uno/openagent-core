@@ -47,6 +47,29 @@ test("patch note with single occurrence", async () => {
   expect(updatedNote.content).not.toContain("old content");
 });
 
+test("patch note finds the text a caller wrote before it was normalized", async () => {
+  const testPath = "normalized.md";
+  await writeFile(join(testVaultPath, testPath), "Plan -- see [[Budget]] first.\n");
+
+  const result = await fileSystem.patchNote({
+    path: testPath,
+    oldString: "Plan \u2014 see [[ Budget ]] first.",
+    newString: "Plan: see [[Budget]]."
+  });
+
+  expect(result.success).toBe(true);
+  expect((await fileSystem.readNote(testPath)).content).toBe("Plan: see [[Budget]].\n");
+});
+
+test("patch note inserts dollar signs as they are written", async () => {
+  const testPath = "price.md";
+  await writeFile(join(testVaultPath, testPath), "Price: open.\n");
+
+  await fileSystem.patchNote({ path: testPath, oldString: "open", newString: "$$5 and $&" });
+
+  expect((await fileSystem.readNote(testPath)).content).toBe("Price: $$5 and $&.\n");
+});
+
 test("patch note with multiple occurrences requires replaceAll", async () => {
   const testPath = "test-note.md";
   const content = "# Test\n\nrepeat word repeat word repeat";

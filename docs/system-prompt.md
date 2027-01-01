@@ -65,6 +65,30 @@ order the host supplied them, whatever section they declare. Because the order
 does not depend on module start order, the stable prefix (and its cache key)
 is the same for the same set of blocks.
 
+## Execution context (1.2.20)
+
+The turn context names the user once when the author, the initiator, the authority
+and the only audience are the same. Empty fields are left out. When they differ,
+all four appear, so the model can tell the people apart.
+
+## Notes for one turn (1.2.20)
+
+The start of a request should stay the same during a conversation. If it changes,
+the provider reads the whole conversation again. In a personal workspace the
+memory checkpoint used to be at the end of the system prompt, in turns 1, 3, 6 and
+so on. It now stands in front of the user message of its turn, and stays there in
+later turns. The stored text of that message is still only what the user wrote, so
+preferences, history and search do not see the note. `turn_note.add_note` is the
+way to add such text. A message that is not plain text leaves the note in the
+system prompt.
+
+The note has a start and an end mark. Text that a team adds behind it, such as
+the role of a member or the summary of the session, stays in the system prompt.
+A run can ask the model again in the same turn, for example after a shell command
+has finished. Only the first request of the turn carries the note
+(`turn_note.without_note`). Compaction counts a stored note, because the model
+reads it again in every later turn.
+
 ## Budget
 
 Framework plus every module block must stay within **18,000 characters**

@@ -4,6 +4,9 @@ This report compares Core 1.2.17 with 1.2.16 on the same local models. It counts
 model calls and tokens, and reads every answer. All data is synthetic. The
 [results file](efficiency.json) contains each task, the counts and the answers.
 
+The section [Core 1.2.20](#core-1220) adds a later comparison: 1.2.20 against
+1.2.17 and against two other agents, on larger jobs.
+
 Run the same comparison against any OpenAI-compatible server:
 
 ```sh
@@ -115,6 +118,99 @@ Scripts now work more often, mostly because the tool name the model knows also
 exists inside the script. But the same model answers all 12 without scripts, and
 with half the tokens. Keep code mode off for small models. Larger models were
 not measured.
+
+## Core 1.2.20
+
+Core 1.2.20 was measured on five larger jobs with shell work: a sales summary
+from three files, a bug to fix against written rules, the cause of an outage in
+logs, 16 settings files to move to a new format, and 36 messages to sort. A
+script outside the agent grades each result. The model is a local 35B model on
+one GPU. Each job starts a new conversation with an empty memory.
+
+### Against Core 1.2.17
+
+Four of the jobs also ran on 1.2.17, once. The 1.2.20 numbers are the median of
+three runs.
+
+| Four jobs | 1.2.17 | 1.2.20 | Change |
+| --- | --- | --- | --- |
+| Seconds of model time | 275 | 119 | -57% |
+| Model calls | 37 | 28 | -24% |
+| Input tokens the model had to read again | 203,022 | 53,741 | -74% |
+| Output tokens | 17,928 | 10,961 | -39% |
+
+In 1.2.17 the provider read 35% to 50% of each request again, because the start
+of the request changed during the conversation. In 1.2.20 it reads the first
+request once, and after that only what is new.
+
+### Against two other agents
+
+The same jobs, model and grading ran with
+[Pi 1.12.0](https://github.com/earendil-works/pi) and
+[Hermes Agent at d8778557](https://github.com/NousResearch/hermes-agent/tree/d8778557d325ba4ad5c7da02ec9717c7e7b72e66),
+both with their default settings.
+
+| Median seconds of model time | Core 1.2.20 | Pi | Hermes |
+| --- | --- | --- | --- |
+| Sales summary | 28 | 19 | 38 |
+| Bug fix | 43 | 37 | 60 |
+| Outage | 26 | 18 | 28 |
+| Settings | 22 | 15 | 32 |
+| Messages | 28 | 16 | 28 |
+| Sum | 147 | 105 | 186 |
+| Runs for each job | 3 | 3 to 6 | 3 |
+| Tokens in the first request | 9,600 | 1,500 | 10,800 |
+
+Core is faster than Hermes on four jobs and equal on one. Pi is faster than
+Core on every job. Two things explain the difference:
+
+- The first request. Pi sends four tools and a short prompt. Core describes
+  memory, schedules, delegation and the other capabilities, and the engine
+  used here reads all of it at the start of every new conversation. That costs
+  about 5 seconds for each job. An engine that keeps the common start of
+  different conversations does not pay this again.
+- Memory. Core looks for earlier notes and writes one before it answers, which
+  takes 4 to 8 seconds for each job. Pi keeps nothing.
+
+Without these two, Core needs 12.7, 42.4, 18.9, 10.9 and 13.9 seconds for the
+five jobs, and Pi 16.1, 33.9, 16.1, 12.7 and 14.6.
+
+Results: Core 1.2.20 solved 22 of 24 graded runs, Pi 15 of 16 and Hermes 9 of
+10. Each missed run is a mistake of the model in the work itself, such as an
+exchange rate used in the wrong direction.
+
+### A conversation of five messages
+
+Five questions about the same files, one after the other, in one conversation.
+The fourth message asks the agent to remember a preference.
+
+| Seconds of model time until each answer | Sum | Calls |
+| --- | --- | --- |
+| Core 1.2.20, first run: 30, 8, 7, 19, 2 | 65 | 23 |
+| Core 1.2.20, second run: 16, 5, 7, 5, 1 | 35 | 13 |
+| Core 1.2.20, third run: 17, 3, 5, 6, 1 | 31 | 14 |
+| Pi, four runs: 6 to 11, 2 to 6, 3 to 5, 2 to 5, 1 to 2 | 14 to 27 | 9 to 12 |
+
+After the first request, the provider read 2% to 3% of Core's input again. A
+turn that asks the model twice used to make it read the conversation again
+from that turn on; see
+[the release notes](../releases/v1.2.20.md#a-turn-with-two-requests-stays-complete).
+
+Memory takes 9 to 24 of Core's seconds, in 3 to 9 calls, and the first
+request 8. The rest is as fast as Pi. Core saves before it answers, so the user
+waits for these calls.
+
+### Limits of this comparison
+
+- One model, one machine, few runs. The same job varies by a factor of two from
+  run to run, and other work on the machine changed some times.
+- The five jobs were also used to find the changes of this release. They are
+  not a neutral test of it.
+- Seconds are the time the model server needed. Starting the agent is not
+  included.
+- Most runs were made before the changes of Core 1.2.19 were merged. Those
+  changes act only when a model reaches its output limit, which did not happen
+  here. Three jobs and the third conversation ran again after the merge.
 
 ## Limits
 

@@ -629,7 +629,7 @@ class CapabilityCatalog:
     def keeps_order(self, *, tool_ref=None, source_id=None, name=None) -> bool:
         """Whether a requested tool is unknown or belongs to a source that needs order."""
         found = [ref for ref, (registration, definition) in self._refs.items()
-                 if ref == tool_ref or (not tool_ref and registration.source_id == source_id and definition.name == name)]
+                 if ref == tool_ref or (not tool_ref and source_id in (None, registration.source_id) and definition.name == name)]
         return not found or any(self.ordered_source(ref) for ref in found)
 
     def missing_arguments(self, tool_ref: str, arguments: Mapping[str, Any]) -> list[str]:

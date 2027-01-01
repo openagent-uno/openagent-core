@@ -2,11 +2,15 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import test_mcp_catalog as fixture
 from openagent_core.capabilities import CapabilityUnavailable, FunctionSource, ToolDefinition
 from openagent_core.core.exact_details import HEADER, LIMIT, missing, with_exact_details
+from openagent_core.discovery import DiscoveryPresentation
+from openagent_core.mcp.direct_calls import function_call_for, with_portable_names, with_ready_tools
 from openagent_core.mcp.servers.tool_search.adapters import build_runtime_toolkit
 from openagent_core.models.providers.message import Message
 from openagent_core.prompts import PromptBlock, PromptComposer
@@ -267,8 +271,8 @@ class ToolResults(fixture.CatalogAdapters):
         guided, final = await decision_after_reads(request)
         self.assertFalse(final)
         self.assertNotIn("openagent_notice", str([m.content for m in messages]))  # nothing is stored
-        self.assertNotIn("openagent_notice", str([m.content for m in guided["messages"][:-1]]))
-        return guided["messages"][-1].content.partition("openagent_notice: ")[2]
+        self.assertLessEqual(str([m.content for m in guided["messages"]]).count("openagent_notice"), 1)
+        return [m.content for m in guided["messages"]]
 
     async def test_a_list_worked_through_one_by_one_is_asked_for_together(self):
         async def act(arguments, context):
@@ -281,17 +285,191 @@ class ToolResults(fixture.CatalogAdapters):
             call, refs = await self.caller()
             shop = refs["shop"]
             one = [[(shop, {"n": n})] for n in range(6)]
-            self.assertEqual(await self.noticed(*one[:1]), "")
-            for count in (2, 3, 4):
-                self.assertIn("together in your next reply, unless one depends", await self.noticed(*one[:count]))
-            self.assertEqual(await self.noticed(*one[:5]), "")
-            for quiet in ([one[0], one[0]], [one[0], [(refs["order"], {"n": 1})]], [one[0], one[1] + one[2]],
+            for count in range(1, 7):
+                read = await self.noticed(*one[:count])
+                self.assertEqual("together in your next reply, unless one depends" in str(read[:5]), count > 1)
+                # The provider finds everything it has read before in its cache.
+                self.assertEqual((await self.noticed(*one))[:len(read)], read)
+            script = [[(shop, {"code": "print(1)" * 40 + str(n)})] for n in range(3)]
+            for quiet in ([one[0], one[0]], [one[0], [(refs["order"], {"n": 1})]], [one[0], one[1] + one[2]], script,
                           [one[0], [(shop, {"bad": 1})]], [one[0], [(shop, {"unknown": 1})]], [one[0], [(shop, {"unknown": "text"})]]):
-                self.assertEqual(await self.noticed(*quiet), "", quiet)
-            self.assertEqual(await self.noticed(*one[:2], tool_choice="none"), "")
+                self.assertNotIn("openagent_notice", str(await self.noticed(*quiet)), quiet)
             for name in ("desktop", "order"):  # each step can depend on the one before
-                self.assertEqual(await self.noticed(*([(refs[name], {"n": n})] for n in range(2))), "", name)
-        self.assertEqual(await self.noticed(*one[:2]), "")
+                self.assertNotIn("openagent_notice", str(await self.noticed(*([(refs[name], {"n": n})] for n in range(2)))), name)
+            # A change of the catalog during the run must not change what the model has read.
+            before = await self.noticed(*one[:3])
+            self.assertIn("openagent_notice", str(before))
+            self.catalog.register("late", *[FunctionSource((ToolDefinition("shop", "x", {"type": "object"}, effects=frozenset({"external_write"})),),
+                                                           {"shop": act})] * 2, target_label="Fixture", trusted_effects=frozenset({"external_write"}))
+            self.assertEqual(await self.noticed(*one[:3]), before)
+        self.assertNotIn("openagent_notice", str(await self.noticed(*one[:2])))
+
+    async def test_a_catalog_tool_called_by_its_own_name_runs_once_with_the_same_authorization(self):
+        async def act(arguments, context):
+            self.calls.append(arguments)
+            return "done"
+
+        self.source("shop", act)
+        self.source("desktop", act, desktop=True)
+        self.source("gone", act)
+        for alias in ("schedules", "scheduler"):  # one job under its current and its older source name
+            tools = FunctionSource((ToolDefinition("list_jobs", "x", {"type": "object"}),), {"list_jobs": act})
+            self.catalog.register(alias, tools, tools, target_label="Fixture")
+        for computer in ("first-screen", "second-screen"):
+            tools = FunctionSource((ToolDefinition("screen", "x", {"type": "object"}),), {"screen": act})
+            self.catalog.register(computer, tools, tools, target_label=computer)
+        self.pool._discovery_presentation = DiscoveryPresentation(named_calls="authorized")
+        functions = build_runtime_toolkit(pool=self.pool).async_functions
+
+        async def completed(value):
+            return value
+
+        async def write(name, arguments, frequent=None):
+            call = function_call_for({"id": "c1", "type": "function", "function": {
+                "name": name, "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments)}}, functions, frequent)
+            self.assertEqual(call.call_id, "c1")
+            if call.error:
+                return call.error
+            outcome = await call.aexecute()
+            return outcome.result if outcome.status == "success" else outcome.error
+
+        written = {"text": " true\n", "flag": "true", "none": "None"}
+        with execution_scope(self.runtime, self.context, "run"):
+            self.assertEqual(await write("shop", written), "done")
+            self.assertEqual(await write("schedules/list_jobs", {}), "done")
+            self.assertEqual(await write("tool_search_call_named_tool",
+                                         {"source_ref": "shop", "tool_name": "shop", "arguments": {"n": 1}}), "done")
+            self.assertEqual(self.calls, [written, {}, {"n": 1}])
+            self.assertIn('"target_label": "second-screen"', await write("screen", {}))
+            self.assertIn("no tool named shops", await write("shops", {}))
+            self.assertIn("is a source, not a tool. Call one of its tools by name: list_jobs", await write("schedules", {}))
+            self.assertIn("json.loads", await write("shop", "{"))
+            self.assertIn("not a valid JSON object", await write("shop", "[1]"))
+            # A source that does not answer could hold the same tool for another account.
+            discover = self.catalog.discover
+
+            class Partial(tuple):
+                failed_sources = ("other",)
+
+            async def partial(context, **only):
+                found = await discover(context, **only)
+                return found if only else Partial(found)
+
+            with patch.object(self.catalog, "discover", partial):
+                self.assertIn("do not answer", await write("shop", {}))
+                self.assertEqual(await write("shop/shop", {"n": 2}), "done")
+                self.assertIn("do not answer", await write("desktop/desktop", {}))
+                chosen = [tool for tool in await discover(self.context) if tool.name == "shop"]
+                self.assertEqual(await write("shop", {"n": 3}, lambda: completed(chosen)), "done")
+            self.assertEqual(self.calls[3:], [{"n": 2}, {"n": 3}])
+            self.policy.denied.add("tool.call")
+            self.assertNotEqual(await write("shop", {}), "done")
+        self.assertIn("authenticated", await write("shop", {}))
+        self.assertEqual(len(self.calls), 5)
+        self.assertIsNone(function_call_for({"type": "function", "function": {"name": "tool_search_x"}}, functions))
+        self.assertIsNone(function_call_for({"type": "function", "function": {"name": "shop"}}, {}))
+
+    async def test_reads_called_directly_count_as_a_series(self):
+        async def act(arguments, context):
+            return "ok"
+
+        self.source("shop", act)
+        for name in ("shop", "shop/shop"):
+            messages = [Message(role="user", content="Compare.")]
+            for n in range(2):
+                messages += [Message(role="assistant", tool_calls=[{"id": f"{name}{n}", "type": "function", "function": {
+                    "name": name, "arguments": json.dumps({"n": n})}}]), Message(role="tool", tool_call_id=f"{name}{n}", content="42")]
+            with execution_scope(self.runtime, self.context, "run"):
+                await self.caller()
+                guided, _ = await decision_after_reads({"messages": messages, "tools": [TOOL]})
+            self.assertIn("openagent_notice", guided["messages"][-1].content, name)
+
+    def test_names_that_a_provider_refuses_are_repaired_in_the_request_only(self):
+        call = {"id": "1", "type": "function", "function": {"name": "shop/find_item", "arguments": "{}"}}
+        fine = Message(role="assistant", tool_calls=[{**call, "function": {"name": "shop-1", "arguments": "{}"}}])
+        history = [fine, Message(role="assistant", tool_calls=[call]), Message(role="tool", tool_call_id="1", tool_name="shop/find_item")]
+        sent = with_portable_names({"messages": history})["messages"]
+        self.assertIs(sent[0], fine)
+        self.assertEqual((sent[1].tool_calls[0]["function"]["name"], sent[2].tool_name), ("find_item",) * 2)
+        self.assertEqual(history[1].tool_calls[0]["function"]["name"], "shop/find_item")
+        only_fine = {"messages": [fine]}
+        self.assertIs(with_portable_names(only_fine), only_fine)
+
+    async def test_frequent_tools_are_declared_for_every_model_when_the_turn_may_use_them(self):
+        def tool(name, source="shop"):
+            return SimpleNamespace(name=name, description="Run it.", source_id=source, input_schema={"type": "object"})
+
+        async def visible():
+            return current
+
+        broker = {"type": "function", "function": {"name": "tool_search_call_named_tool"}}
+        model = SimpleNamespace(authorized_hot_tools=visible)
+        current = [tool("run"), tool("find"), tool("twice"), tool("twice", "other"), tool("no spaces")]
+        request = {"messages": [], "tools": [broker, TOOL], "tool_choice": "auto"}
+        declared = (await with_ready_tools(model, request))["tools"]
+        self.assertEqual(declared, [broker, TOOL, {"type": "function", "function": {
+            "name": "run", "description": "Run it.", "parameters": {"type": "object"}}}])
+        self.assertEqual(request["tools"], [broker, TOOL])
+        for same in ({**request, "tools": [TOOL]}, {**request, "tools": []}, {"messages": []}, {**request, "tool_choice": "none"}):
+            self.assertIs(await with_ready_tools(model, same), same)
+        for other in (SimpleNamespace(authorized_hot_tools=None),
+                      SimpleNamespace(authorized_hot_tools=visible, _structured_tool_decisions=True)):
+            self.assertIs(await with_ready_tools(other, request), request)
+
+    async def test_one_run_looks_up_its_frequent_tools_once(self):
+        class Counting(FunctionSource):
+            def __init__(self, name):
+                async def act(arguments, context):
+                    return "done"
+                super().__init__((ToolDefinition(name, name, {"type": "object"}),), {name: act})
+                self.discoveries = 0
+
+            async def discover(self, context):
+                self.discoveries += 1
+                return self.tools
+
+        shop, notes, other = Counting("shop"), Counting("notes"), Counting("other")
+        for name, source in (("shop", shop), ("notes", notes), ("other", other)):
+            self.catalog.register(name, source, source, target_label="Fixture")
+        self.pool._discovery_presentation = DiscoveryPresentation(
+            named_calls="authorized", hot_tools=(("shop", "shop"), ("notes", "notes")))
+        model = SimpleNamespace(authorized_hot_tools=build_runtime_toolkit(pool=self.pool).authorized_hot_tools)
+        request = {"messages": [], "tool_choice": "auto",
+                   "tools": [{"type": "function", "function": {"name": "tool_search_call_named_tool"}}]}
+
+        async def names():
+            return [tool["function"]["name"] for tool in (await with_ready_tools(model, request))["tools"][1:]]
+
+        with execution_scope(self.runtime, self.context, "run"):
+            for _ in range(3):  # three requests of one turn read the same function list
+                self.assertEqual(await names(), ["shop", "notes"])
+            self.assertEqual((shop.discoveries, notes.discoveries, other.discoveries), (1, 1, 1))
+        with execution_scope(self.runtime, self.context, "next-run"):
+            self.assertEqual(await names(), ["shop", "notes"])
+        self.assertEqual(shop.discoveries, 2)
+
+    async def test_a_declared_tool_has_no_keyword_that_a_local_engine_refuses(self):
+        schema = {"type": "object", "required": ["pattern"], "properties": {
+            "pattern": {"type": "string", "description": "What to find."},
+            "mail": {"type": "string", "format": "email", "pattern": "^.+@.+$"},
+            "rows": {"type": "array", "items": {"type": "object", "properties": {
+                "format": {"type": "string", "format": "date"}}}}}}
+
+        async def visible():
+            return [SimpleNamespace(name="find_text", description="Find.", source_id="shop", input_schema=schema)]
+
+        broker = {"type": "function", "function": {"name": "tool_search_call_named_tool"}}
+        declared = (await with_ready_tools(SimpleNamespace(authorized_hot_tools=visible),
+                                           {"messages": [], "tools": [broker]}))["tools"][1]["function"]["parameters"]
+        self.assertEqual(declared, {"type": "object", "required": ["pattern"], "properties": {
+            "pattern": {"type": "string", "description": "What to find."},
+            "mail": {"type": "string"},
+            "rows": {"type": "array", "items": {"type": "object", "properties": {"format": {"type": "string"}}}}}})
+        self.assertEqual(schema["properties"]["mail"]["format"], "email")
+
+        from openagent_core.models.providers.fallback import _strip_tool_schema_patterns_from_kwargs
+        repaired = _strip_tool_schema_patterns_from_kwargs({"tools": [{"function": {"parameters": schema}}]})
+        self.assertEqual(repaired["tools"][0]["function"]["parameters"], declared)
 
     async def test_results_of_a_batch_name_their_call_when_they_do_not_name_the_item(self):
         def call(number, args, name="tool_search_call_tool", ref="shop"):

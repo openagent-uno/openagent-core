@@ -933,8 +933,9 @@ def _get_run_messages(
             history_copy = [deepcopy(msg) for msg in history]
 
             # Tag each message as coming from history
-            for _msg in history_copy:
-                _msg.from_history = True
+            from openagent_core.memory.sessions._synth import mark_history
+
+            mark_history(session, run_response, history_copy)
 
             # Filter tool calls from history messages
             if team.max_tool_calls_from_history is not None:
@@ -1083,8 +1084,9 @@ async def _aget_run_messages(
             history_copy = [deepcopy(msg) for msg in history]
 
             # Tag each message as coming from history
-            for _msg in history_copy:
-                _msg.from_history = True
+            from openagent_core.memory.sessions._synth import mark_history
+
+            mark_history(session, run_response, history_copy)
 
             # Filter tool calls from history messages
             if team.max_tool_calls_from_history is not None:

@@ -1,8 +1,6 @@
 """Tool decisions for compatible servers with JSON Schema and a text-only chat template."""
 
 import json
-from collections import Counter
-from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -14,6 +12,7 @@ from referencing import Registry
 from openagent_core.core._runner.utils.models.schema_utils import get_response_schema_for_provider
 from openagent_core.core.runtime_errors import ModelProviderError
 from openagent_core.models.providers.message import Message
+from openagent_core.mcp.direct_calls import ready_tools
 from openagent_core.models.providers.openai.like import OpenAILike
 
 
@@ -154,7 +153,6 @@ class _Decision:
 class SchemaToolChat(OpenAILike):
     """Use the existing SDK, account admission and native tool execution loop."""
 
-    authorized_hot_tools: Callable | None = None
     _structured_tool_decisions = True
 
     async def _async_prepare(self, messages, assistant_message, response_format=None, tools=None, tool_choice=None,
@@ -162,16 +160,9 @@ class SchemaToolChat(OpenAILike):
         shortcuts = {}
         offered = {t.get("function", {}).get("name") for t in tools or ()}
         if self.authorized_hot_tools and "tool_search_call_tool" in offered and tool_choice in (None, "auto", "required"):
-            descriptors = await self.authorized_hot_tools()
-            names = Counter(d.name for d in descriptors)
-            additions = []
-            for descriptor in descriptors:
-                if names[descriptor.name] != 1 or descriptor.name in offered:
-                    continue
-                shortcuts[descriptor.name] = descriptor.tool_ref
-                additions.append({"type": "function", "function": {"name": descriptor.name,
-                                  "description": descriptor.description, "parameters": dict(descriptor.input_schema)}})
-            tools = additions + list(tools)
+            ready = ready_tools(await self.authorized_hot_tools(), offered)
+            shortcuts = {descriptor.name: descriptor.tool_ref for descriptor, _ in ready}
+            tools = [declared for _, declared in ready] + list(tools)
         return self._prepare(messages, assistant_message, response_format, tools, tool_choice,
                              run_response, compress_tool_results, shortcuts=shortcuts)
 

@@ -49,13 +49,15 @@ export function createServer(vaultPath: string, options: CreateServerOptions = {
         },
         {
           name: "write_note",
-          description: "Write a note to the Obsidian vault",
+          // The summary is the one field that code cannot fill in. Asking for it here
+          // saves the repair calls that follow a note without it.
+          description: "Write a note to the Obsidian vault. Always give frontmatter.summary (one sentence); every other missing field is filled in, so one call is enough",
           inputSchema: {
             type: "object",
             properties: {
               path: { type: "string", description: "Path to the note relative to vault root" },
               content: { type: "string", description: "Content of the note" },
-              frontmatter: { type: "object", description: "Frontmatter object (optional)" },
+              frontmatter: { type: "object", description: "Frontmatter fields of the note", properties: { summary: { type: "string", description: "What the note says, in one sentence" } }, additionalProperties: true },
               mode: { type: "string", enum: ["overwrite", "append", "prepend"], description: "Write mode: 'overwrite' (default), 'append', or 'prepend'", default: "overwrite" }
             },
             required: ["path", "content"]

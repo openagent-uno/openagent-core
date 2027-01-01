@@ -5,8 +5,8 @@
   "artifacts": [
     {
       "file": "dist/server.mjs",
-      "bytes": 1441032,
-      "sha256": "3714c257686a2f40d53c6b6574c36402e5f76a690f2c0a520d4063d0f9e693e2"
+      "bytes": 1441749,
+      "sha256": "f28b20e05cd6a2db5b794940cb9f1bdf553e1177daf1960aea3247eeb5cee474"
     },
     {
       "file": "dist/server.mjs.LEGAL.txt",

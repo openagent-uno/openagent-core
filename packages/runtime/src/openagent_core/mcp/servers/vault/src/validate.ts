@@ -226,6 +226,11 @@ export interface ValidateOptions {
   today?: string;
 }
 
+/** The form in which the body of a stored note holds this text. */
+export function storedBodyForm(text: string): string {
+  return replaceEmDash(stripWikilinkSpaces(text));
+}
+
 /**
  * Auto-fix what code safely can, then report structural blockers. Returns the
  * possibly-rewritten content plus any errors/warnings. ``ok`` is false when a

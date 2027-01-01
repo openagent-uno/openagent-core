@@ -9,7 +9,7 @@ import fs from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const source = path.join(root, 'packages/runtime/src/openagent_core/mcp/servers/vault');
-const dest = path.join(root, 'packages/modules/src/openagent_modules/resources/vault');
+const dest = path.join(root, 'packages/module-vault/src/openagent_module_vault/resources/vault');
 const require = createRequire(path.join(source, 'package.json'));
 const {build} = require('esbuild');
 await fs.mkdir(path.join(dest, 'dist'), {recursive:true});

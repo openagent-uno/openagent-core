@@ -93,10 +93,12 @@ With named calls on, the `<capabilities>` section tells the model to use them.
 
 Starting with Core `1.1.0b105`, `hot_tools` (up to 12 exact `(source, tool)`
 pairs, with `named_calls="authorized"`) names the tools a host expects in most
-turns. Each one the turn may discover appears at the end of `<capabilities>`
-as `source/tool(arguments, * required) @ target: first sentence`, built from
-the authorized descriptor of that turn, so the model calls it by name without
-searching. A pair the turn may not use is left out; nothing grants access.
+turns. Each one the turn may discover is a function of the model with its own
+schema, built from the authorized descriptor of that turn. The end of
+`<capabilities>` lists it as `tool: source @ target`. Before Core 1.2.20 only the
+prompt described these tools. A pair the turn may not use is left out; nothing
+grants access. A tool that is not declared, because two targets have its name or
+because the name is not a valid function name, is not in that list either.
 
 ### Schemas in short pages and exact searches
 

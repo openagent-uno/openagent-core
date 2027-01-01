@@ -38159,6 +38159,9 @@ function repairFrontmatterYaml(fm) {
   const repaired = out.join("\n");
   return parsesAsYaml(repaired) ? repaired : fm;
 }
+function storedBodyForm(text) {
+  return replaceEmDash(stripWikilinkSpaces(text));
+}
 function validateAndFix(relPath, content, opts = {}) {
   if (!shouldValidate(relPath)) {
     return { ok: true, content, errors: [], warnings: [], applied: [] };
@@ -38439,7 +38442,8 @@ ${lines}`
     }
   }
   async patchNote(params) {
-    const { path: path7, oldString, newString, replaceAll = false } = params;
+    const { path: path7, newString, replaceAll = false } = params;
+    let { oldString } = params;
     if (!this.pathFilter.isAllowed(path7)) {
       return {
         success: false,
@@ -38471,7 +38475,12 @@ ${lines}`
     try {
       const note = await this.readNote(path7);
       const fullContent = note.originalContent;
-      const occurrences = fullContent.split(oldString).length - 1;
+      let occurrences = fullContent.split(oldString).length - 1;
+      if (occurrences === 0) {
+        const stored = storedBodyForm(oldString);
+        const found = fullContent.split(stored).length - 1;
+        if (found > 0) [oldString, occurrences] = [stored, found];
+      }
       if (occurrences === 0) {
         return {
           success: false,
@@ -38488,7 +38497,7 @@ ${lines}`
           matchCount: occurrences
         };
       }
-      const updatedContent = replaceAll ? fullContent.split(oldString).join(newString) : fullContent.replace(oldString, newString);
+      const updatedContent = replaceAll ? fullContent.split(oldString).join(newString) : fullContent.replace(oldString, () => newString);
       const fullPath = this.resolvePath(path7);
       await this.writeNoteFile(path7, fullPath, updatedContent, false);
       return {
@@ -39321,13 +39330,15 @@ function createServer(vaultPath2, options2 = {}) {
         },
         {
           name: "write_note",
-          description: "Write a note to the Obsidian vault",
+          // The summary is the one field that code cannot fill in. Asking for it here
+          // saves the repair calls that follow a note without it.
+          description: "Write a note to the Obsidian vault. Always give frontmatter.summary (one sentence); every other missing field is filled in, so one call is enough",
           inputSchema: {
             type: "object",
             properties: {
               path: { type: "string", description: "Path to the note relative to vault root" },
               content: { type: "string", description: "Content of the note" },
-              frontmatter: { type: "object", description: "Frontmatter object (optional)" },
+              frontmatter: { type: "object", description: "Frontmatter fields of the note", properties: { summary: { type: "string", description: "What the note says, in one sentence" } }, additionalProperties: true },
               mode: { type: "string", enum: ["overwrite", "append", "prepend"], description: "Write mode: 'overwrite' (default), 'append', or 'prepend'", default: "overwrite" }
             },
             required: ["path", "content"]

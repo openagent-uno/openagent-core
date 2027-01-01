@@ -69,6 +69,21 @@ class Activity(unittest.IsolatedAsyncioTestCase):
         self.db.execute("UPDATE sessions_v2 SET visibility='quarantined'")
         self.assertEqual(await self.read(), [])
 
+    async def test_a_call_by_name_that_reached_no_tool_keeps_its_card(self):
+        await self.status("shop_find", "unknown")
+        await self.status("shop_find", "unknown", tool_call_error=True, result="hidden")
+        await self.status("shop_read", "reached")
+        await self.store.begin_tool("r", "actual", {"source_id": "shop", "name": "shop_read",
+                                                   "provider_call_id": "reached"}, {})
+        await self.store.finish_tool("r", "actual", result="hidden")
+        await self.status("shop_read", "reached", result="hidden")
+        await self.status("not a name", "odd", tool_call_error=True)
+        await self.store.transition("r", "success")
+        cards = [row["tool_summary"] for row in await self.read() if row.get("tool_summary")]
+        self.assertEqual([(card["tool_name"], card["tool_call_id"], card["status"]) for card in cards],
+                         [("shop_find", "unknown", "error")])
+        self.assertNotIn("hidden", json.dumps(cards))
+
     async def test_partial_text_stays_on_its_side_of_each_call(self):
         async def say(text):
             await self.store.append_event("r", "run.stream", {"kind": "delta", "text": text})

@@ -398,3 +398,42 @@ async def test_redacted_terminal_cannot_reappear_from_deltas_or_the_mirror(tmp_p
     finally:
         await runtime.close()
         await db.close()
+
+
+@pytest.mark.parametrize("kind", [AgentSession, TeamSession])
+def test_a_run_that_asks_the_model_again_keeps_its_first_part_in_the_history(kind):
+    from copy import deepcopy
+
+    from openagent_core.core._run_state.agent import RunOutput
+    from openagent_core.core._run_state.base import RunStatus
+    from openagent_core.core._run_state.team import TeamRunOutput
+    from openagent_core.memory.sessions._synth import mark_history
+    from openagent_core.models.providers.message import Message
+
+    output = RunOutput if kind is AgentSession else TeamRunOutput
+    session = kind(session_id="s")
+
+    def request(run_id, *new):
+        """One request of a run, as the runner builds and stores it."""
+        run = output(run_id=run_id, session_id="s")
+        history = [deepcopy(message) for message in session.get_messages()]
+        mark_history(session, run, history)
+        session.upsert_run(output(run_id=run_id, session_id="s", status=RunStatus.running))  # saved before the model answers
+        run.messages, run.content, run.status = [*history, *new], new[-1].content, RunStatus.completed
+        session.upsert_run(run)
+        return run
+
+    request("old", Message(role="user", content="Earlier"), Message(role="assistant", content="Fine"))
+    request("run", Message(role="user", content="Start the export"),
+            Message(role="assistant", content="It runs in the background."))
+    # The shell command has finished: the run asks the model again under the same id, and once more.
+    request("run", Message(role="user", content="<system-reminder>job done</system-reminder>"),
+            Message(role="assistant", content="The export has 240 rows."))
+    last = request("run", Message(role="user", content="<system-reminder>second job done</system-reminder>"),
+                   Message(role="assistant", content="Both are ready."))
+    assert [message.content for message in session.get_messages()] == [
+        "Earlier", "Fine", "Start the export", "It runs in the background.",
+        "<system-reminder>job done</system-reminder>", "The export has 240 rows.",
+        "<system-reminder>second job done</system-reminder>", "Both are ready."]
+    # The messages of the earlier turn stay history inside this run, so nothing is stored twice.
+    assert [message.content for message in last.messages if message.from_history] == ["Earlier", "Fine"]

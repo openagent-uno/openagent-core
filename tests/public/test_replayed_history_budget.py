@@ -123,3 +123,10 @@ def test_only_recent_tool_images_are_sent_and_they_leave_in_groups():
     before = [m.content for m in messages]
     limit_tool_previews(messages)
     assert [m.content for m in messages] == before
+
+
+def test_a_note_that_is_sent_again_with_its_message_is_counted():
+    plain = {"messages": [{"role": "user", "content": "How many?"}]}
+    noted = {"messages": [{"role": "user", "content": "How many?",
+                           "provider_data": {"openagent_turn_note": "Save what matters. " * 200}}]}
+    assert compaction.replayed_tokens([noted], None) > compaction.replayed_tokens([plain], None) + 500

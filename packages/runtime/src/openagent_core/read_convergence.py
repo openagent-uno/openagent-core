@@ -42,6 +42,7 @@ class _ToolTurn:
     cursors: dict[str, str] = field(default_factory=dict)
     order: dict[str, asyncio.Lock] = field(default_factory=dict)
     searches: set[tuple] = field(default_factory=set)
+    series: dict[tuple, bool] = field(default_factory=dict)
 
 
 _active = ContextVar("openagent_verified_reads", default=None)
@@ -213,15 +214,19 @@ def _item(message):
     if message.role != "assistant" or len(calls) != 1:
         return None, None
     function = calls[0].get("function") or {}
-    if function.get("name") not in _GATEWAY:
+    name = function.get("name")
+    if not name or (name not in _GATEWAY and name.startswith("tool_search_")):
         return None, None
     try:
         given = json.loads(function.get("arguments") or "")
     except (TypeError, ValueError):
         return None, None
+    if name not in _GATEWAY:
+        source, _, short = name.rpartition("/")
+        return [None, source or None, short, None], given  # called directly by its name
     if not isinstance(given, dict) or not (given.get("tool_ref") or given.get("tool_name")):
         return None, None
-    return [given.get(k) for k in ("tool_ref", "source_ref", "tool_name", "target_label")], given.get("args")
+    return [given.get(k) for k in ("tool_ref", "source_ref", "tool_name", "target_label")], given.get("args", given.get("arguments"))
 
 
 _TOGETHER = ("openagent_notice: Send the calls for all the remaining items together in your next reply, "
@@ -229,6 +234,7 @@ _TOGETHER = ("openagent_notice: Send the calls for all the remaining items toget
 
 
 _LABEL = 200
+_SHORT = 200
 
 
 def _request_of(call):
@@ -293,44 +299,52 @@ def _reports_error(text):
     return isinstance(value, dict) and any(value.get(key) for key in ("error", "isError", "error_code"))
 
 
-def _one_by_one(request, state):
-    """Ask for a batch when the model spends a whole decision on each item of a list.
+def _ask_for_the_rest(messages, state):
+    """Ask for a batch when the model starts to spend a whole decision on each item of a list.
 
-    The note goes behind the newest result and is not stored, so the provider
-    can still read everything before it from its cache.
+    The note stands behind the second result of such a series. It is not stored, so it
+    is written there again for every later request: a text that changes inside the
+    history costs the provider its whole prompt cache.
     """
-    messages = request.get("messages") or []
-    seen, tool, index = [], None, len(messages)
-    while index >= 2 and len(seen) < 5:
-        assistant, result = messages[index - 2:index]
+    updated, tool, seen = None, None, []
+    for index in range(1, len(messages)):
+        assistant, result = messages[index - 1:index + 1]
+        if result.role == "assistant":
+            continue
         used, arguments = _item(assistant)
-        if (used is None or result.role != "tool" or result.tool_call_error or (tool and used != tool)
-                or _reports_error(result.content)
-                or assistant.tool_calls[0].get("id") != result.tool_call_id or arguments in seen):
-            break
-        tool = used
+        if (used is None or result.role != "tool" or result.tool_call_error or _reports_error(result.content)
+                or assistant.tool_calls[0].get("id") != result.tool_call_id):
+            tool, seen = None, []
+            continue
+        if used != tool or arguments in seen:
+            tool, seen = used, []
         seen.append(arguments)
-        index -= 2
-    # A model that ignored the note does not need it forever.
-    if not 2 <= len(seen) <= 4:
-        return request
-    # Computer input and declared effects often depend on what happened before.
-    catalog = getattr(state.identity[0], "capabilities", None)
-    if catalog is None or catalog.keeps_order(tool_ref=tool[0], source_id=tool[1], name=tool[2]):
-        return request
-    updated = list(messages)
-    updated[-1] = updated[-1].model_copy(update={"content": (
-        f"{updated[-1].content}\n\n{_TOGETHER}")})
-    return {**request, "messages": updated}
+        # A script is a step of a procedure, not an item. Computer input and declared
+        # effects often depend on what happened before.
+        if len(seen) != 2 or any(len(json.dumps(a)) > _SHORT for a in seen):
+            continue
+        step = (result.tool_call_id, *tool)
+        if step not in state.series:
+            # The catalog can change during a run. What the model has read must not.
+            catalog = getattr(state.identity[0], "capabilities", None)
+            state.series[step] = catalog is not None and not catalog.keeps_order(
+                tool_ref=tool[0], source_id=tool[1], name=tool[2])
+        if state.series[step]:
+            updated = list(messages) if updated is None else updated
+            updated[index] = result.model_copy(update={"content": f"{result.content}\n\n{_TOGETHER}"})
+    return updated
 
 
 async def decision_after_reads(request, *, schema_transport=False):
     guided, final = await _decision_after_reads(request, schema_transport=schema_transport)
     state = _active.get()
-    if guided is request and state and request.get("tools") and request.get("tool_choice") in (None, "auto"):
-        guided = _one_by_one(request, state)
-    if state and (named := _name_batched_results(guided.get("messages") or [])):
-        guided = {**guided, "messages": named}
+    if state:
+        messages = guided.get("messages") or []
+        # Both give a message the same text in every request of the run.
+        noted = _ask_for_the_rest(messages, state) or messages
+        noted = _name_batched_results(noted) or noted
+        if noted is not messages:
+            guided = {**guided, "messages": noted}
     return guided, final
 
 
@@ -370,7 +384,7 @@ async def _decision_after_reads(request, *, schema_transport=False):
         # A code execution or composite workflow can read a note while also
         # doing other work under the same provider call ID.
         function = calls[0].get("function") or {}
-        if function.get("name") not in (entry.tool_name, "tool_search_call_tool", "tool_search_call_named_tool"):
+        if str(function.get("name")).rpartition("/")[2] not in (entry.tool_name, "tool_search_call_tool", "tool_search_call_named_tool"):
             break
         if latest is None:
             latest = entry

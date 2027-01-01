@@ -97,8 +97,12 @@ class PromptContractTests(unittest.TestCase):
         self.assertEqual(first, prompt(replace(context, ingress_id="second-run"), "second-run"))
         self.assertNotIn("first-run", first)
         self.assertIn('"execution_context"', first)
+        self.assertEqual(1, first.count('"person"'), "one user is named once")
         other = PrincipalRef("issuer", "tenant", "someone-else")
-        self.assertNotEqual(first, prompt(replace(context, author=other, initiator=other), "third-run"))
+        shared = prompt(replace(context, author=other, initiator=other, audience=(user, other)), "third-run")
+        self.assertNotEqual(first, shared)
+        for key in ("author", "initiator", "authority", "audience"):
+            self.assertIn(f'"{key}"', shared)
 
     def test_dream_instructions_preserved(self):
         from openagent_core.memory.vault.prompts import DREAM_MODE_PROMPT

@@ -268,10 +268,13 @@ model wrote them. Reads still overlap.
 Small models often ask for the items of a list one at a time and send the whole
 conversation again for each item. After two such decisions with the same tool,
 Core adds one line behind the newest result that asks for the remaining items
-together. The line is not stored and does not change what the provider has
-cached before it. Core leaves it out for tools on a computer or with declared
-effects, after a result that reports an error, and once the model has ignored it
-three times.
+together. The line is not stored. Since 1.2.20 it stays behind that result in every
+later request, and a series gets it once. Tools called by their own name count
+too, and a change of the catalog during the run does not change earlier lines. In 1.2.17 it moved with the newest
+result. The removed line changed text that the provider had already read, and
+some engines then drop their whole prompt cache. Core leaves the line out for
+tools on a computer or with declared effects, for arguments longer than 200
+characters such as scripts, and after a result that reports an error.
 
 A result of such a batch often does not say which item it belongs to. Providers
 link a result to its call by an ID, but the chat templates of many open models
@@ -280,6 +283,54 @@ several calls to the same tool, Core puts a line such as
 `openagent_call: {"parcel": "P03"}` above each result that does not name its
 arguments itself. This line exists only in the model request. The stored result
 stays as the tool returned it.
+
+## Calls by the name of the tool (1.2.20)
+
+The [hot tools](discovery-presentation.md#hot-tools) of the host are now real
+functions of the model, next to the discovery tools. The model calls them without
+a search, and its provider checks the arguments against their schema. Their list
+is the same authorized list as before. Two tools with the same name are both left
+out, and so is a name that a provider does not accept as a function name. The
+capability map lists exactly the tools that are declared.
+
+Core discovers these tools once per run and asks the policy before every request.
+So a source that does not answer delays a run once, not every request, and a tool
+that is refused during the run leaves the function list at once. The declared
+schema has no `pattern` and no `format`: some local engines refuse a whole request
+when they cannot turn one of them into a grammar. The tool still checks its
+arguments.
+
+The prompt names more tools that are not in the function list. Many models call
+those directly too, with correct arguments. Earlier this failed, and the model
+searched for a tool it already knew. When the host allows
+[named calls for every authorized tool](discovery-presentation.md#named-calls-for-every-authorized-tool),
+Core now runs such a call as the named call it stands for. Authorization, tool
+families, revocation and the invocation record are the same. The names
+`tool` and `source/tool` both work, and the argument values stay exactly as the
+model wrote them.
+
+Nothing runs when no authorized tool has the name, or when several targets have
+it. The error then lists the `source_ref` and `target_label` of each target. Core
+also refuses a bare name while a source does not answer, because that source
+could hold the same tool for another account or computer. With `source/tool`, that
+refusal covers only tools on a computer or with declared effects. A hot
+tool is exempt, because the host chose its source.
+
+Some providers refuse a whole conversation when an earlier call has a name such as
+`source/tool`. Core sends such a name without the source. The stored message does
+not change.
+
+`tool_search_call_named_tool` and `tool_search_call_tool` accept `arguments` as
+another name for `args`.
+
+## One copy of each result (1.2.20)
+
+MCP servers often send structured content and repeat it as JSON text for older
+clients. The model used to read both, again in every later request of the run. It
+now reads the structured content once, or the plain text when there is nothing
+else. Both stay when they differ, and also when a block has annotations or
+the result has its own `_meta`. The stored result, events, programmatic calls and
+MCP apps keep the complete envelope.
 
 ## Calls with a missing argument (1.2.17)
 
