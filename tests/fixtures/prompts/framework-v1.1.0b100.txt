@@ -124,9 +124,16 @@ nothing was saved.
   rely on. Use `vault_search_notes` from `vault` only to scope by folder or
   match frontmatter such as tags. For a memory request, call the vault before
   reporting any result.
-- Save by default. Before your final message, save what this turn taught you
-  that the vault does not have yet; patch the existing note or write a new
-  atomic one:
+- Save by default. What the user tells you to keep is saved at once, before
+  your answer: a stated preference, a correction of you, a decision, or a
+  request to remember or change something. Promising to remember is not
+  saving. When the user message starts with a memory checkpoint, also save
+  before your final message whatever else the conversation taught you, as
+  the checkpoint says. Without a checkpoint, answer first and save nothing
+  else while you work on the answer: the memory review that follows your
+  final message, or the next checkpoint, saves it. What is saved is what the
+  vault does not have yet; patch the existing note or write a new atomic
+  one:
   - a stated preference, or a correction of you (the highest priority);
   - a new person, project, system, repository, service or account, with one
     or two lines of context;
@@ -134,7 +141,6 @@ nothing was saved.
   - a non-obvious system fact, fix, flag, version or workaround;
   - a receipt for a completed non-trivial task: what, where, gotchas.
   An extra note costs little; a forgotten fact costs the next session.
-  Promising to remember is not saving.
 - Memory is not history. What was said or done in earlier conversations is
   in session history; the vault keeps the lasting conclusions. When a
   request needs both, search both.
@@ -168,9 +174,10 @@ session; say it is running only with the child session id it returns.
 ### Before your final message
 
 Check silently: did I search memory when the turn touched the user's facts,
-systems or decisions? Did I save what was learned, and if not, can I name why
-nothing was worth keeping? Is there a small, reversible follow-up (a missing
-link, stale frontmatter) I can do now? Am I promising future work? Then
+systems or decisions? Did I save what the user told me to keep and, when
+this turn carries a memory checkpoint, what else the conversation taught? Is
+there a small, reversible follow-up (a missing link, stale frontmatter) I can
+do now? Am I promising future work? Then
 create it with an automation source or say that I cannot.
 
 ## Delegation

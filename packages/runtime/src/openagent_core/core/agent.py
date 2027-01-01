@@ -1654,9 +1654,25 @@ class Agent:
                 except Exception as e:
                     logger.debug("Idle cleanup error: %s", e)
 
+    async def drain_memory_reviews(self) -> None:
+        """Let the memory reviews in flight finish before a stop, for a bounded time.
+
+        A host that stops its own execution service before this agent calls it
+        first, while reviews can still run. Calling it again is harmless.
+        """
+        try:
+            from openagent_core.learning.memory_review import MemoryReviewSettings, drain
+            settings = MemoryReviewSettings.from_config(getattr(self, "config", None))
+            await drain(self._db, settings.stop_grace_seconds)
+        except Exception as e:  # noqa: BLE001 - a review never holds a stop
+            logger.debug("memory review drain failed: %s", type(e).__name__)
+
     async def shutdown(self) -> None:
         """Close all connections."""
         elog("agent.shutdown.start", agent=self.name)
+        # Memory reviews of finished turns save through the vault and the tool
+        # servers closed below: let them end first, for a bounded time.
+        await self.drain_memory_reviews()
         if self._idle_cleanup_task:
             self._idle_cleanup_task.cancel()
             await asyncio.gather(self._idle_cleanup_task,return_exceptions=True)

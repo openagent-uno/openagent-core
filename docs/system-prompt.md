@@ -89,6 +89,11 @@ has finished. Only the first request of the turn carries the note
 (`turn_note.without_note`). Compaction counts a stored note, because the model
 reads it again in every later turn.
 
+A turn of a stream session that a memory review covers
+([memory-review.md](memory-review.md)) carries no checkpoint: the session
+reviews its turns after the answer. Every other run keeps the checkpoint
+described here.
+
 ## Budget
 
 Framework plus every module block must stay within **18,000 characters**

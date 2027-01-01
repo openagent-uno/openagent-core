@@ -6,6 +6,12 @@ ALWAYS save anything relevant to the memory vault before replying. The
 reminder is pure prompt text — no model call, no network hop — so it costs
 nothing extra on the hot path.
 
+A turn that a ``StreamSession`` owns gets no checkpoint: the session reviews
+its turns for memory after the answer instead (``memory_review.py``), and the
+run takes the session's mark here in place of the reminder. Every other run
+(a delegated child, a scheduled task, a workflow block, an event run) keeps
+the checkpoint described above.
+
 On by default. Tune via ``memory.vault_reminder`` in ``openagent.yaml``
 (``enabled``, ``every_n_turns``); see ``core/server.py`` for the env mapping.
 
@@ -144,6 +150,13 @@ async def maybe_render_reminder(
         new_count = await _bump_turn_count(db, session_id)
     except Exception as e:
         elog("vault_reminder.bump_error", session_id=session_id, error=str(e)[:200])
+        return None
+    # A session that reviews its turns for memory after the answer marked this
+    # one: the run takes the mark and leaves the checkpoint to that review. The
+    # turn is still counted, so an unmarked run keeps its cadence.
+    from .memory_review import take_mark
+    if await take_mark(db, session_id):
+        elog("vault_reminder.left_to_review", session_id=session_id, turn_count=new_count)
         return None
     # Fire on the very first turn, then on every Nth turn after.
     if new_count == 0 or not (new_count == 1 or new_count % every == 0):

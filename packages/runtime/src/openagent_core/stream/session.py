@@ -270,6 +270,13 @@ class StreamSession:
         # the shared worker, because a cancelled one still drains there.
         self._context_report_task: asyncio.Task | None = None
         self._context_report_ingress: Any = None
+        # Memory review after the answer (``learning/memory_review.py``). A
+        # turn whose run took the session's mark sets the first to its own
+        # ``TurnComplete`` frame and what a review needs; ``_publish`` reads it
+        # for exactly that frame. The second is set when a frame of the turn
+        # carried protected origins: such a turn is never replayed to a review.
+        self._memory_turn: tuple[Any, dict[str, Any]] | None = None
+        self._memory_turn_protected = False
         self._context_report_lock: asyncio.Lock = asyncio.Lock()
 
         self._video_buffers: dict[tuple[tuple[Any, ...], str], deque[VideoFrame]] = defaultdict(
@@ -400,6 +407,7 @@ class StreamSession:
         batched bridges). Status frames also tee to ``on_status`` for
         callers keeping their existing side-channel.
         """
+        await self._preempt_memory_review()
         # Lazy-resolve TTS for callers that skip :meth:`start`.
         if self._tts is None and not self._dispatch_task and tts_factory is not None:
             self._tts = await tts_factory(self._db)
@@ -432,6 +440,10 @@ class StreamSession:
         # session that is closing.
         report = self._drop_context_report()
         await self._preempt_review()
+        # The client is gone, the turns it completed are not: their memory
+        # review no longer waits for an idle conversation and outlives this
+        # session. A new turn on the same session id still stops it.
+        self._memory_review_now()
         # Drop the buffered burst — the WS is going away.
         self._cancel_burst_timer()
         for pending in self._pending_burst:
@@ -589,6 +601,12 @@ class StreamSession:
             and self._drop_context_report() is not None
         ):
             affected = True
+        # The memory review of a finished turn runs for that turn's device too.
+        try:
+            from openagent_core.learning.memory_review import drop_revoked
+            await drop_revoked(self._memory_db(), self.session_id, is_revoked_owner)
+        except Exception as e:  # noqa: BLE001 - revocation of the turn itself goes on
+            logger.debug("memory review revocation failed: %s", type(e).__name__)
 
         async with self._dispatch_lock:
             kept_burst: list[TextFinal] = []
@@ -696,6 +714,84 @@ class StreamSession:
         task = getattr(self, "_review_task", None)
         self._review_task = None
         await preempt(task)
+
+    def _memory_db(self):
+        return (
+            getattr(self._agent, "memory_db", None)
+            or getattr(self._agent, "db", None)
+        )
+
+    async def _preempt_memory_review(self) -> None:
+        """A new request stops the memory review of this session id."""
+        try:
+            from openagent_core.learning.memory_review import preempt
+            await preempt(self._memory_db(), self.session_id)
+        except Exception as e:  # noqa: BLE001 - a review must not block a turn
+            logger.debug("memory review preemption failed: %s", type(e).__name__)
+
+    def _memory_review_now(self) -> None:
+        try:
+            from openagent_core.learning.memory_review import start_now
+            start_now(self._memory_db(), self.session_id)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("memory review start failed: %s", type(e).__name__)
+
+    async def _mark_memory_turn(self) -> str | None:
+        """Leave the memory of the turn that is starting to the review after it.
+
+        Returns the mark, or ``None`` when this session cannot review: the
+        run then gets its in-turn checkpoint as on every other path.
+        """
+        self._memory_turn_protected = False
+        try:
+            from openagent_core.learning.memory_review import (
+                MemoryReviewSettings, has_open_user_message, mark_turn,
+            )
+            db = self._memory_db()
+            if (self._closed or db is None or getattr(db, "list_session_events", None) is None
+                    or not MemoryReviewSettings.from_config(getattr(self._agent, "config", None)).enabled
+                    or not await has_open_user_message(db, self.session_id)):
+                return None
+            return await mark_turn(db, self.session_id)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("memory review mark failed: %s", type(e).__name__)
+            return None
+
+    async def _settle_memory_turn(self, mark: str | None, *, completed: bool) -> bool:
+        """At the end of a turn: whether its memory is owed to a review."""
+        if not mark:
+            return False
+        try:
+            from openagent_core.learning.memory_review import settle_mark
+            taken = await settle_mark(self._memory_db(), self.session_id, mark)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("memory review settle failed: %s", type(e).__name__)
+            return False
+        return taken and completed and not self._memory_turn_protected
+
+    def _schedule_memory_review(self, turn: dict[str, Any], *, parked: bool = False) -> None:
+        try:
+            from openagent_core.learning.memory_review import MemoryReviewSettings, schedule
+            settings = MemoryReviewSettings.from_config(getattr(self._agent, "config", None))
+            if not settings.enabled:
+                return
+            schedule(
+                agent=self._agent, db=self._memory_db(), session_id=self.session_id,
+                settings=settings, principal=turn.get("principal"), ingress=turn.get("ingress"),
+                owner=self.handle or None, parked=parked,
+            )
+            if self._closed:
+                self._memory_review_now()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("memory review scheduling failed: %s", type(e).__name__)
+
+    def _resume_memory_review(self) -> None:
+        """This turn stopped a review and owes none itself: start that one again."""
+        try:
+            from openagent_core.learning.memory_review import resume
+            resume(self._memory_db(), self.session_id)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("memory review resume failed: %s", type(e).__name__)
 
     async def _maybe_review_turn(self, reason: str, end_seq: int | None) -> None:
         """Hand the turn that just ended to the review fork, if it is on.
@@ -929,6 +1025,7 @@ class StreamSession:
                 self._privacy_frames = {identity: entry for identity, entry in self._privacy_frames.items()
                                         if entry[0]() is not None}
                 self._privacy_frames[id(evt)] = (weakref.ref(evt), publisher, context, run_id, origins)
+                self._memory_turn_protected = True
         # ``outbound`` is intentionally unbounded, so queueing the
         # frame never needs to suspend. Enqueue FIRST, synchronously:
         # if the current task is cancellation-poisoned by a provider
@@ -977,12 +1074,27 @@ class StreamSession:
             })
         elif isinstance(evt, TurnComplete):
             epoch = getattr(self, "_review_epoch", None)
+            memory_turn = None
+            if self._memory_turn is not None and self._memory_turn[0] is evt:
+                memory_turn = self._memory_turn[1]
+                self._memory_turn = None
+            if evt.reason != "completed" or self._memory_turn_protected:
+                memory_turn = None
             end_seq = await self._journal("turn/end", {
                 "reason": evt.reason,
                 "error": (evt.error or "")[:500],
+                # The run of this turn left its memory checkpoint to a review.
+                **({"memory_review": True} if memory_turn is not None else {}),
             })
-            if epoch is getattr(self, "_review_epoch", None):
+            idle = epoch is getattr(self, "_review_epoch", None)
+            if idle:
                 await self._maybe_review_turn(evt.reason, end_seq)
+            if memory_turn is not None and end_seq:
+                # With a request already on its way the review is only
+                # recorded: the turn of that request starts it when it ends.
+                self._schedule_memory_review(memory_turn, parked=not idle)
+            elif idle:
+                self._resume_memory_review()
         elif isinstance(evt, OutToolStatus):
             await self._journal("tool/status", {"text": (evt.text or "")[:4000]})
         elif isinstance(evt, OutError):
@@ -1336,6 +1448,7 @@ class StreamSession:
         ingress_identity: Any = None,
     ) -> None:
         await self._preempt_review()
+        await self._preempt_memory_review()
         # The dispatch lock serialises this with the burst-drain task —
         # see ``_dispatch_lock`` field comment.
         async with self._dispatch_lock:
@@ -1949,6 +2062,7 @@ class StreamTurnRunner:
                 return
             await sess._publish(evt, ingress_identity=ingress_identity)
         accumulated: list[str] = []
+        memory_mark: str | None = None
         final_answer = None
         canonical_output = None
         canonical_context = None
@@ -2140,6 +2254,8 @@ class StreamTurnRunner:
         try:
             try:
                 terminal_text_replaced_stream = False
+                if turn_token is None or sess._current_turn_token is turn_token:
+                    memory_mark = await sess._mark_memory_turn()
                 agent_stream = self._agent.run_stream(
                     message=text,
                     user_id=client_id,
@@ -2595,13 +2711,27 @@ class StreamTurnRunner:
             if (turn_reason == TURN_END_COMPLETED and not sess._suppress_runner_completion
                     and sess._current_turn_token is turn_token):
                 sess._current_turn_answered = True
-            await publish(TurnComplete(
+            reviewed_later = await sess._settle_memory_turn(
+                memory_mark,
+                completed=(turn_reason == TURN_END_COMPLETED
+                           and not sess._suppress_runner_completion),
+            )
+            turn_complete = TurnComplete(
                 session_id=session_id,
                 seq=sess.next_seq(),
                 ts_ms=now_ms(),
                 reason=turn_reason,
                 error=turn_error[:500],
-            ))
+            )
+            if reviewed_later:
+                sess._memory_turn = (turn_complete, {
+                    "principal": turn_principal, "ingress": ingress_identity,
+                })
+            try:
+                await publish(turn_complete)
+            finally:
+                if sess._memory_turn is not None and sess._memory_turn[0] is turn_complete:
+                    sess._memory_turn = None
 
             # Push the fresh context-window composition so a client's
             # always-visible /context panel updates in realtime as the

@@ -970,6 +970,20 @@ CREATE TABLE IF NOT EXISTS vault_save_reminders (
     updated_at      REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_vault_reminders_updated ON vault_save_reminders(updated_at);
+-- ``memory_reviews`` is the handshake between a session that reviews its
+-- turns for memory after the answer and the run that executes one of them
+-- (``openagent_core.learning.memory_review``). ``mark`` names the next turn
+-- whose in-turn checkpoint is left to that review; the run moves it to
+-- ``taken``. ``reviewed_seq`` is the journal position up to which the
+-- session's turns have been reviewed.
+CREATE TABLE IF NOT EXISTS memory_reviews (
+    session_id      TEXT PRIMARY KEY,
+    mark            TEXT,
+    marked_at       REAL,
+    taken           TEXT,
+    reviewed_seq    INTEGER NOT NULL DEFAULT 0,
+    updated_at      REAL NOT NULL
+);
 
 -- ── Events (webhook channel) ──
 --
@@ -7555,6 +7569,7 @@ class MemoryDB:
         "conversation_embeddings",
         "user_profiles",
         "vault_save_reminders",
+        "memory_reviews",
         "learned_defaults",
         "personal_procedure_sources",
         "personal_work_sources",

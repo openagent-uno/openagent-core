@@ -91,7 +91,8 @@ reopening SQLite. Both the individual and team runners use this test.
 
 A provider may receive several prefixes before the user input. Background
 task updates and memory recall can precede a periodic vault checkpoint and a
-continuation. Replay recognizes the complete checkpoint template using the
+continuation. (A turn of a stream session that is reviewed after the
+answer has no checkpoint: see [memory-review.md](memory-review.md).) Replay recognizes the complete checkpoint template using the
 same source as its producer. It removes framing only up to the exact admitted
 text. An independent input field or a matched journal occurrence can supply
 that evidence for older turns. A matching occurrence cannot be spent twice.
