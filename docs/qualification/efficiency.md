@@ -291,6 +291,29 @@ one client start for each message.
   here reads them again whenever another agent used the model in between,
   which costs about 4 seconds for each job above.
 
+## Core 1.2.22
+
+Core 1.2.22 changes the start of a process, not a turn. Measured on the
+complete standalone stack with a scripted model, one start per run.
+
+| Start of a server with four subprocess MCP servers | 1.2.21 | 1.2.22 |
+| --- | --- | --- |
+| Seconds to start the four servers | 2.6 | 1.8 |
+| Of these, pauses between two starts | 0.75 | 0 |
+
+The servers still start one after the other; their own start times (0.4 to
+0.6 seconds each) are unchanged.
+
+A start that registers its provider and uses it at once failed in one of three
+measured starts on 1.2.21, with the read described in
+[catalog concurrency](../model-catalog-concurrency.md#reading-back-what-was-just-written).
+None of the 14 starts measured with the fix failed: four with the scripted
+model and ten with the local 35B model. The regression test reproduces the
+failure on every run without the fix.
+
+The bound on the vocabulary load was not timed on a host without outbound
+access; it is covered by tests with a loader that never answers.
+
 ## Limits
 
 - All runs use small local models with synthetic data, at temperature 0. Three

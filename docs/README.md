@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.22](releases/v1.2.22.md) reads a catalog row back as soon as it is written, bounds the load of the token vocabulary and starts subprocess MCP servers without a pause. See [catalog concurrency](model-catalog-concurrency.md#reading-back-what-was-just-written), the [context report](context-report.md#token-vocabulary-on-a-host-without-outbound-access) and [turn latency](turn-latency.md).
+
 [Core 1.2.21](releases/v1.2.21.md) removes waits around the model: the next message starts when the turn completes, typed messages wait 200 ms and a host can warm the first turn. See [turn latency](turn-latency.md) and the [measurements](qualification/efficiency.md#fixed-costs-of-a-turn).
 
 [Core 1.2.20](releases/v1.2.20.md) keeps the start of a request the same, calls frequent tools without a search and writes memory notes in one call. See the [measurements](qualification/efficiency.md#core-1220).
