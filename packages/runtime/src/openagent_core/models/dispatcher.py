@@ -1528,6 +1528,15 @@ class TeamRouterProvider(ProviderResources, BaseModel):
         unwinding a barge-in.
         """
         try:
+            if sink and sink.get("successful_writes"):
+                # The model saved in this turn: a memory review that follows
+                # it has nothing left to do for it.
+                from openagent_core.learning.memory_review import saved_in_turn
+                saved_in_turn(self._db, session_id)
+        except Exception as e:  # noqa: BLE001
+            elog("memory_review.saved_in_turn_error", level="warning",
+                 session_id=session_id, error=str(e))
+        try:
             charged_runtime = runtime_id or self._entry_runtime_id
             cost = BudgetTracker.compute_cost(
                 charged_runtime, input_tokens, output_tokens,

@@ -7,10 +7,11 @@ reminder is pure prompt text — no model call, no network hop — so it costs
 nothing extra on the hot path.
 
 A turn that a ``StreamSession`` owns gets no checkpoint: the session reviews
-its turns for memory after the answer instead (``memory_review.py``), and the
-run takes the session's mark here in place of the reminder. Every other run
-(a delegated child, a scheduled task, a workflow block, an event run) keeps
-the checkpoint described above.
+its turns for memory after the answer instead (``memory_review.py``). The run
+takes the session's mark here and carries a one-line marker that says so, in
+the place of the reminder. Such a turn is not counted: every other run (a
+delegated child, a scheduled task, a workflow block, an event run, a turn
+nobody reviews) keeps the checkpoint described above, on its own cadence.
 
 On by default. Tune via ``memory.vault_reminder`` in ``openagent.yaml``
 (``enabled``, ``every_n_turns``); see ``core/server.py`` for the env mapping.
@@ -40,7 +41,7 @@ TWO RULES THIS MODULE LEARNED THE HARD WAY
 from __future__ import annotations
 
 from openagent_core.configuration import runtime_environment
-from .checkpoint import _REMINDER_TEMPLATE, after_checkpoint as after_checkpoint
+from .checkpoint import _REMINDER_TEMPLATE, _REVIEW_MARKER, after_checkpoint as after_checkpoint
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -146,17 +147,21 @@ async def maybe_render_reminder(
     every = settings.every_n_turns if settings is not None else _every()
     if not enabled or not session_id or not db:
         return None
+    from .memory_review import is_review_session, take_mark
+    # The review of a conversation is its checkpoint: it gets none itself.
+    if is_review_session(db, session_id):
+        return None
+    # A session that reviews its turns for memory after the answer marked this
+    # one: the run takes the mark and tells the model so, where the checkpoint
+    # would stand. The turn is not counted, so the runs of this session that
+    # nobody reviews keep the cadence they would have alone.
+    if take_mark(db, session_id):
+        elog("vault_reminder.left_to_review", session_id=session_id)
+        return _REVIEW_MARKER
     try:
         new_count = await _bump_turn_count(db, session_id)
     except Exception as e:
         elog("vault_reminder.bump_error", session_id=session_id, error=str(e)[:200])
-        return None
-    # A session that reviews its turns for memory after the answer marked this
-    # one: the run takes the mark and leaves the checkpoint to that review. The
-    # turn is still counted, so an unmarked run keeps its cadence.
-    from .memory_review import take_mark
-    if await take_mark(db, session_id):
-        elog("vault_reminder.left_to_review", session_id=session_id, turn_count=new_count)
         return None
     # Fire on the very first turn, then on every Nth turn after.
     if new_count == 0 or not (new_count == 1 or new_count % every == 0):

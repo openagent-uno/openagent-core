@@ -14,11 +14,27 @@ _REMINDER_TEMPLATE = (
 )
 
 
+# A turn that a memory review covers carries this instead of the checkpoint
+# (``learning/memory_review.py``): the memory rules name it by its first words.
+# It has no turn number, so the same text stands before every such message.
+_REVIEW_MARKER = (
+    "[Memory review: a review saves what this turn teaches after your final "
+    "message. Answer first; before it, save only what the user tells you to "
+    "keep.]"
+)
+_REVIEW_PREFIX = _REVIEW_MARKER + "\n\n"
+
 _CHECKPOINT = re.compile(re.escape(_REMINDER_TEMPLATE + "\n\n").replace(re.escape("{n}"), r"[1-9][0-9]*"))
 
 
 def after_checkpoint(value: str) -> str:
-    """Recognize the complete runtime template, including its separator."""
+    """Recognize the complete runtime template, including its separator.
+
+    The marker of a reviewed turn stands in the same place and is removed the
+    same way.
+    """
+    if value.startswith(_REVIEW_PREFIX):
+        return value[len(_REVIEW_PREFIX):]
     match = _CHECKPOINT.match(value)
     return value[match.end():] if match else value
 
@@ -53,7 +69,10 @@ class CheckpointFilter:
                 if not final and prefix.startswith(value):
                     self.pending = value
                     return ""
-        if not final and _START.startswith(value):
+        if value.startswith(_REVIEW_PREFIX):
+            self.finished = True
+            return value[len(_REVIEW_PREFIX):]
+        if not final and (_START.startswith(value) or _REVIEW_PREFIX.startswith(value)):
             self.pending = value
             return ""
         self.finished = True

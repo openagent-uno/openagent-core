@@ -1654,25 +1654,46 @@ class Agent:
                 except Exception as e:
                     logger.debug("Idle cleanup error: %s", e)
 
-    async def drain_memory_reviews(self) -> None:
-        """Let the memory reviews in flight finish before a stop, for a bounded time.
+    async def drain_memory_reviews(
+        self, grace_seconds: float | None = None, *, start_waiting: bool = False,
+    ) -> None:
+        """Let the memory review that is running finish before a stop, for a bounded time.
 
-        A host that stops its own execution service before this agent calls it
-        first, while reviews can still run. Calling it again is harmless.
+        A host that closes its sessions, its vault or its execution service
+        before this agent calls it first, while a review can still run and
+        save. ``grace_seconds`` defaults to ``review_stop_grace_seconds``.
+        ``start_waiting`` says the host has that time for the reviews that
+        have not started as well. What has not finished is cancelled and its
+        turns stay open for a later review, also when this call is cancelled.
+        Calling it again is harmless.
         """
         try:
             from openagent_core.learning.memory_review import MemoryReviewSettings, drain
-            settings = MemoryReviewSettings.from_config(getattr(self, "config", None))
-            await drain(self._db, settings.stop_grace_seconds)
+            if grace_seconds is None:
+                grace_seconds = MemoryReviewSettings.from_config(
+                    getattr(self, "config", None)).stop_grace_seconds
+            await drain(self._db, grace_seconds, agent=self, start_waiting=start_waiting)
         except Exception as e:  # noqa: BLE001 - a review never holds a stop
             logger.debug("memory review drain failed: %s", type(e).__name__)
 
     async def shutdown(self) -> None:
         """Close all connections."""
         elog("agent.shutdown.start", agent=self.name)
-        # Memory reviews of finished turns save through the vault and the tool
-        # servers closed below: let them end first, for a bounded time.
-        await self.drain_memory_reviews()
+        # A memory review that is running saves through the vault and the tool
+        # servers closed below: let it end first, for a bounded time. A caller
+        # that gives up during that wait still gets everything below closed.
+        cancelled = False
+        try:
+            await self.drain_memory_reviews()
+        except asyncio.CancelledError:
+            cancelled = True
+        try:
+            await self._shutdown_connections()
+        finally:
+            if cancelled:
+                raise asyncio.CancelledError()
+
+    async def _shutdown_connections(self) -> None:
         if self._idle_cleanup_task:
             self._idle_cleanup_task.cancel()
             await asyncio.gather(self._idle_cleanup_task,return_exceptions=True)
@@ -1754,6 +1775,9 @@ class Agent:
                 except Exception:
                     pass
 
+        # Memory reviews wait for an idle agent: this run counts until it ends.
+        from openagent_core.learning.memory_review import begin_foreground
+        foreground = begin_foreground(getattr(self, "_db", None), session_id)
         try:
             self._store_response_meta(session_id, None)
             elog(
@@ -1822,6 +1846,8 @@ class Agent:
                 error=str(e) or repr(e),
             )
             return _format_run_error(e)
+        finally:
+            foreground.end()
 
     async def _run_inner(
         self,
@@ -2167,9 +2193,13 @@ class Agent:
             AssistantCredentialFilter, ContextFilter, WITHHELD, assistant_text, echoes_context, mask_assistant_credentials,
         )
         from openagent_core.learning.checkpoint import CheckpointFilter, after_checkpoint
+        from openagent_core.learning.memory_review import begin_foreground
         checkpoint = CheckpointFilter()
         scanner = AssistantCredentialFilter()
         context_filter = ContextFilter()
+        # Memory reviews wait for an idle agent: this run counts until its
+        # last event, or until the consumer lets go of it.
+        foreground = begin_foreground(getattr(self, "_db", None), session_id)
         try:
             async with closing_stream(self._run_inner_stream(
                 message, attachments, _status,
@@ -2240,6 +2270,7 @@ class Agent:
                                 self, session_id, message, event.get("text", ""))
                         except Exception:  # noqa: BLE001 — monitoring must never affect the turn
                             pass
+                        foreground.end()
                     yield event
         except asyncio.CancelledError:
             elog(
@@ -2286,6 +2317,8 @@ class Agent:
                 "error_public": failure.public_message,
                 "error_detail": f"{type(e).__name__}: {str(e) or repr(e)}"[:500],
             }
+        finally:
+            foreground.end()
 
     async def _run_inner_stream(
         self,

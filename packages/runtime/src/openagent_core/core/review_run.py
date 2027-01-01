@@ -18,8 +18,12 @@ class ReviewStopped(RuntimeError):
 
 
 class ReviewRun:
-    def __init__(self, model, config, window=None):
+    def __init__(self, model, config, window=None, *, max_requests=16, max_output_tokens=None):
         self.model = model
+        # No request is sent past either bound. The output bound counts what
+        # earlier requests wrote: it cannot cut the response in progress.
+        self.max_requests = max_requests
+        self.max_output_tokens = max_output_tokens
         self.context_compressor = SimpleNamespace(context_length=window)
         self._review_input_token_budget = policy._review_input_token_budget(config, self)
         self.messages = []
@@ -68,7 +72,9 @@ def before_request():
     run = current.get()
     if run is None:
         return
-    if run.closed or run.requests >= 16 or policy._review_input_budget_exhausted(run):
+    if (run.closed or run.requests >= run.max_requests
+            or (run.max_output_tokens is not None and run.session_output_tokens >= run.max_output_tokens)
+            or policy._review_input_budget_exhausted(run)):
         run.closed = True
         run.limited = True
         raise ReviewStopped("Review limit reached")

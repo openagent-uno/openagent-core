@@ -28,7 +28,7 @@ def _without_context(value: str):
             return
         text = tail
         yield text
-    if text.startswith("[Memory checkpoint "):
+    if text.startswith(("[Memory checkpoint ", "[Memory review: ")):
         from .learning.vault_reminder import after_checkpoint
 
         tail = after_checkpoint(text)
