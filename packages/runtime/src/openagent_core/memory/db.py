@@ -1462,6 +1462,28 @@ class MemoryDB:
             await asyncio.shield(reader.close())
             raise
         self._catalog_conn = reader
+        self._close_catalog_reader_with(self._conn, reader)
+
+    def _close_catalog_reader_with(self, shared: aiosqlite.Connection, reader: aiosqlite.Connection) -> None:
+        """Close *reader* whenever *shared* is closed, by whoever closes it.
+
+        A host that closes the shared connection itself, without ``close()``,
+        knows nothing of the reader. Left open, the reader's worker thread
+        keeps the process from exiting (it is not a daemon) and the database
+        file stays open. So the shared connection's own ``close`` releases
+        this reader first; ``close()`` finds it already gone.
+        """
+        close_shared = shared.close
+
+        async def close_both() -> None:
+            if self._catalog_conn is reader:
+                self._catalog_conn = None
+            try:
+                await asyncio.shield(reader.close())
+            finally:
+                await close_shared()
+
+        shared.close = close_both  # type: ignore[method-assign]
 
     async def _catalog_reader(self) -> aiosqlite.Connection:
         """The connection for a read of providers, models or MCP servers."""

@@ -501,6 +501,54 @@ class SharedConnectionReads(unittest.IsolatedAsyncioTestCase):
                 await connection.execute("SELECT 1")
         await self._released(db, threads)
 
+    async def test_a_host_that_closes_the_shared_connection_itself_releases_the_catalog_one_too(self):
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "host-closed.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+
+        await shared.close()  # what a host does that knows only the shared connection
+
+        self.assertIsNone(db._catalog_conn)
+        for connection in (shared, catalog):
+            with self.assertRaises(ValueError):
+                await connection.execute("SELECT 1")
+        await self._released(db, threads)
+        await db.close()  # and a later close() finds nothing left to do
+        self.assertIsNone(db._conn)
+
+    async def test_an_old_shared_connection_closed_late_leaves_the_new_catalog_connection_open(self):
+        db = MemoryDB(str(Path(self.temp.name) / "reopened.db"))
+        await db.connect()
+        self.addAsyncCleanup(db.close)
+        old_shared = db._conn
+        await db.close()
+        await db.connect()
+        reader = db._catalog_conn
+
+        await old_shared.close()
+
+        self.assertIs(db._catalog_conn, reader)
+        created = await self._provider("after", db)
+        self.assertEqual((await db.get_provider(created))["name"], "after")
+
+    async def test_a_process_whose_host_closed_only_the_shared_connection_exits(self):
+        script = (
+            "import asyncio, sys\n"
+            "from openagent_core.memory.db import MemoryDB\n"
+            "async def main():\n"
+            "    db = MemoryDB(sys.argv[1])\n"
+            "    await db.connect()\n"
+            "    await db.upsert_provider(name='p', framework='api-based', api_key='k', base_url='http://x')\n"
+            "    await db._conn.close()\n"
+            "    print('closed')\n"
+            "asyncio.run(main())\n"
+        )
+        path = str(Path(self.temp.name) / "exits.db")
+        ran = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-c", script, path], capture_output=True, text=True, timeout=60)
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, "closed"), ran.stderr[-2000:])
+
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
     async def test_a_cancelled_close_still_releases_both_connections(self):
         threads = threading.active_count()
