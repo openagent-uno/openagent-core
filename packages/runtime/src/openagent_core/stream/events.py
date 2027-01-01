@@ -97,7 +97,7 @@ class SessionOpen(Event):
     client_instance_id: str | None = None
     # Debounce window for coalescing burst inputs into a single turn.
     # ``None`` (default) means "use the server-side default" —
-    # ``StreamSession.DEFAULT_COALESCE_WINDOW_MS`` (500 ms), the OpenAI-
+    # ``StreamSession.DEFAULT_COALESCE_WINDOW_MS`` (200 ms), the OpenAI-
     # Realtime-style merged-burst UX. ``0`` is the explicit opt-out
     # (preempt-on-each-message, legacy behaviour). Any positive int
     # overrides with that exact window. STT/system messages always

@@ -18,6 +18,10 @@ the host's event loop. The initial report uses the current catalog and retains
 the existing fallback window; refresh does not delay that report. Catalog
 response JSON decoding remains owned by the model discovery implementation.
 
+A stream session measures after `TurnComplete` in a task of its own, so the
+next message never waits for the measurement of the previous turn; see
+[Turn latency](turn-latency.md#the-turn-ends-at-its-completion-frame).
+
 Regression coverage is in `tests/public/test_async_context_report.py`: complete
 report parity and freshness, event-loop availability, runtime context, worker
 cancellation, empty/error fallbacks, lazy refresh and post-read authorization.

@@ -212,6 +212,85 @@ waits for these calls.
   changes act only when a model reaches its output limit, which did not happen
   here. Three jobs and the third conversation ran again after the merge.
 
+## Fixed costs of a turn
+
+Core 1.2.21 removes waits that are not the model's.
+[Turn latency](../turn-latency.md) describes each of them. They were measured
+on the complete standalone stack (server, gateway and command-line client)
+with a scripted model that answers at once, so every second is the
+framework's own.
+
+| Three messages of one chat, seconds for each | 1.2.20 | 1.2.21 |
+| --- | --- | --- |
+| First | 7.5 | 2.7 |
+| Second | 7.0 | 2.4 |
+| Third | 3.4 | 3.3 |
+
+About 2.3 seconds of each message are the command-line client: it starts,
+connects, and closes its connection again for every message. Of these, 0.3
+load the program, 0.3 to 0.5 create the network node, 0.4 to 1.0 connect and
+0.2 to 2.0 close the node again. A client that stays connected pays them once.
+
+| Where the time went | 1.2.20 | 1.2.21 |
+| --- | --- | --- |
+| Wait before a typed message is dispatched | 0.5 | 0.2, or 0.02 for a client that sends complete messages |
+| First turn of a process: modules loaded while the user waits | 3.8 | 0, loaded by the warm-up after the start |
+| Second message: wait for the context measurement of the first | up to 3.5 | 0 |
+| Server time of a later message | about 0.6 | about 0.6 |
+
+The warm-up needs 7.9 seconds of worker time after the start, most of it to
+load a tokenizer into a new container.
+
+### The same five jobs with a real model
+
+The five jobs of [Core 1.2.20](#core-1220) ran again on the same local 35B
+model. Each job starts a new server for one message and stops it afterwards,
+so the seconds outside the model include that start.
+
+| Median of a job | 1.2.20 | 1.2.21 | Pi | Hermes |
+| --- | --- | --- | --- | --- |
+| Seconds from start to end | 56 | 47 | 21 | 56 |
+| Seconds of model time | 30.5 | 30 | 19 | 32 |
+| Seconds outside the model | 24 | 17 | 2 | 22 |
+| Runs | 15 | 10 | 15 | 15 |
+| Runs with every check passed | 12 | 10 | 14 | 15 |
+
+The model does the same work in both versions. The seven seconds are the
+first-turn loading, which now overlaps the start of the server, and the
+context measurement, for which a one-message client no longer waits.
+
+### A chat of five messages with a real model
+
+One server, five messages of one conversation, each sent by a new
+command-line client. Two rounds on the same local 35B model; both values are
+shown.
+
+| A chat of five messages | 1.2.20 | 1.2.21 | Pi | Hermes |
+| --- | --- | --- | --- | --- |
+| Seconds from start to end | 62, 64 | 61, 60 | 18, 18 | 65, 91 |
+| Seconds of model time | 31, 33 | 37, 37 | 15, 13 | 19, 23 |
+| Seconds outside the model | 31, 31 | 24, 23 | 3, 5 | 46, 68 |
+| Model calls | 18, 17 | 19, 20 | 11, 9 | 10, 11 |
+
+Outside the model the release saves seven seconds of a chat. In these rounds
+the model made one or two more calls on 1.2.21, so the chat ends at about the
+same time. The calls beyond Pi's are the memory reads and writes of the
+conversation; the seconds outside the model are the start of the server and
+one client start for each message.
+
+### What a message still waits for
+
+- A job that starts its own server needs 16 seconds with the scripted model:
+  8.4 until the gateway accepts a connection, about 3 for each of the two
+  client commands that follow, and 1.7 to stop. An installation that is
+  already running does not pay them.
+- Authorization takes about 0.25 of the 0.6 seconds of server time. A turn
+  without tools asks 43 to 48 times, and each check opens a connection to the
+  session store and looks up the device. This release does not change it.
+- The first request of a new conversation has 9,600 tokens. The engine used
+  here reads them again whenever another agent used the model in between,
+  which costs about 4 seconds for each job above.
+
 ## Limits
 
 - All runs use small local models with synthetic data, at temperature 0. Three

@@ -2822,7 +2822,9 @@ class Agent:
         runtime = current_runtime()
         return runtime.enabled_module_ids if runtime is not None else frozenset()
 
-    def _combined_system_prompt(self, session_id: str | None = None) -> str:
+    def _combined_system_prompt(
+        self, session_id: str | None = None, *, record_receipt: bool = True,
+    ) -> str:
         """Compose mandatory framework/module rules and trusted host instructions.
 
         This is the common path for chat, streaming, delegation, workflows,
@@ -2935,6 +2937,8 @@ class Agent:
             modules=modules,
             host=host, dynamic=dynamic, session_id=session_id,
         )
+        if not record_receipt:
+            return composed.text
         receipts = getattr(self, "_prompt_receipts", None)
         if receipts is None:
             receipts = self._prompt_receipts = {}
@@ -2947,6 +2951,15 @@ class Agent:
         if len(receipts) > 128:
             receipts.pop(next(iter(receipts)))
         return composed.text
+
+    def _measure_system_prompt(self, session_id: str | None = None) -> str:
+        """The same prompt text for a measurement, which records no receipt.
+
+        A context measurement runs on a worker thread and can overlap the next
+        turn of its session. The receipt of a session belongs to the turn that
+        composes its request, so a measurement must not replace it.
+        """
+        return self._combined_system_prompt(session_id=session_id, record_receipt=False)
 
     async def _compose_run_prompt(self, session_id: str | None = None) -> str:
         """Persist revisions before inference or any tool effect can begin."""

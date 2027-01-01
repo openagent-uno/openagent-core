@@ -52,6 +52,17 @@ class AsyncContextReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fresh["turns"], 51)
         self.assertGreater(fresh["used_tokens"], result["used_tokens"])
 
+    async def test_the_measurement_uses_the_composition_that_records_nothing(self):
+        recording = []
+        self.agent._combined_system_prompt = lambda sid: recording.append(sid) or "Recorded prompt"
+        self.agent._measure_system_prompt = lambda sid: "Measured prompt " * 50
+        measured = context_report.build_context_report(self.agent, "session")
+        self.assertEqual(recording, [])
+        del self.agent._measure_system_prompt
+        recorded = context_report.build_context_report(self.agent, "session")
+        self.assertEqual(recording, ["session"])
+        self.assertGreater(measured["used_tokens"], recorded["used_tokens"])
+
     async def test_a_stored_summary_counts_only_when_the_model_receives_it(self):
         def keys():
             report = context_report.build_context_report(self.agent, "session")

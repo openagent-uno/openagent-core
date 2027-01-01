@@ -179,7 +179,11 @@ def build_context_report(agent: Any, session_id: str | None) -> dict[str, Any] |
         catalog_tokens = count_text_tokens(catalog_text, tokenizer_id) if catalog_text else 0
 
         combined = ""
-        prompt_fn = getattr(agent, "_combined_system_prompt", None)
+        # Prefer the composition that records nothing: this runs on a worker
+        # thread and may overlap the next turn of the same session.
+        prompt_fn = getattr(agent, "_measure_system_prompt", None)
+        if not callable(prompt_fn):
+            prompt_fn = getattr(agent, "_combined_system_prompt", None)
         if callable(prompt_fn):
             try:
                 combined = prompt_fn(session_id) or ""

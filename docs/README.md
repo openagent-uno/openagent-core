@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.21](releases/v1.2.21.md) removes waits around the model: the next message starts when the turn completes, typed messages wait 200 ms and a host can warm the first turn. See [turn latency](turn-latency.md) and the [measurements](qualification/efficiency.md#fixed-costs-of-a-turn).
+
 [Core 1.2.20](releases/v1.2.20.md) keeps the start of a request the same, calls frequent tools without a search and writes memory notes in one call. See the [measurements](qualification/efficiency.md#core-1220).
 
 [Core 1.2.19](releases/v1.2.19.md) adapts output limits and recovers interrupted text answers. See [final answers](final-answer.md#when-a-model-reaches-its-output-limit).
@@ -212,6 +214,7 @@ with authenticated read-only discovery and unchanged original execution bounds.
   [Beta124: durable operation continuation](releases/v1.1.0-beta.124.md), and
   [the embedding contract](durable-operations.md).
 - [System prompt](system-prompt.md): structure, purpose-ordered sections, the size budget and how to add a block.
+- [Turn latency](turn-latency.md): what a message waits for besides the model: the completion frame, the typed-message window and the first-turn warm-up.
 - [Built-in subscriptions and provider connections](subscriptions.md): exact accounts, typed models, shared budgets and offline migration.
 - [Provider accounts and backup models](provider-accounts-and-backups.md): several accounts per provider rotate on the provider's Retry-After and on rejected credentials; catalog models declare live backups.
 - [Default router model](default-router-model.md): one default router at most, only an enabled model of an enabled provider, repaired on open.

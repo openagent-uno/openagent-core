@@ -78,6 +78,10 @@ BARGE_IN_DRAIN_TIMEOUT = 5.0
 # a streaming turn the next checkpoint is sub-second; this only bounds the wait
 # when the model is parked in a long non-streaming call.
 COOP_CANCEL_DRAIN_TIMEOUT = 4.0
+
+# ``close`` waits this long for a running context measurement. Its worker
+# finishes the read it began before the cancellation lands.
+CONTEXT_REPORT_CLOSE_DRAIN = 2.0
 _EMPTY_TURN_FALLBACK_TEXT = (
     "(No text response — the agent finished without producing any output. "
     "Please retry, and check the model/provider logs if this keeps happening.)"
@@ -175,7 +179,10 @@ class StreamSession:
     to consume outbound. :meth:`close` shuts everything down.
     """
 
-    DEFAULT_COALESCE_WINDOW_MS = 500
+    # Long enough to merge the parts of one message that a client sends as a
+    # burst, short enough that a single message does not visibly wait. A
+    # follow-up that arrives later still joins a turn the model has not begun.
+    DEFAULT_COALESCE_WINDOW_MS = 200
 
     def __init__(
         self,
@@ -256,6 +263,14 @@ class StreamSession:
         # here so they finish in the background without a "Task was
         # destroyed but it is pending" warning, and don't block barge-in.
         self._detached_turns: set[asyncio.Task] = set()
+        # The context measurement that follows a turn. It is not part of the
+        # turn: the turn task ends at ``TurnComplete``, so the next message
+        # never waits for a measurement of the previous one. Only the task
+        # held here may publish; the lock keeps one measurement per session on
+        # the shared worker, because a cancelled one still drains there.
+        self._context_report_task: asyncio.Task | None = None
+        self._context_report_ingress: Any = None
+        self._context_report_lock: asyncio.Lock = asyncio.Lock()
 
         self._video_buffers: dict[tuple[tuple[Any, ...], str], deque[VideoFrame]] = defaultdict(
             lambda: deque(maxlen=VIDEO_RING_SIZE)
@@ -413,6 +428,9 @@ class StreamSession:
         if self._closed:
             return
         self._closed = True
+        # Before anything is awaited: a measurement must not queue a frame on a
+        # session that is closing.
+        report = self._drop_context_report()
         await self._preempt_review()
         # Drop the buffered burst — the WS is going away.
         self._cancel_burst_timer()
@@ -422,6 +440,10 @@ class StreamSession:
         self._pending_burst = []
         self._outbound_ingresses.clear()
         await self._cancel_active_turn()
+        if report is not None:
+            # The shared worker drains an admitted measurement before the
+            # cancellation lands; do not hold the close for a long one.
+            await asyncio.wait({report}, timeout=CONTEXT_REPORT_CLOSE_DRAIN)
         if self._stt_pump_task is not None:
             await self._stt_in.put(None)
             try:
@@ -545,6 +567,8 @@ class StreamSession:
             ]
             if _ingress_device_id(self._current_turn_ingress) == device_id:
                 owned_epochs.append(_ingress_auth_epoch(self._current_turn_ingress))
+            if _ingress_device_id(self._context_report_ingress) == device_id:
+                owned_epochs.append(_ingress_auth_epoch(self._context_report_ingress))
             if owned_epochs:
                 revocation_epoch = max(revocation_epoch, max(owned_epochs) + 1)
         revocation_epoch = max(previous_epoch, int(revocation_epoch))
@@ -555,6 +579,16 @@ class StreamSession:
                 _ingress_device_id(identity) == device_id
                 and _ingress_auth_epoch(identity) < revocation_epoch
             )
+
+        # The measurement of a finished turn still carries that turn's ingress.
+        # Drop it before anything is awaited, so it cannot queue a frame for
+        # the revoked device while this call waits for the dispatch lock.
+        if (
+            self._context_report_task is not None
+            and is_revoked_owner(self._context_report_ingress)
+            and self._drop_context_report() is not None
+        ):
+            affected = True
 
         async with self._dispatch_lock:
             kept_burst: list[TextFinal] = []
@@ -1168,6 +1202,11 @@ class StreamSession:
                     self._event_origins.pop(id(pending), None)
                     self._event_ingresses.pop(id(pending), None)
                 self._pending_burst = []
+                # A stop also ends what a finished turn left pending: its
+                # measurement would describe a conversation the caller is
+                # stopping, resetting or clearing. The turn stopped below
+                # starts none.
+                self._drop_context_report()
                 # A task cancelled before its first instruction never reaches
                 # the runner's finally block. Own the explicit stop boundary
                 # here so every batched observer terminates, including that
@@ -1420,6 +1459,8 @@ class StreamSession:
         ingress_identity: Any = None,
     ) -> None:
         """Cancel any in-flight turn, gather context, start a new one."""
+        # This turn, or the refusal below, is the newer state of the session.
+        self._drop_context_report()
         if self._current_turn and not self._current_turn.done():
             # The caller is about to dispatch fresh — suppress the
             # cancelled runner's terminal frames to bridge the UI gap.
@@ -1523,6 +1564,86 @@ class StreamSession:
             ),
             name=f"stream-turn:{self.session_id}",
         )
+
+    def _drop_context_report(self) -> asyncio.Task | None:
+        """Invalidate the pending context measurement; return it while it drains."""
+        task = self._context_report_task
+        self._context_report_task = None
+        self._context_report_ingress = None
+        if task is None or task.done():
+            return None
+        task.cancel()
+        # Its worker finishes the read it began. Keep the task until then, as
+        # for a turn that outlives its cancellation.
+        self._detached_turns.add(task)
+        task.add_done_callback(self._detached_turns.discard)
+        return task
+
+    def _report_context_after_turn(
+        self,
+        turn_token: object,
+        ingress_identity: Any,
+        build: Callable[[], Awaitable[dict[str, Any] | None]],
+    ) -> None:
+        """Measure the context window after a turn without holding the turn open.
+
+        Only the session's current turn may start a measurement, and only
+        when it ended by itself: a detached turn that finishes late has nothing
+        current to report, and a turn that is being stopped, replaced or
+        detached would report after its stop was acknowledged. The next turn
+        reports instead. The measurement publishes only while it is still the
+        pending one. A newer turn, a stop, the revocation of its device and
+        ``close`` all drop it.
+        """
+        if (
+            self._closed
+            or self._current_turn_token is not turn_token
+            or self._active_cancel_reason is not None
+        ):
+            return
+        self._drop_context_report()
+        self._context_report_ingress = ingress_identity
+        self._context_report_task = asyncio.create_task(
+            self._measure_context(ingress_identity, build),
+            name=f"context-report:{self.session_id}",
+        )
+
+    async def _measure_context(
+        self,
+        ingress_identity: Any,
+        build: Callable[[], Awaitable[dict[str, Any] | None]],
+    ) -> None:
+        task = asyncio.current_task()
+
+        def pending() -> bool:
+            return (
+                self._context_report_task is task
+                and not self._closed
+                and not self._ingress_is_revoked(ingress_identity)
+            )
+
+        try:
+            # A cancelled measurement keeps its worker until the read ends.
+            # Waiting here bounds a session to one worker at a time.
+            async with self._context_report_lock:
+                if not pending():
+                    return
+                report = await build()
+            # Access and ownership can change while the worker reads.
+            if report is None or not pending():
+                return
+            await self._publish(ContextReport(
+                session_id=self.session_id,
+                seq=self.next_seq(),
+                ts_ms=now_ms(),
+                report=report,
+            ), ingress_identity=ingress_identity)
+        except Exception as e:  # noqa: BLE001 - measuring never breaks a session
+            logger.debug("context_report emit failed: %s", e)
+        finally:
+            if self._context_report_task is task:
+                self._context_report_task = None
+                self._context_report_ingress = None
 
     def _restart_burst_timer(self) -> None:
         """(Re)arm the debounce timer. Cancels any prior pending fire."""
@@ -2486,19 +2607,29 @@ class StreamTurnRunner:
             # always-visible /context panel updates in realtime as the
             # conversation grows. Best-effort — measurement must never
             # break a turn, and text-only channels simply ignore the frame.
-            try:
+            async def build_report() -> dict[str, Any] | None:
                 from openagent_core.core.context_report import build_context_report_async
 
-                report = await build_context_report_async(self._agent, session_id)
-                if report is not None:
-                    await publish(ContextReport(
-                        session_id=session_id,
-                        seq=sess.next_seq(),
-                        ts_ms=now_ms(),
-                        report=report,
-                    ))
-            except Exception as e:  # noqa: BLE001
-                logger.debug("context_report emit failed: %s", e)
+                return await build_context_report_async(self._agent, session_id)
+
+            # A dispatched turn is over once ``TurnComplete`` is out: measuring
+            # can take seconds on a long history and the next message must not
+            # queue behind it. A one-shot caller owns no later turn and still
+            # gets the report before it returns.
+            if turn_token is None:
+                try:
+                    report = await build_report()
+                    if report is not None:
+                        await publish(ContextReport(
+                            session_id=session_id,
+                            seq=sess.next_seq(),
+                            ts_ms=now_ms(),
+                            report=report,
+                        ))
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("context_report emit failed: %s", e)
+            else:
+                sess._report_context_after_turn(turn_token, ingress_identity, build_report)
 
             elog(
                 "stream.turn.end",
