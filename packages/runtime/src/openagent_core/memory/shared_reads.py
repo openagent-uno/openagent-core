@@ -15,15 +15,18 @@ read-ahead is finished before another coroutine can use the connection.
 What still keeps the snapshot of a connection, for every coroutine that uses it:
 
 - a result larger than the read-ahead, until its last row is read or its cursor
-  is closed or released. Such a read cancelled while it starts counts until the
-  event loop has dropped its result;
+  is closed or released. The driver's worker keeps the result of its last step,
+  so a cursor of such a result that is dropped without ``close``, or whose
+  ``execute`` was cancelled, is released by the next step on the connection:
+  that step can still read the old snapshot, the one after it does not. Every
+  ``MemoryDB`` method starts with a step of its own (``_ensure_connected``);
 - an open transaction (``BEGIN``, ``SAVEPOINT``, or a write not yet committed),
   until it ends. This is what a transaction is for;
 - a statement that code left open by driving the raw connection itself.
 
 A read that must see every commit therefore needs a connection on which none of
 these happens. ``MemoryDB`` keeps one for the catalog (providers, models, MCP
-servers), with no limit on the read-ahead.
+servers and the model pinned to a session), with no limit on the read-ahead.
 
 The patch uses private parts of ``aiosqlite`` (``Connection._execute``,
 ``Connection._conn``, ``Cursor(conn, cursor)``, ``context.Result``). Before the
@@ -41,14 +44,21 @@ from collections.abc import Iterable
 from typing import Any, Optional
 
 import aiosqlite
-from aiosqlite.context import Result
+
+try:
+    from aiosqlite.context import Result
+except ImportError:  # a driver that moved the helper: the proof fails and says so
+    Result = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
 
-# How much ``execute`` reads ahead on the shared connection: about this many
-# bytes of rows, and always at least one row. A caller that runs ``execute`` and
-# reads a single row of a large result therefore holds up to this much more than
-# it asked for.
+# How much ``execute`` reads ahead on the shared connection, and always at
+# least one row. The figure is an estimate of the rows, not their memory: each
+# row counts 64 plus the length of its text and blob values, text in characters.
+# Numbers count nothing, so 65,536 rows of twelve numeric columns stop the
+# read-ahead at this figure and hold about 35 MiB, and text of four-byte
+# characters holds four times its count. A caller that runs ``execute`` and
+# reads a single row of a large result holds that much more than it asked for.
 AHEAD_BYTES = 4 * 1024 * 1024
 _ROW_OVERHEAD = 64
 _CHUNK_FALLBACK = 64
@@ -75,7 +85,26 @@ def _weight(row: Any) -> int:
 
 
 def _run(cursor: sqlite3.Cursor, sql: str, parameters: Any, budget: Optional[int]):
-    """Run a statement and read ahead. Returns the rows and whether the result ended."""
+    """Run a statement on a cursor that is kept and read ahead.
+
+    Returns the rows and whether the result ended. SQLite ends a statement that
+    fails itself. A failure in Python while the rows are read (a text value that
+    cannot be decoded) leaves the statement open for as long as the cursor
+    lives, so the statement is ended here and the cursor stays usable.
+    """
+    try:
+        return _read(cursor, sql, parameters, budget)
+    except BaseException:
+        try:
+            # Running another statement is the only way to end the first one
+            # without closing the cursor. This one reads nothing.
+            cursor.execute("SELECT 1 WHERE 0")
+        except Exception:  # noqa: BLE001 - the connection is closed or interrupted
+            pass
+        raise
+
+
+def _read(cursor: sqlite3.Cursor, sql: str, parameters: Any, budget: Optional[int]):
     cursor.execute(sql, parameters)
     if cursor.description is None:
         return None, False
@@ -95,7 +124,13 @@ def _run(cursor: sqlite3.Cursor, sql: str, parameters: Any, budget: Optional[int
 
 def _start(connection: sqlite3.Connection, sql: str, parameters: Any, budget: Optional[int]):
     cursor = connection.cursor()
-    return (cursor, *_run(cursor, sql, parameters, budget))
+    try:
+        return (cursor, *_read(cursor, sql, parameters, budget))
+    except BaseException:
+        # Nobody gets this cursor, but the traceback of the exception keeps it,
+        # and with it a statement that failed in Python while its rows were read.
+        cursor.close()
+        raise
 
 
 class _StartedCursor(aiosqlite.Cursor):

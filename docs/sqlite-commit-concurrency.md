@@ -15,9 +15,10 @@ journal privacy dispatch, best-effort failure handling, orphan status distinctio
 and recovery identifiers retain their existing contracts. This does not introduce
 a general transaction boundary across separate public method calls.
 
-Reads on the shared connection follow the same rule when their result fits a
-read-ahead of about 4 MiB: the rows are read in the worker operation that runs
-the statement, so no statement stays open between two operations. See
+Reads on the shared connection follow the same rule when their result fits the
+read-ahead (4 MiB of ASCII text; the limit counts characters and 64 per row,
+not bytes in memory): the rows are read in the worker operation that runs the
+statement, so no statement stays open between two operations. See
 `model-catalog-concurrency.md` for what this fixes, for what the shared
 connection can still miss, and for the connection that reads the catalog.
 

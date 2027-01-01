@@ -1280,10 +1280,11 @@ class MemoryDB:
                         logger.debug("Failed database bootstrap cleanup", exc_info=True)
             raise
 
-    def _open_connection(self, *, timeout: float):
+    def _open_connection(self, *, timeout: float, **options):
         # SQLite's literal :memory: opens a different database on each connection.
         # A private URI keeps the standalone instance's writer and readers together.
-        return aiosqlite.connect(self._memory_uri or self.db_path, uri=self._memory_uri is not None, timeout=timeout)
+        return aiosqlite.connect(
+            self._memory_uri or self.db_path, uri=self._memory_uri is not None, timeout=timeout, **options)
 
     async def _connect_owned(self) -> None:
         # ``timeout`` is the SQLite-level wait when another connection holds a
@@ -1433,7 +1434,15 @@ class MemoryDB:
         while any other coroutine keeps a statement open there. This
         connection reads each whole result in the step that runs its
         statement, so it never has an open statement and each read sees every
-        commit made before it. It only reads.
+        commit made before it. ``query_only`` refuses every write on it.
+
+        The driver never opens a transaction on it (``isolation_level=None``).
+        With the default, a write refused by ``query_only`` would still leave
+        the ``BEGIN`` that Python sends before it, and the next read would
+        keep its snapshot inside that transaction for good: the catalog would
+        stop seeing commits and the write-ahead log could not be truncated.
+        Only a ``BEGIN`` or ``SAVEPOINT`` sent to this connection by hand can
+        hold it now. No code does that.
 
         A private in-memory database has no snapshots to fall behind, and a
         borrowed connection reads inside its host's transaction: both keep
@@ -1443,7 +1452,7 @@ class MemoryDB:
             return
         from openagent_core.memory.shared_reads import finish_started_reads
 
-        reader = await self._open_connection(timeout=sqlite_busy_timeout_s())
+        reader = await self._open_connection(timeout=sqlite_busy_timeout_s(), isolation_level=None)
         try:
             reader.row_factory = aiosqlite.Row
             await reader.execute(f"PRAGMA busy_timeout = {sqlite_busy_timeout_ms()}")
@@ -2794,13 +2803,18 @@ class MemoryDB:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        # Both connections are released even when the caller is cancelled
+        # while one closes. Without the shield a cancelled close left the
+        # shared connection open with the catalog reader already forgotten,
+        # and catalog reads fell back to the shared connection unnoticed.
         catalog, self._catalog_conn = self._catalog_conn, None
-        if catalog is not None:
-            await catalog.close()
-        if self._conn:
-            if self._owns_connection:
-                await self._conn.close()
-            self._conn = None
+        try:
+            if catalog is not None:
+                await asyncio.shield(catalog.close())
+        finally:
+            shared, self._conn = self._conn, None
+            if shared is not None and self._owns_connection:
+                await asyncio.shield(shared.close())
 
     async def _maybe_checkpoint_wal(self) -> None:
         """Esegue ``PRAGMA wal_checkpoint(PASSIVE)`` a intervallo grosso.
@@ -6884,8 +6898,14 @@ class MemoryDB:
         is a pin to a model that is no longer enabled:
         ``_resolve_entry_model`` auto-heals it (drops the pin, logs
         ``router.pin_auto_heal``) rather than failing the turn.
+
+        Read with the catalog: a pin names a model, and renaming a model or
+        its provider rewrites the pins in the transaction that renames the
+        row. Read on the shared connection while that one is behind, the pin
+        kept the old name that the catalog no longer had, and the turn of a
+        pinned session failed with "The pinned model is unavailable".
         """
-        conn = await self._ensure_connected()
+        conn = await self._catalog_reader()
         cursor = await conn.execute(
             "SELECT runtime_id FROM pinned_sessions WHERE session_id = ?",
             (session_id,),
