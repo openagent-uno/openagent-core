@@ -94,8 +94,10 @@ order is unchanged. Between two starts it used to wait 0.25 s in every case,
 to give a subprocess that was still bootstrapping room on the disk. It now
 waits only after a start that did not settle: a failed or timed-out
 handshake, or a server that came up without its tool catalog. A server that
-answered the handshake and listed its tools has finished bootstrapping, so
-the next one starts at once. A host with four subprocess servers starts
+answered the handshake and listed its tools is taken to have finished
+bootstrapping, so the next one starts at once (this follows from the order of
+the steps; it was not measured again on the host with twenty servers where
+the pause was introduced). A host with four subprocess servers starts
 0.75 s sooner; one with twenty, 4.75 s. After a failure the pause is the same
 as before, and it repeats for as long as starts keep failing. Regression
 coverage: `tests/public/test_mcp_startup_stagger.py` and the legacy

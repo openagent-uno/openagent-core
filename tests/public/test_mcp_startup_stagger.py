@@ -33,11 +33,16 @@ class _Toolkit:
 
 
 class StartupStaggerTests(unittest.IsolatedAsyncioTestCase):
-    async def _connect(self, toolkits: list[_Toolkit], *, in_process: frozenset[str] = frozenset()) -> list[str]:
-        """Connect a pool over *toolkits* and return the pauses and spawns in order."""
+    async def _connect(self, toolkits: list[_Toolkit], *, prepare=None) -> list[str]:
+        """Connect a pool over *toolkits* and return the pauses and spawns in order.
+
+        ``prepare(pool)`` changes the pool before it connects.
+        """
         order: list[str] = []
         by_name = {toolkit.name: toolkit for toolkit in toolkits}
         pool = MCPPool([_ServerSpec(name=toolkit.name, command=["/bin/true"]) for toolkit in toolkits])
+        if prepare is not None:
+            prepare(pool)
 
         async def build(spec):
             order.append(spec.name)
@@ -91,6 +96,62 @@ class StartupStaggerTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(setattr, pool_module, "_DORMANT_RECOVERY_ATTEMPTS", saved)
         order = await self._connect([_Toolkit("empty", tools=0), _Toolkit("b")])
         self.assertEqual(order, ["empty", "pause", "b"])
+
+    async def test_a_server_kept_from_an_earlier_start_neither_forgives_nor_forces_the_pause(self):
+        def keep(pool):
+            pool._toolkit_by_name["kept"] = _Toolkit("kept")
+
+        order = await self._connect([_Toolkit("bad", fails=True), _Toolkit("kept"), _Toolkit("c")], prepare=keep)
+        self.assertEqual(order, ["bad", "pause", "c"])
+        order = await self._connect([_Toolkit("a"), _Toolkit("kept"), _Toolkit("c")], prepare=keep)
+        self.assertEqual(order, ["a", "c"])
+
+    async def test_a_server_recovered_after_an_empty_start_is_settled(self):
+        def recovers(pool):
+            async def recover(toolkit, spec):
+                toolkit.functions = {f"{spec.name}_tool_0": object(), f"{spec.name}_tool_1": object()}
+                return 2
+
+            pool._recover_dormant_toolkit = recover
+
+        order = await self._connect([_Toolkit("slow", tools=0), _Toolkit("b")], prepare=recovers)
+        self.assertEqual(order, ["slow", "b"])
+        self.assertEqual(self.pool.server_summary(), {"slow": 2, "b": 1})
+
+    async def test_a_server_whose_second_spawn_also_failed_is_not_settled(self):
+        def dies(pool):
+            async def recover(toolkit, spec):
+                pool._dead_recovery_sessions.add(spec.name)
+                return 0
+
+            async def respawn(spec, toolkit):
+                pool._toolkit_by_name.pop(spec.name, None)
+                return 0
+
+            pool._recover_dormant_toolkit = recover
+            pool._respawn_after_dead_session = respawn
+
+        order = await self._connect([_Toolkit("dead", tools=0), _Toolkit("b")], prepare=dies)
+        self.assertEqual(order, ["dead", "pause", "b"])
+
+    async def test_a_server_whose_second_spawn_answered_is_settled(self):
+        fresh = _Toolkit("dead", tools=3)
+
+        def respawns(pool):
+            async def recover(toolkit, spec):
+                pool._dead_recovery_sessions.add(spec.name)
+                return 0
+
+            async def respawn(spec, toolkit):
+                await fresh.__aenter__()
+                pool._toolkit_by_name[spec.name] = fresh
+                return 3
+
+            pool._recover_dormant_toolkit = recover
+            pool._respawn_after_dead_session = respawn
+
+        order = await self._connect([_Toolkit("dead", tools=0), _Toolkit("b")], prepare=respawns)
+        self.assertEqual(order, ["dead", "b"])
 
     async def test_a_single_server_and_a_first_failure_start_without_a_pause(self):
         self.assertEqual(await self._connect([_Toolkit("only")]), ["only"])
