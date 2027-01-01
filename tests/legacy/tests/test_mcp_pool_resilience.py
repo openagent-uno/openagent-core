@@ -525,15 +525,16 @@ async def t_startup_stagger(ctx: TestContext) -> None:
     """The 2026-05-05 v0.12.51 production trace showed slow Python-builtin
     MCPs hitting ``TimeoutError`` on ``session.initialize`` because all
     subprocesses raced to extract the same PyInstaller archive at boot.
-    The pool now waits ``_STARTUP_STAGGER_SECONDS`` between subprocess
-    spawns so the previous bootstrap finishes before the next thrashes
-    /tmp. We verify the spacing rather than the wall-time absolute, so
-    the test stays robust to CI scheduling jitter.
+    The pool waits ``_STARTUP_STAGGER_SECONDS`` after a subprocess spawn
+    that did not settle, so a bootstrap that may still be running gets
+    room before the next one thrashes /tmp. We verify the spacing rather
+    than the wall-time absolute, so the test stays robust to CI
+    scheduling jitter.
     """
     from openagent_core.mcp import pool as pool_mod
 
-    a = _FakeToolkit("a", tool_count=1)
-    b = _FakeToolkit("b", tool_count=1)
+    a = _FakeToolkit("a", enter_exc=RuntimeError("handshake failed"))
+    b = _FakeToolkit("b", enter_exc=RuntimeError("handshake failed"))
     c_ = _FakeToolkit("c", tool_count=1)
     pool = _install_pool_fakes([("a", a), ("b", b), ("c", c_)])
 
@@ -548,15 +549,63 @@ async def t_startup_stagger(ctx: TestContext) -> None:
     finally:
         pool_mod._STARTUP_STAGGER_SECONDS = saved
 
-    # 3 subprocess MCPs → 2 stagger gaps → ≥ 0.2s; allow generous slack.
+    # 2 unsettled spawns, each followed by another → 2 stagger gaps → ≥ 0.2s;
+    # allow generous slack.
     assert elapsed >= 0.18, (
         f"connect_all finished in {elapsed:.3f}s — stagger not applied"
     )
     assert elapsed < 2.0, (
         f"connect_all took {elapsed:.3f}s — stagger overshoot suggests serialisation regression"
     )
-    assert pool.server_summary() == {"a": 1, "b": 1, "c": 1}
+    assert pool.server_summary() == {"a": 0, "b": 0, "c": 1}
     await pool.close_all()
+
+
+@test(
+    "mcp_pool_resilience",
+    "No stagger after a subprocess MCP that completed its handshake",
+)
+async def t_no_stagger_after_settled_spawn(ctx: TestContext) -> None:
+    """A server that answered the handshake and listed its tools has
+    finished bootstrapping: the next spawn starts at once. The pause
+    returns for the spawn that follows a failed one, and only for that.
+    """
+    from openagent_core.mcp import pool as pool_mod
+
+    saved = pool_mod._STARTUP_STAGGER_SECONDS
+    pool_mod._STARTUP_STAGGER_SECONDS = 0.5  # would dominate if mis-applied
+    try:
+        a = _FakeToolkit("a", tool_count=1)
+        b = _FakeToolkit("b", tool_count=2)
+        c_ = _FakeToolkit("c", tool_count=1)
+        pool = _install_pool_fakes([("a", a), ("b", b), ("c", c_)])
+        t0 = asyncio.get_event_loop().time()
+        await pool.connect_all()
+        elapsed = asyncio.get_event_loop().time() - t0
+        assert elapsed < 0.4, (
+            f"connect_all took {elapsed:.3f}s — stagger applied after settled spawns"
+        )
+        assert pool.server_summary() == {"a": 1, "b": 2, "c": 1}
+        await pool.close_all()
+
+        good = _FakeToolkit("good", tool_count=1)
+        bad = _FakeToolkit("bad", enter_exc=RuntimeError("handshake failed"))
+        after_bad = _FakeToolkit("after_bad", tool_count=1)
+        last = _FakeToolkit("last", tool_count=1)
+        pool = _install_pool_fakes(
+            [("good", good), ("bad", bad), ("after_bad", after_bad), ("last", last)]
+        )
+        t0 = asyncio.get_event_loop().time()
+        await pool.connect_all()
+        elapsed = asyncio.get_event_loop().time() - t0
+        # One gap: after ``bad``. None after ``good`` or ``after_bad``.
+        assert 0.45 <= elapsed < 0.9, (
+            f"connect_all took {elapsed:.3f}s — expected exactly one stagger gap"
+        )
+        assert pool.server_summary() == {"good": 1, "bad": 0, "after_bad": 1, "last": 1}
+        await pool.close_all()
+    finally:
+        pool_mod._STARTUP_STAGGER_SECONDS = saved
 
 
 @test(

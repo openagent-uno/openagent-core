@@ -86,3 +86,17 @@ The warm-up imports modules on a worker thread while the host serves. A host
 whose own start-up imports the same modules on the event loop at that moment
 awaits the warm-up first. Regression coverage:
 `tests/public/test_first_turn_warmup.py`.
+
+## Subprocess MCP servers start without a pause once the previous one has answered
+
+`MCPPool.connect_all` starts subprocess servers one after the other; that
+order is unchanged. Between two starts it used to wait 0.25 s in every case,
+to give a subprocess that was still bootstrapping room on the disk. It now
+waits only after a start that did not settle: a failed or timed-out
+handshake, or a server that came up without its tool catalog. A server that
+answered the handshake and listed its tools has finished bootstrapping, so
+the next one starts at once. A host with four subprocess servers starts
+0.75 s sooner; one with twenty, 4.75 s. After a failure the pause is the same
+as before, and it repeats for as long as starts keep failing. Regression
+coverage: `tests/public/test_mcp_startup_stagger.py` and the legacy
+`test_mcp_pool_resilience` module.

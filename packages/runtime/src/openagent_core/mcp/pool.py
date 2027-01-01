@@ -194,6 +194,11 @@ _DORMANT_RECOVERY_BACKOFF = 0.5
 # on (~150 ms observed), short enough that 20 MCPs add only ~5 s to
 # total startup time — negligible against systemd's 30 s post-boot
 # bridge polling delay.
+#
+# The pause is applied only after a spawn that did not settle (no
+# handshake, or no catalog). After a completed handshake and tool
+# listing the previous subprocess has nothing left to extract, and
+# the pause was pure waiting: 0.75 s of every start with four servers.
 _STARTUP_STAGGER_SECONDS = 0.25
 
 # Errors that indicate the MCP session's underlying transport is
@@ -930,13 +935,17 @@ class MCPPool:
             # 1. Subprocess-based MCPs (stdio / HTTP).
             # Stagger spawns to avoid the cold-start clustering that produces
             # the dormant-recovery TimeoutError — see _STARTUP_STAGGER_SECONDS.
-            first_subprocess = True
+            # The pause follows a spawn that may still be bootstrapping: one
+            # that failed, timed out or came up without its catalog. A server
+            # that answered the handshake and listed its tools has finished,
+            # so the next one starts at once.
+            previous_settled = True
             for spec in self.specs:
                 if spec.in_process or spec.name in self._toolkit_by_name:
                     continue
-                if not first_subprocess and _STARTUP_STAGGER_SECONDS > 0:
+                if not previous_settled and _STARTUP_STAGGER_SECONDS > 0:
                     await asyncio.sleep(_STARTUP_STAGGER_SECONDS)
-                first_subprocess = False
+                previous_settled = False
                 toolkit = await self._build_and_enter_toolkit(spec)
                 if toolkit is not None:
                     self._runtime_toolkits.append(toolkit)
@@ -972,6 +981,7 @@ class MCPPool:
                     self._tool_counts[spec.name] = count
                     elog("mcp.connect", name=spec.name, tools=count)
                     if _discovery_complete(toolkit, count):
+                        previous_settled = True
                         self._last_connect_error.pop(spec.name, None)
                         self._connection_failures.pop(spec.name, None)
                     else:
