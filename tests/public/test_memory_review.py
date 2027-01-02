@@ -2141,6 +2141,20 @@ async def test_a_revocation_reaches_the_reviews_of_closed_sessions_and_other_con
         await memory_review.drain(c.db, 0)
 
 
+@pytest.mark.asyncio
+async def test_a_revocation_without_an_epoch_reaches_what_another_conversation_saw_later(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 600}) as c:
+        first = await c.open()
+        await c.say(first, "From the phone, before it was authorized again", ingress=phone())
+        second = await c.open("t")
+        await c.say(second, "From the phone, after", ingress=phone(3, "c2"))
+        assert len(c.waiting) == 2
+        # The session that is asked only ever saw the first authorization.
+        await first.revoke_ingress_device("phone")
+        assert not c.waiting and len(c.logged("memory_review.revoked")) == 2
+        assert c.db._memory_review_coordinator.revoked == {"phone": 4}
+
+
 # ── a turn that never ended ─────────────────────────────────────────
 
 

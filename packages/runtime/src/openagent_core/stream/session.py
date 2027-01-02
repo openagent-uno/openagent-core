@@ -607,6 +607,7 @@ class StreamSession:
         """
 
         affected = False
+        every_epoch = revocation_epoch is None
         previous_epoch = self._revoked_ingress_epochs.get(device_id, -1)
         if revocation_epoch is None:
             revocation_epoch = max(1, previous_epoch + 1)
@@ -643,6 +644,10 @@ class StreamSession:
         # too, on this conversation and on every other one of the store.
         try:
             from openagent_core.learning.memory_review import revoke_device
+            if every_epoch:
+                # The host named no epoch: whatever this device has waiting
+                # goes, also what another conversation saw at a later epoch.
+                await revoke_device(self._memory_db(), device_id, None)
             await revoke_device(self._memory_db(), device_id, revocation_epoch)
         except Exception as e:  # noqa: BLE001 - revocation of the turn itself goes on
             logger.debug("memory review revocation failed: %s", type(e).__name__)

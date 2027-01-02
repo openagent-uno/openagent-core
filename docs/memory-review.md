@@ -108,7 +108,10 @@ turns on the whole store, not only on its own conversation, and stops the one
 that runs (`memory_review.revoke_device`). From then on no review is scheduled
 for a turn of that device below the revocation epoch: the turn that the
 revocation cut off ends without a key, and so does any turn of the old
-authorization that ends later. A host that revokes a device whose sessions
+authorization that ends later. One that starts later, on a session that never
+saw the revocation, gets the checkpoint and no marker. A revocation that
+names no epoch drops everything the device has waiting, whatever epoch each
+conversation saw. A host that revokes a device whose sessions
 are closed calls `Agent.revoke_memory_reviews(device_id, revocation_epoch)`:
 a review waits on the store, not on a session. A device that is authorized
 again has a new epoch and therefore a new key: its earlier turns stay
@@ -208,7 +211,11 @@ It runs as a child session (`run_child_session`, origin `delegation`, kind
   review ends, finished or not (`forget_session`, `purge_session`): no second
   copy of the turns stays in a session of its own. A store that keeps an
   operational projection of deleted sessions treats it like any deleted
-  session.
+  session: the rows of the child, with the review's prompt, stay deleted in
+  that projection until the store prunes deleted sessions.
+- A host admits the review as it admits a run: with a host runtime the
+  prompt is recorded as a message of the review's principal in that child
+  session, since the run has no parent run it could be a delegation of.
 
 A review that succeeds moves the position to the end of the last turn it read.
 The write is one statement and its commit in a single hop on the store's
