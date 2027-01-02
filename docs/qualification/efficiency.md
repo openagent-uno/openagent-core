@@ -314,9 +314,9 @@ failure on every run without the fix.
 The bound on the vocabulary load was not timed on a host without outbound
 access; it is covered by tests with a loader that never answers.
 
-## Core 1.2.24
+## Core 1.2.25
 
-Core 1.2.24 answers a session turn first and leaves its memory to a
+Core 1.2.25 answers a session turn first and leaves its memory to a
 [review](../memory-review.md) that runs when the agent is idle. Measured on
 the complete standalone stack with the local 35B model, the five jobs of
 [Core 1.2.20](#core-1220), each in a conversation of its own.
@@ -326,9 +326,9 @@ the complete standalone stack with the local 35B model, the five jobs of
 | Seconds from message to answer | orders | migrate | inbox | logs | bugfix |
 | --- | --- | --- | --- | --- | --- |
 | 1.2.22, memory saved inside the turn (two rounds) | 23.3, 31.4 | 21.7, 19.3 | 24.8, 22.2 | 22.9, 23.2 | 33.4, 80.6 |
-| 1.2.24, 45 seconds between two jobs | 18.9 | 16.8 | 21.3 | 24.5 | 46.5 |
-| 1.2.24, 30 seconds between two jobs | 27.5 | 22.8 | 22.4 | 29.1 | 51.9 |
-| 1.2.24, 8 seconds between two jobs | 26.7 | 19.0 | 22.5 | 24.6 | 59.9 |
+| 1.2.25, 45 seconds between two jobs | 18.9 | 16.8 | 21.3 | 24.5 | 46.5 |
+| 1.2.25, 30 seconds between two jobs | 27.5 | 22.8 | 22.4 | 29.1 | 51.9 |
+| 1.2.25, 8 seconds between two jobs | 26.7 | 19.0 | 22.5 | 24.6 | 59.9 |
 
 With 45 seconds between two jobs a review ran after every answer and had
 ended before the next job: three model requests and 10.4 to 12.3 seconds of
@@ -359,12 +359,12 @@ and one that keeps a vault saves when its user writes next
 | Seconds from start to end (two rounds) | orders | bugfix | logs | migrate | inbox |
 | --- | --- | --- | --- | --- | --- |
 | 1.2.22 | 32, 36 | 67, 45 | 32, 38 | 25, 27 | 32, 30 |
-| 1.2.24 | 25, 33 | 38, 83 | 28, 25 | 21, 24 | 29, 27 |
-| Pi, same hour as 1.2.24 | 19, 16 | 49, 29 | 27, 20 | 12, 14 | 16, 17 |
+| 1.2.25 | 25, 33 | 38, 83 | 28, 25 | 21, 24 | 29, 27 |
+| Pi, same hour as 1.2.25 | 19, 16 | 49, 29 | 27, 20 | 12, 14 | 16, 17 |
 
-Checks failed in these rounds: `orders` 6 of 9 in the second round of 1.2.24
+Checks failed in these rounds: `orders` 6 of 9 in the second round of 1.2.25
 and of Pi, and `bugfix` 2 of 13 in the first round of 1.2.22. Seven to nine
-seconds of each 1.2.24 job are outside the model (start, stop and the
+seconds of each 1.2.25 job are outside the model (start, stop and the
 client); four to five more are the first request of 9,700 tokens against
 1,450 for Pi.
 

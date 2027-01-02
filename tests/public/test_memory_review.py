@@ -2745,9 +2745,9 @@ def _note_vault_catalog():
     """The tools of the note vault, read from the list its own server serves."""
     import re
 
-    import openagent_core
-
-    served = Path(openagent_core.__file__).parent / "mcp/servers/vault/src/createServer.ts"
+    # Read from the repository: the wheels do not ship the server's sources.
+    served = (Path(__file__).resolve().parents[2]
+              / "packages/runtime/src/openagent_core/mcp/servers/vault/src/createServer.ts")
     names = tuple(re.findall(r'^\s*name: "(\w+)",\s*$', served.read_text(encoding="utf-8"), re.M))
     assert {"read_note", "write_note", "delete_note", "move_file"} <= set(names)
     return names
