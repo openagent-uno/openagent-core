@@ -1924,16 +1924,22 @@ async def test_what_a_run_is_told_about_saving_matches_what_happens_to_it(tmp_pa
 
     rules = json.loads(importlib.resources.files("openagent_core.prompts").joinpath("rules.json").read_text())
     rule = next(r for r in rules if r["id"] == "module.vault.discipline")
-    assert rule["revision"] == "3"
+    assert rule["revision"] == "4"
     # Saving by default is the rule in every mode; the marker alone moves it after the answer.
     assert "Save by default. Before your final message, save what this turn taught you" in rule["text"]
     told = " ".join(rule["text"].split())
-    assert ("When a turn carries a `[Memory review: ...]` note, its memory is left to a review that "
-            "follows your final message: answer first.") in told
+    assert ("When a turn carries a `[Memory review: ...]` note, its memory is left to a review due "
+            "after your final message: answer first.") in told
     # What the review reads and what it does not, so nothing is promised that no review does.
-    assert "That review reads what the user wrote and what you answered (a long answer in part)." in told
-    assert ("It does not see tool results or files, and it skips a turn that showed protected "
-            "content.") in told
+    assert ("It reads what the user wrote and what you answered (a long answer in part), not tool "
+            "results or files.") in told
+    # And the turns that end without one, although they carried the note.
+    assert ("It is not certain: none follows a turn that showed protected content, that a second "
+            "person wrote into or whose device lost its access, and after a stop of the agent it "
+            "waits until that user writes again.") in told
+    for text in (told, MARKER):
+        assert "a review that follows" not in text
+    assert "a review that is due after your final message" in MARKER
     assert ("Before your final message save only what the user tells you to keep, and what matters "
             "that the review cannot see.") in told
     assert "a review saves" not in rule["text"] and "a review saves" not in MARKER

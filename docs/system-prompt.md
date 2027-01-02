@@ -92,11 +92,13 @@ reads it again in every later turn.
 A turn of a stream session that a memory review covers
 ([memory-review.md](memory-review.md)) carries a one-line marker in the place
 of the checkpoint, in every such turn: `[Memory review: …]`. The memory rules
-(`module.vault.discipline`, revision 3) name it: with the marker the run
-answers first and leaves the memory of the turn to the review that follows.
-The rule says what that review reads and what it cannot see, which the run
-saves itself. Every other run keeps the checkpoint described here, and the
-rule to save by default.
+(`module.vault.discipline`, revision 4) name it: with the marker the run
+answers first and leaves the memory of the turn to the review that is due
+after the final message. The rule says what that review reads, what it cannot
+see, which the run saves itself, and that it is not certain: when none
+follows, and that after a stop of the agent it comes at the earliest when the
+user writes again. Every other run keeps the checkpoint described here, and
+the rule to save by default.
 
 ## Budget
 

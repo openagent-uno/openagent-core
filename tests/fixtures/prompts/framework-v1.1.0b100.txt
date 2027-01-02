@@ -136,11 +136,13 @@ nothing was saved.
   An extra note costs little; a forgotten fact costs the next session.
   Promising to remember is not saving.
   When a turn carries a `[Memory review: ...]` note, its memory is left to
-  a review that follows your final message: answer first. That review
-  reads what the user wrote and what you answered (a long answer in
-  part). It does not see tool results or files, and it skips a turn that
-  showed protected content. Before your final message save only what the
-  user tells you to keep, and what matters that the review cannot see.
+  a review due after your final message: answer first. It reads what the
+  user wrote and what you answered (a long answer in part), not tool
+  results or files. It is not certain: none follows a turn that showed
+  protected content, that a second person wrote into or whose device
+  lost its access, and after a stop of the agent it waits until that
+  user writes again. Before your final message save only what the user
+  tells you to keep, and what matters that the review cannot see.
 - Memory is not history. What was said or done in earlier conversations is
   in session history; the vault keeps the lasting conclusions. When a
   request needs both, search both.

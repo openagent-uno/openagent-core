@@ -18,9 +18,9 @@ _REMINDER_TEMPLATE = (
 # (``learning/memory_review.py``): the memory rules name it by its first words.
 # It has no turn number, so the same text stands before every such message.
 _REVIEW_MARKER = (
-    "[Memory review: the memory of this turn is left to a review that follows "
-    "your final message. Answer first; before it, save only what the user "
-    "tells you to keep and what that review cannot see.]"
+    "[Memory review: the memory of this turn is left to a review that is due "
+    "after your final message. Answer first; before it, save only what the "
+    "user tells you to keep and what that review cannot see.]"
 )
 _REVIEW_PREFIX = _REVIEW_MARKER + "\n\n"
 
