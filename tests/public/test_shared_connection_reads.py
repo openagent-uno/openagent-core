@@ -559,8 +559,9 @@ class SharedConnectionReads(unittest.IsolatedAsyncioTestCase):
         task = asyncio.ensure_future(db.close())
         await asyncio.sleep(0)  # the close of the catalog connection is under way
         task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
+        done, _ = await asyncio.wait({task}, timeout=10)
+        self.assertTrue(done, "the cancelled close never returned")
+        self.assertTrue(task.cancelled())
 
         # Neither connection is left for a catalog read to fall back on.
         self.assertIsNone(db._conn)
@@ -569,6 +570,520 @@ class SharedConnectionReads(unittest.IsolatedAsyncioTestCase):
         for connection in (shared, catalog):
             with self.assertRaises(ValueError):
                 await connection.execute("SELECT 1")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_close_cancelled_while_the_catalog_worker_is_busy_closes_each_connection_once(self):
+        # Core 1.2.22 hung here. The cancelled close went on to the shared
+        # connection, whose close releases the catalog connection too: a second
+        # close of it, overlapping the first. The driver ends its worker thread
+        # with the first and the second then waits for that thread for good.
+        # The busy worker makes the overlap certain instead of one run in six.
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "cancelled-busy.db"))
+        await db.connect()
+        catalog = db._catalog_conn
+        busy = asyncio.ensure_future(catalog._execute(time.sleep, 0.3))
+        await asyncio.sleep(0)
+
+        task = asyncio.ensure_future(db.close())
+        await asyncio.sleep(0)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=10)
+        self.assertTrue(done, "the cancelled close never returned")
+        self.assertTrue(task.cancelled())
+        await busy
+        await self._released(db, threads)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_closes_that_overlap_from_a_host_and_from_close_share_one_close(self):
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "overlap.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+        busy = asyncio.ensure_future(catalog._execute(time.sleep, 0.2))
+        await asyncio.sleep(0)
+
+        # A host closes the shared connection itself, twice, as a task and as
+        # a plain await, while close() runs as well.
+        closes = [asyncio.create_task(shared.close()), asyncio.ensure_future(shared.close()),
+                  asyncio.ensure_future(db.close())]
+        done, pending = await asyncio.wait(closes, timeout=10)
+        self.assertFalse(pending, "a close that overlapped another never returned")
+        for close in closes:
+            self.assertIsNone(close.result())
+        await busy
+        await self._released(db, threads)
+        await shared.close()  # a close after the close returns at once
+        for connection in (shared, catalog):
+            with self.assertRaises(ValueError):
+                await connection.execute("SELECT 1")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_cancelled_caller_returns_after_the_close_and_leaves_it_to_the_others(self):
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "one-cancelled.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+        busy = asyncio.ensure_future(catalog._execute(time.sleep, 0.8))
+        await asyncio.sleep(0)
+
+        first = asyncio.ensure_future(shared.close())
+        second = asyncio.ensure_future(shared.close())
+        await asyncio.sleep(0.05)
+        self.assertFalse(first.done())
+        first.cancel()
+        done, _ = await asyncio.wait({first}, timeout=10)
+        self.assertTrue(done, "the cancelled caller never returned")
+        self.assertTrue(first.cancelled())
+        # It did not return early: nobody comes back from a close while a
+        # connection is still open, a host may delete the file next.
+        self.assertIsNone(catalog._connection)
+        self.assertIsNone(shared._connection)
+        # The other caller was not cancelled with it.
+        self.assertIsNone(await asyncio.wait_for(second, 10))
+        await busy
+        await self._released(db, threads)
+
+    async def test_a_store_in_memory_shares_one_close_too(self):
+        # It has no catalog connection, and its close is shared all the same.
+        threads = threading.active_count()
+        db = MemoryDB(":memory:")
+        await db.connect()
+        shared = db._conn
+        self.assertIsNone(db._catalog_conn)
+        busy = asyncio.ensure_future(shared._execute(time.sleep, 0.2))
+        await asyncio.sleep(0)
+
+        closes = [asyncio.ensure_future(shared.close()), asyncio.ensure_future(db.close())]
+        done, pending = await asyncio.wait(closes, timeout=10)
+        self.assertFalse(pending, "a close that overlapped another never returned")
+        for close in closes:
+            self.assertIsNone(close.result())
+        await busy
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and threading.active_count() > threads:
+            await asyncio.sleep(0.01)
+        self.assertLessEqual(threading.active_count(), threads)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_two_closes_of_the_store_both_return_when_the_connections_are_closed(self):
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "two-closes.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+        busy = asyncio.ensure_future(catalog._execute(time.sleep, 0.3))
+        await asyncio.sleep(0)
+
+        closes = [asyncio.ensure_future(db.close()), asyncio.ensure_future(db.close())]
+        open_at_return = []
+        for close in closes:
+            close.add_done_callback(
+                lambda _: open_at_return.append((catalog._connection, shared._connection)))
+        done, pending = await asyncio.wait(closes, timeout=10)
+        self.assertFalse(pending)
+        for close in closes:
+            self.assertIsNone(close.result())
+        await asyncio.sleep(0)
+        self.assertEqual(open_at_return, [(None, None), (None, None)])
+        self.assertEqual(db._closing, [])
+        await busy
+        await self._released(db, threads)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_close_cancelled_while_it_waits_for_its_reads_still_closes_both_connections(self):
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "cancelled-early.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+
+        async def slow_to_stop():
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.8)
+                raise
+
+        read = asyncio.ensure_future(slow_to_stop())
+        await asyncio.sleep(0)
+        db._scope_tasks.add(read)
+        close = asyncio.ensure_future(db.close())
+        await asyncio.sleep(0.05)
+        close.cancel()  # while close() waits for the read to stop
+        done, _ = await asyncio.wait({close}, timeout=10)
+        self.assertTrue(done)
+        self.assertTrue(close.cancelled())
+        self.assertEqual((db._conn, db._catalog_conn), (None, None))
+        self.assertEqual((catalog._connection, shared._connection), (None, None))
+        await asyncio.gather(read, return_exceptions=True)
+        await self._released(db, threads)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_close_begun_on_a_loop_that_is_gone_is_started_again_on_the_next(self):
+        threads = threading.active_count()
+        path = str(Path(self.temp.name) / "two-loops.db")
+        seen: dict = {}
+
+        def scenario() -> None:
+            first = asyncio.new_event_loop()
+            db = MemoryDB(path)
+            first.run_until_complete(db.connect())
+            shared, catalog = db._conn, db._catalog_conn
+
+            async def begin() -> None:
+                asyncio.ensure_future(catalog._execute(time.sleep, 0.2))
+                asyncio.ensure_future(shared.close())
+                await asyncio.sleep(0.05)
+
+            first.run_until_complete(begin())  # the loop stops with the close under way
+            second = asyncio.new_event_loop()
+            try:
+                second.run_until_complete(asyncio.wait_for(db.close(), 10))
+                seen["closed"] = (catalog._connection, shared._connection)
+            finally:
+                second.close()
+                for task in asyncio.all_tasks(first):
+                    task.cancel()
+                first.run_until_complete(asyncio.sleep(0))
+                first.close()
+
+        await asyncio.to_thread(scenario)
+        self.assertEqual(seen.get("closed"), (None, None))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and threading.active_count() > threads:
+            await asyncio.sleep(0.01)
+        self.assertLessEqual(threading.active_count(), threads)
+
+    async def test_a_close_that_fails_after_its_caller_was_cancelled_is_not_reported_to_the_loop(self):
+        from openagent_core.memory.db import _once
+        import gc
+
+        reported = []
+        loop = asyncio.get_running_loop()
+        handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        try:
+            async def close():
+                await asyncio.sleep(0.05)
+                raise OSError("disk")
+
+            once = _once(close)
+            waiter = asyncio.ensure_future(once())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter  # it waited for the close to end first
+            del once, waiter, close
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(handler)
+        self.assertEqual(reported, [])
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_close_of_the_store_that_comes_late_waits_for_the_one_under_way(self):
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "late-close.db"))
+        await db.connect()
+        shared = db._conn
+        busy = asyncio.ensure_future(shared._execute(time.sleep, 0.8))
+        await asyncio.sleep(0)
+
+        first = asyncio.ensure_future(db.close())
+        deadline = time.monotonic() + 5
+        while db._conn is not None and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+        # The first close has forgotten both connections and still closes the
+        # shared one. A second close finds nothing of its own to close.
+        self.assertEqual((db._conn, db._catalog_conn), (None, None))
+        self.assertIsNotNone(shared._connection)
+        await db.close()
+        self.assertIsNone(shared._connection, "the late close returned while the store was still open")
+        await first
+        await busy
+        await self._released(db, threads)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_an_operation_during_a_close_leaves_a_store_that_the_next_close_closes(self):
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "used-while-closing.db"))
+        await db.connect()
+        shared = db._conn
+        busy = asyncio.ensure_future(shared._execute(time.sleep, 0.8))
+        await asyncio.sleep(0)
+
+        first = asyncio.ensure_future(db.close())
+        deadline = time.monotonic() + 5
+        while db._conn is not None and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+        self.assertIsNotNone(shared._connection)  # the first close is still at work
+        await db.list_providers()  # connects again
+        again, catalog_again = db._conn, db._catalog_conn
+        self.assertIsNotNone(again)
+        await first
+        await busy
+        # The close that was under way did not forget the new connections.
+        self.assertIs(db._conn, again)
+        self.assertIs(db._catalog_conn, catalog_again)
+        await db.close()
+        self.assertEqual((again._connection, catalog_again._connection), (None, None))
+        await self._released(db, threads)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_time_limit_ends_a_close_that_cannot_finish(self):
+        from openagent_core.memory import db as db_module
+
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "stuck.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+        stuck = asyncio.Event()
+
+        async def never() -> None:
+            await stuck.wait()
+
+        real_close = catalog._openagent_close_once
+        catalog._openagent_close_once = db_module._once(never)
+        began = time.monotonic()
+        with patch.object(db_module, "_CANCELLED_CLOSE_WAIT_SECONDS", 0.2):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(db.close(), 0.3)
+        self.assertLess(time.monotonic() - began, 3)
+        # The shared connection was closed all the same, and both forgotten.
+        self.assertIsNone(shared._connection)
+        self.assertEqual((db._conn, db._catalog_conn), (None, None))
+        # The connection it gave up on stays listed until its close has ended.
+        self.assertEqual(db._closing, [catalog])
+        stuck.set()
+        await db.close()
+        self.assertEqual(db._closing, [])
+        await real_close()
+        await self._released(db, threads)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_close_cancelled_on_the_first_connection_waits_a_bounded_time_for_a_second_that_is_stuck(self):
+        from openagent_core.memory import db as db_module
+
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "second-stuck.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+        stuck = asyncio.Event()
+
+        async def never() -> None:
+            await stuck.wait()
+
+        real_close = shared._openagent_close_once
+        shared._openagent_close_once = db_module._once(never)
+        busy = asyncio.ensure_future(catalog._execute(time.sleep, 0.3))
+        await asyncio.sleep(0)
+        with patch.object(db_module, "_CANCELLED_CLOSE_WAIT_SECONDS", 0.2):
+            close = asyncio.ensure_future(db.close())
+            await asyncio.sleep(0.05)
+            close.cancel()  # while the catalog connection closes
+            done, _ = await asyncio.wait({close}, timeout=5)
+        self.assertTrue(done, "a cancelled close waited without end for the second connection")
+        self.assertTrue(close.cancelled())
+        self.assertEqual((db._conn, db._catalog_conn), (None, None))
+        stuck.set()
+        await busy
+        await real_close()
+        await self._released(db, threads)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_close_cancelled_while_it_waits_for_its_reads_is_bounded_too_and_a_later_close_waits(self):
+        from openagent_core.memory import db as db_module
+
+        threads = threading.active_count()
+        db = MemoryDB(str(Path(self.temp.name) / "reads-then-stuck.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+        stuck = asyncio.Event()
+
+        async def never() -> None:
+            await stuck.wait()
+
+        async def slow_to_stop():
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.8)
+                raise
+
+        real_close = shared._openagent_close_once
+        shared._openagent_close_once = db_module._once(never)
+        read = asyncio.ensure_future(slow_to_stop())
+        await asyncio.sleep(0)
+        db._scope_tasks.add(read)
+        began = time.monotonic()
+        with patch.object(db_module, "_CANCELLED_CLOSE_WAIT_SECONDS", 0.2):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(db.close(), 0.1)
+        self.assertLess(time.monotonic() - began, 4)
+        self.assertIsNone(catalog._connection)
+        # The close gave up on the shared connection, which is still open. A
+        # later close() has nothing of its own to close and waits for it.
+        self.assertEqual(db._closing, [shared])
+        later = asyncio.ensure_future(db.close())
+        await asyncio.sleep(0.2)
+        self.assertFalse(later.done(), "a later close returned while a connection was still closing")
+        stuck.set()
+        await asyncio.wait_for(later, 10)
+        self.assertEqual(db._closing, [])
+        await asyncio.gather(read, return_exceptions=True)
+        await real_close()
+        await self._released(db, threads)
+
+    async def test_a_limit_also_ends_the_wait_for_a_close_on_another_threads_loop(self):
+        from openagent_core.memory.db import _once
+
+        stuck = threading.Event()
+
+        async def never() -> None:
+            while not stuck.is_set():
+                await asyncio.sleep(0.01)
+
+        once = _once(never)
+        other = asyncio.new_event_loop()
+        thread = threading.Thread(target=other.run_forever, daemon=True)
+        thread.start()
+        try:
+            begun = asyncio.run_coroutine_threadsafe(once(), other)
+            await asyncio.sleep(0.05)
+            began = time.monotonic()
+            await once(0.2)
+            self.assertLess(time.monotonic() - began, 3)
+            self.assertFalse(begun.done())
+            stuck.set()
+            await asyncio.wait_for(once(), 10)  # and without a limit it waits for the end
+            begun.result(10)
+        finally:
+            stuck.set()
+            other.call_soon_threadsafe(other.stop)
+            thread.join(10)
+            other.close()
+
+    async def test_a_cancelled_caller_waits_a_bounded_time_for_a_close_that_does_not_end(self):
+        from openagent_core.memory import db as db_module
+
+        stuck = asyncio.Event()
+
+        async def never() -> None:
+            await stuck.wait()
+
+        once = db_module._once(never)
+        with patch.object(db_module, "_CANCELLED_CLOSE_WAIT_SECONDS", 0.3):
+            waiter = asyncio.ensure_future(once())
+            await asyncio.sleep(0.05)
+            began = time.monotonic()
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            waited = time.monotonic() - began
+            self.assertGreaterEqual(waited, 0.25)  # it did wait for the close
+            self.assertLess(waited, 3)
+            # A second cancellation lets a caller go at once.
+            waiter = asyncio.ensure_future(once())
+            await asyncio.sleep(0.05)
+            began = time.monotonic()
+            waiter.cancel()
+            await asyncio.sleep(0.02)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            self.assertLess(time.monotonic() - began, 0.25)
+            # With a limit a caller returns although the close has not ended.
+            began = time.monotonic()
+            await once(0.1)
+            self.assertLess(time.monotonic() - began, 2)
+            # A caller cancelled during a wait with a limit goes at once too:
+            # that wait is already the one a cancellation granted.
+            waiter = asyncio.ensure_future(once(5))
+            await asyncio.sleep(0.05)
+            began = time.monotonic()
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            self.assertLess(time.monotonic() - began, 0.25)
+        stuck.set()
+        await once()
+
+    async def test_a_close_that_was_itself_cancelled_cancels_the_callers_waiting_for_it(self):
+        from openagent_core.memory.db import _once
+
+        runs = []
+
+        async def close() -> None:
+            runs.append(asyncio.current_task())
+            await asyncio.sleep(30)
+
+        once = _once(close)
+        waiter = asyncio.ensure_future(once())
+        await asyncio.sleep(0.01)
+        runs[0].cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+
+    async def test_a_failing_close_of_one_connection_still_closes_the_other_and_is_raised(self):
+        db = MemoryDB(str(Path(self.temp.name) / "failing.db"))
+        await db.connect()
+        shared, catalog = db._conn, db._catalog_conn
+
+        async def refuse(*_args, **_kwargs):
+            raise OSError("disk")
+
+        catalog._execute = refuse
+        with self.assertRaises(OSError):
+            await db.close()
+        self.assertIsNone(shared._connection)
+        self.assertEqual((db._conn, db._catalog_conn), (None, None))
+        self.assertEqual(db._closing, [])
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
+    async def test_a_close_begun_on_the_loop_of_another_thread_is_waited_for_from_here(self):
+        threads = threading.active_count()
+        path = str(Path(self.temp.name) / "other-thread.db")
+        other = asyncio.new_event_loop()
+        thread = threading.Thread(target=other.run_forever, daemon=True)
+        thread.start()
+        try:
+            db = MemoryDB(path)
+            asyncio.run_coroutine_threadsafe(db.connect(), other).result(10)
+            shared, catalog = db._conn, db._catalog_conn
+
+            async def begin() -> None:
+                asyncio.ensure_future(catalog._execute(time.sleep, 0.5))
+                asyncio.ensure_future(shared.close())
+                await asyncio.sleep(0.05)
+
+            asyncio.run_coroutine_threadsafe(begin(), other).result(10)
+            self.assertIsNotNone(shared._connection)
+            await asyncio.wait_for(db.close(), 10)
+            self.assertEqual((catalog._connection, shared._connection), (None, None))
+        finally:
+            other.call_soon_threadsafe(other.stop)
+            thread.join(10)
+            other.close()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and threading.active_count() > threads:
+            await asyncio.sleep(0.01)
+        self.assertLessEqual(threading.active_count(), threads)
+
+    async def test_a_close_that_failed_is_started_again_by_the_next_caller(self):
+        from openagent_core.memory.db import _once
+
+        calls = []
+
+        async def close():
+            calls.append(len(calls))
+            if len(calls) == 1:
+                raise OSError("disk")
+
+        once = _once(close)
+        with self.assertRaises(OSError):
+            await once()
+        await once()
+        await once()
+        self.assertEqual(calls, [0, 1])
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts open files through /proc")
     async def test_a_connect_that_fails_leaves_no_thread_and_no_file_of_the_database(self):

@@ -1221,6 +1221,99 @@ class AutomationOutcomeWriteError(RuntimeError):
     """A completed firing could not persist its observed outcome."""
 
 
+# How long a caller that was cancelled still waits for a close to end.
+_CANCELLED_CLOSE_WAIT_SECONDS = 2.0
+
+
+def _once(close):
+    """Make *close* start once and hand every caller the same run of it.
+
+    The driver does not survive two closes of one connection that overlap:
+    the second waits for a worker thread that the first has already ended.
+    So every caller waits for the one run, which no caller's cancellation
+    reaches.
+
+    A caller that is cancelled waits up to two more seconds for the run to
+    end before its cancellation goes on, so that it does not return while the
+    connection is still open; a close that cannot finish therefore does not
+    hold a caller with a time limit for good. A second cancellation lets the
+    caller go at once. With *limit*, the caller waits no longer than that
+    and returns even when the run has not ended.
+
+    A run that failed or was cancelled is started again by the next caller,
+    and so is one whose event loop no longer runs. That takes a loop which
+    is only between two steps for gone: driving one store from a loop that
+    is stepped by hand and from another loop can still overlap two closes.
+    A loop that was closed while the driver's thread answered it has ended
+    that thread; no close of that connection returns afterwards, only a
+    limit or a cancellation ends the wait.
+    """
+    started: list[asyncio.Future] = []
+
+    def retrieved(run: asyncio.Future) -> None:
+        # Read by every waiter too. Without this a close that fails after
+        # its only waiter was cancelled is reported as never retrieved.
+        if not run.cancelled() and run.exception() is not None:
+            logger.debug("A store connection failed to close", exc_info=run.exception())
+
+    async def close_once(limit: float | None = None) -> None:
+        here = asyncio.get_running_loop()
+        deadline = None if limit is None else time.monotonic() + limit
+        while True:
+            if started:
+                run = started[0]
+                if run.done():
+                    if run.cancelled() or run.exception() is not None:
+                        started.clear()
+                elif run.get_loop() is not here and not run.get_loop().is_running():
+                    started.clear()  # that loop will not finish it
+            if not started:
+                run = asyncio.ensure_future(close())
+                run.add_done_callback(retrieved)
+                started.append(run)
+            run = started[0]
+            if run.done():
+                return
+            if run.get_loop() is here:
+                break
+            # A run on another thread's loop cannot be awaited from here.
+            if deadline is not None and time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(0.01)
+        # ``wait`` leaves the run alone when this caller is cancelled. A
+        # shield would too, but it reports a close that fails after its
+        # caller was cancelled to the loop's exception handler.
+        try:
+            await asyncio.wait({run}, timeout=limit)
+        except asyncio.CancelledError:
+            # A caller with a limit was cancelled before and is in its last
+            # wait already: this cancellation lets it go at once.
+            if limit is None and not run.done():
+                await asyncio.wait({run}, timeout=_CANCELLED_CLOSE_WAIT_SECONDS)
+            raise
+        if not run.done():
+            return  # only with a limit
+        # Like awaiting the run itself: its cancellation or its error, the
+        # error with the traceback of the close and not of earlier callers.
+        run.result()
+
+    close_once.under_way = lambda: bool(started) and not started[0].done()  # type: ignore[attr-defined]
+    return close_once
+
+
+def _close_once(connection: aiosqlite.Connection):
+    """The one close of *connection*; it also becomes the connection's ``close``.
+
+    A host that closes the connection itself then shares the run as well.
+    """
+    close = getattr(connection, "_openagent_close_once", None)
+    if close is None:
+        close = _once(connection.close)
+        connection._openagent_close_once = close  # type: ignore[attr-defined]
+        connection.close = close  # type: ignore[method-assign]
+    return close
+
+
 class MemoryDB:
     """SQLite storage for OpenAgent's runtime state."""
 
@@ -1230,6 +1323,7 @@ class MemoryDB:
         self._module_migrations = []
         self._scope_reads: dict[tuple, asyncio.Task] = {}
         self._scope_tasks: set[asyncio.Task] = set()
+        self._closing: list[aiosqlite.Connection] = []
         self._conn: aiosqlite.Connection | None = None
         # Reads providers, models and MCP servers: see ``_catalog_reader``.
         self._catalog_conn: aiosqlite.Connection | None = None
@@ -1275,7 +1369,7 @@ class MemoryDB:
             for connection in opened:
                 if connection is not None:
                     try:
-                        await asyncio.shield(connection.close())
+                        await _close_once(connection)()
                     except BaseException:
                         logger.debug("Failed database bootstrap cleanup", exc_info=True)
             raise
@@ -1449,6 +1543,7 @@ class MemoryDB:
         reading the catalog through their one connection.
         """
         if self._memory_uri is not None:
+            _close_once(self._conn)
             return
         from openagent_core.memory.shared_reads import finish_started_reads
 
@@ -1474,16 +1569,18 @@ class MemoryDB:
         this reader first; ``close()`` finds it already gone.
         """
         close_shared = shared.close
+        close_reader = _close_once(reader)
 
         async def close_both() -> None:
             if self._catalog_conn is reader:
                 self._catalog_conn = None
             try:
-                await asyncio.shield(reader.close())
+                await close_reader()
             finally:
                 await close_shared()
 
         shared.close = close_both  # type: ignore[method-assign]
+        _close_once(shared)
 
     async def _catalog_reader(self) -> aiosqlite.Connection:
         """The connection for a read of providers, models or MCP servers."""
@@ -2823,20 +2920,65 @@ class MemoryDB:
         self._scope_reads.clear()
         for task in pending:
             task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        # Both connections are released even when the caller is cancelled
-        # while one closes. Without the shield a cancelled close left the
-        # shared connection open with the catalog reader already forgotten,
-        # and catalog reads fell back to the shared connection unnoticed.
-        catalog, self._catalog_conn = self._catalog_conn, None
+        cancelled = False
         try:
-            if catalog is not None:
-                await asyncio.shield(catalog.close())
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            shared, self._conn = self._conn, None
-            if shared is not None and self._owns_connection:
-                await asyncio.shield(shared.close())
+            await self._close_connections(cancelled)
+
+    async def _close_connections(self, cancelled: bool = False) -> None:
+        """Close both connections, each once, and return when they are closed.
+
+        A close that is cancelled goes on to the next connection and raises
+        the cancellation afterwards: it never leaves the shared connection
+        open with the catalog one forgotten. It waits at most two seconds
+        for each connection from then on, also when the cancellation came
+        while ``close()`` still waited for running reads (*cancelled*), so a
+        time limit around ``close()`` is overrun by four seconds at most. Each connection's close is one
+        run shared by everyone who asks (see ``_once``); Core 1.2.22 closed
+        the catalog connection a second time here when it was cancelled, and
+        never returned. A ``close()`` that overlaps another waits for the
+        connections the other is closing.
+        """
+        catalog, self._catalog_conn = self._catalog_conn, None
+        taken = self._conn
+        shared = taken if self._owns_connection else None
+        for connection in (catalog, shared):
+            if connection is not None and connection not in self._closing:
+                self._closing.append(connection)
+        waiting = tuple(self._closing)
+
+        def forget_shared() -> None:
+            # Only the connection this call took. An operation that arrives
+            # while the shared connection still closes connects again, and
+            # that new pair must stay known so that a later close finds it.
+            if self._conn is taken:
+                self._conn = None
+
+        error: BaseException | None = None
+        for connection in waiting:
+            # Once this close was cancelled it only waits a bounded time for
+            # the connections that are left, as it does for the one it was
+            # cancelled on. Their closes go on without it.
+            if isinstance(error, asyncio.CancelledError):
+                cancelled = True
+            limit = _CANCELLED_CLOSE_WAIT_SECONDS if cancelled else None
+            try:
+                await _close_once(connection)(limit)
+            except BaseException as exc:  # the next connection is still closed
+                error = error or exc
+            if connection is catalog:
+                forget_shared()
+        forget_shared()
+        # A connection this close gave up waiting for stays listed, so that a
+        # later close() does not return while it is still open.
+        self._closing[:] = [c for c in self._closing if c not in waiting or _close_once(c).under_way()]
+        if error is not None:
+            raise error
 
     async def _maybe_checkpoint_wal(self) -> None:
         """Esegue ``PRAGMA wal_checkpoint(PASSIVE)`` a intervallo grosso.
