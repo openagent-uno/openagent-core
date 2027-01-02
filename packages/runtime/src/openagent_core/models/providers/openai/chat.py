@@ -220,8 +220,9 @@ class OpenAIChat(Model):
         client = self.get_async_client()
         if not bound:
             if getattr(self, "_openagent_account_routes", None) is None:
-                from .prefix_warmup import prime_local_prefix
+                from .prefix_warmup import local_review_params, prime_local_prefix
                 await prime_local_prefix(client, params)
+                params = local_review_params(client, params)
             yield await client.chat.completions.create(**params)
             return
         exact_model_headers(model_ref, str(client.base_url))

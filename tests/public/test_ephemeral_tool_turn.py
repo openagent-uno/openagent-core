@@ -272,3 +272,71 @@ class EphemeralTurns(unittest.IsolatedAsyncioTestCase):
 
         turn = EphemeralToolTurn(Script(answer()), NoTools())
         self.assertEqual((await turn.run(request(max_tool_calls=0), context())).tool_calls, 0)
+
+
+class DeliveryChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_one_repair_keeps_original_limits_authority_and_accounting(self):
+        seen = []
+
+        async def verify(ctx, candidate):
+            self.assertEqual(ctx, context())
+            seen.append(candidate)
+            return candidate.tool_calls == 2
+
+        class Counted(Script):
+            async def reply(self, ctx, messages, tools):
+                if len(self.steps) == 2:
+                    self_check = [row["role"] for row in messages]
+                    assert self_check == ["system", "user", "assistant", "tool", "assistant", "user"]
+                return EphemeralProviderReply(await super().reply(ctx, messages, tools), usage={"total_tokens": 2})
+
+        tools = Tools()
+        provider = Counted(answer(call()), answer(), answer(call("next")), answer())
+        result = await EphemeralToolTurn(provider, tools, verify=verify, allow_repair=True).run(
+            request(max_tool_calls=2), context())
+        self.assertEqual([x.total_tokens for x in seen], [4, 8])
+        self.assertEqual(result, seen[-1])
+        self.assertEqual([key for _, _, key in tools.calls], [context().call_key(1), context().call_key(2)])
+
+    async def test_bounded_fail_closed_without_replaying_calls(self):
+        for verdict, repair, expected, remaining in (
+            (False, False, "verification_failed", 2), (False, True, "verification_failed", 1),
+            (None, True, "verification_failed", 2), (1, True, "verification_failed", 2),
+            (Exception(SECRET), True, "verification_unavailable", 2),
+        ):
+            async def verify(ctx, candidate):
+                if isinstance(verdict, Exception):
+                    raise verdict
+                return verdict
+
+            provider, tools = Script(answer(call()), answer(), answer(), answer()), Tools()
+            with self.assertRaisesRegex(EphemeralTurnError, expected) as caught:
+                await EphemeralToolTurn(provider, tools, verify=verify, allow_repair=repair).run(request(), context())
+            self.assertEqual(len(tools.calls), 1)
+            self.assertEqual(len(provider.steps), remaining)
+            self.assertNotIn(SECRET, str(caught.exception))
+
+    async def test_repair_cannot_spend_another_tool_budget(self):
+        async def verify(*args):
+            return False
+
+        tools = Tools()
+        provider = Script(answer(call()), answer(), answer(call("again")))
+        with self.assertRaisesRegex(EphemeralTurnError, "tool_budget_exhausted"):
+            await EphemeralToolTurn(provider, tools, verify=verify, allow_repair=True).run(
+                request(max_tool_calls=1), context())
+        self.assertEqual(len(tools.calls), 1)
+
+    async def test_thinking_is_explicit_only_for_compatible_provider(self):
+        for setting in (True, False, None):
+            provider = OpenAIChatTurnProvider("http://localhost/v1/chat/completions", "model",
+                                              template_thinking=setting)
+            with patch("openagent_core.ephemeral._request_json", return_value={
+                "choices": [{"message": answer(), "finish_reason": "stop"}],
+            }) as send:
+                await provider.reply(context(), [], ())
+                body = send.await_args.args[2]
+                if setting is None:
+                    self.assertNotIn("chat_template_kwargs", body)
+                else:
+                    self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": setting})

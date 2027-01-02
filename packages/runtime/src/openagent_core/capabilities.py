@@ -640,6 +640,11 @@ class CapabilityCatalog:
         binding = self._refs.get(tool_ref) if isinstance(tool_ref, str) else None
         return binding[0].source_id if binding is not None else None
 
+    def reference_name(self, tool_ref: str) -> str | None:
+        """Bound operation name for result formatting only. Grants no access."""
+        binding = self._refs.get(tool_ref) if isinstance(tool_ref, str) else None
+        return binding[1].name if binding is not None else None
+
     def reference_target(self, tool_ref: str) -> tuple[str, str, dict[str, str]] | None:
         """Display a known computer binding. As with reference_source this grants no access."""
         binding = self._refs.get(tool_ref) if isinstance(tool_ref, str) else None

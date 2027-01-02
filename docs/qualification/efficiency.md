@@ -440,3 +440,30 @@ returned zero hits. The model answered UNKNOWN. The same three conversations
 with the 1.2.27 file index change returned the exact code in 4.2 seconds.
 The regression test also checks an edit and a deletion against a warm
 index. It failed on 1.2.26 and passed with the change.
+
+## Core 1.2.28
+
+[Workbench](../../benchmarks/workbench/README.md) runs 30 synthetic JSON jobs
+per seed. It checks the files outside a disposable container. These jobs
+measure structured transformations. They do not measure conversational
+recall, code repair or the truth of a free-form explanation.
+
+In the development run (seed 471, one local 35B service on Windows, WSL
+containers), Pi and Hermes each solved 29/30, with median process wall
+times of 4.894 and 18.334 seconds. The former inverted a conversion and
+wrapped a number in an object. The latter stopped a streak seven rows early.
+The isolated product adapter with an explicit 512-byte preview solved
+30/30 in a median 6.512 seconds. It won 8 of 29 paired times against Pi
+and all 29 against Hermes. It had a median four model calls against three
+and four respectively. This was a separate pass on the same host. It
+used an ephemeral engine and shell authority in a disposable guest. It
+did not start a durable server or provide personal memory. The prompt was
+tuned on the development data. These are exploratory timings from source
+images, with shared engine cache and per-client generation defaults.
+
+A separate full-server run encountered an interrupted WSL environment.
+Complete files were retained and partial records separated before resuming.
+The full server made the same conversion error as Pi. A shell exit status
+or valid JSON alone does not verify units. Where a host knows the required
+invariants, it can now supply a verifier before releasing an ephemeral result.
+No reference answer or grading callback is supplied in Workbench.

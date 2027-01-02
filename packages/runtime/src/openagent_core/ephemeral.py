@@ -8,7 +8,7 @@ import math
 from contextvars import ContextVar
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
@@ -224,9 +224,13 @@ class OpenAIChatTurnProvider:
     """An explicit chat-completions endpoint. Sends store=false with no continuity handles."""
 
     def __init__(self, endpoint: str, model: str, *, bearer: str = "", auth_scheme: AuthScheme = "bearer",
+                 template_thinking: bool | None = None,
                  on_quota: Callable[[Mapping[str, str]], None] | None = None):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("A model is required")
+        if template_thinking is not None and type(template_thinking) is not bool:
+            raise ValueError("template_thinking must be boolean")
+        self.template_thinking = template_thinking
         self.endpoint, self.model = trusted_http_url(endpoint), model
         self._headers = provider_headers(bearer, auth_scheme)
         self._on_quota = on_quota
@@ -234,6 +238,8 @@ class OpenAIChatTurnProvider:
     async def reply(self, context: EphemeralTurnContext, messages: list[dict],
                     tools: tuple[ToolDefinition, ...]) -> Mapping[str, Any]:
         body = _chat_body(self.model, messages, tools)
+        if self.template_thinking is not None:
+            body["chat_template_kwargs"] = {"enable_thinking": self.template_thinking}
         # Custom compatible endpoints keep their own defaults.
         from urllib.parse import urlsplit
         if urlsplit(self.endpoint).hostname == "api.openai.com":
@@ -365,7 +371,14 @@ def _prepare_calls(calls: list, definitions: dict[str, ToolDefinition], used_ids
 class EphemeralToolTurn:
     """One bounded turn. No Runtime, database, journal, vault, provider session or automatic replay."""
 
-    def __init__(self, provider: EphemeralTurnProvider, tools: EphemeralToolPort):
+    def __init__(self, provider: EphemeralTurnProvider, tools: EphemeralToolPort, *,
+                 verify: Callable[[EphemeralTurnContext, EphemeralTurnResult], Awaitable[bool]] | None = None,
+                 allow_repair: bool = False):
+        # The host owns the check. Never expose a validator, diagnostic or
+        # expected answer to a model or let a prompt choose the repair budget.
+        if type(allow_repair) is not bool or (allow_repair and verify is None):
+            raise ValueError("Repair requires an explicit verifier")
+        self.verify, self.allow_repair = verify, allow_repair
         self.provider, self.tools = provider, tools
 
     async def run(self, request: EphemeralTurnRequest, context: EphemeralTurnContext) -> EphemeralTurnResult:
@@ -430,6 +443,7 @@ class EphemeralToolTurn:
         catalog = tuple(definitions.values())
         _encode(_wire_tools(catalog))
         used_ids = set()
+        repairing = False
         consumed = 0
         totals: dict[str, int] | None = None
         while True:
@@ -449,7 +463,27 @@ class EphemeralToolTurn:
             if not calls:
                 if not content or not content.strip():
                     raise EphemeralTurnError("empty_provider_message")
-                return EphemeralTurnResult(content, consumed, **totals)
+                candidate = EphemeralTurnResult(content, consumed, **totals)
+                if self.verify is None:
+                    return candidate
+                try:
+                    valid = await self.verify(context, candidate)
+                except Exception:
+                    raise EphemeralTurnError("verification_unavailable") from None
+                if valid is True:
+                    return candidate
+                if valid is not False or repairing or not self.allow_repair:
+                    raise EphemeralTurnError("verification_failed")
+                repairing = True
+                messages.extend([
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": (
+                        "The host check did not accept the result. Inspect the existing outcome "
+                        "against the original request and correct only what is wrong. Never replay "
+                        "an action with uncertain effects. No new permissions are granted.")},
+                ])
+                _encode(messages)
+                continue
             if len(calls) > request.max_tool_calls - consumed:
                 raise EphemeralTurnError("tool_budget_exhausted")
             pending = _prepare_calls(calls, definitions, used_ids)

@@ -61,3 +61,33 @@ explicit `allow_anonymous` and still go through the same grant resolver.
 `response_limit_bytes` bounds each streamed MCP response. The host remains
 responsible for deciding which services and tools each principal may use and
 for retaining any operation receipts.
+
+## Host verification before delivery
+
+Supply an async `verify(context, candidate)` to `EphemeralToolTurn` when the
+caller can check the actual outcome. The callback runs under the original
+turn timeout, before optional assessment. Only a literal `True` accepts
+the answer. An exception yields `verification_unavailable` and an invalid
+verdict yields `verification_failed`. The host must authorize its reads,
+use bounded checks and treat output as untrusted. Neither expected data
+nor validator diagnostics enter the conversation.
+
+By default a rejection ends the turn. For a disposable, reversible task,
+`allow_repair=True` allows one correction after a literal `False`. The
+model sees a fixed rejection notice. It retains the original conversation,
+call IDs, ordinal keys, allowlist, remaining tool budget and token accounting.
+The correction can call tools again. Keep it disabled for external effects,
+uncertain writes or any operation where another action is unsafe.
+
+```python
+async def check(context, candidate):
+    receipt = await host.read_authorized_receipt(context)
+    return candidate.tool_calls > 0 and receipt.matches_requested_state
+
+turn = EphemeralToolTurn(provider, tools, verify=check)
+```
+
+For compatible local engines only, `OpenAIChatTurnProvider(..., template_thinking=False)`
+sets `chat_template_kwargs.enable_thinking` to false. Omit the argument on
+other endpoints. The default leaves the field out of the request. This is
+a provider setting and also applies to an optional assessment by that provider.

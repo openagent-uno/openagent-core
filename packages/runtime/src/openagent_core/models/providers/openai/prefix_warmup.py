@@ -61,3 +61,17 @@ async def _prime(client, params):
     async with asyncio.timeout(30):
         response = await client.with_options(max_retries=0).chat.completions.create(**request)
     _LOG.info("Local prefix warmup input tokens=%s", getattr(response.usage, "prompt_tokens", None))
+
+
+def local_review_params(client, params):
+    """Opt in only for a dedicated compatible endpoint and a live memory child."""
+    from openagent_core.core.review_run import current
+    run = current.get()
+    if not getattr(run, "memory_review", False) or run.closed:
+        return params
+    endpoint = getenv("OPENAGENT_LOCAL_REVIEW_NO_THINK_URL")
+    if (not endpoint or str(client.base_url).rstrip("/") != endpoint.rstrip("/")
+            or params.get("extra_headers") or params.get("extra_body")
+            or params.get("reasoning_effort") is not None):
+        return params
+    return {**params, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}

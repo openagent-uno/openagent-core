@@ -1184,6 +1184,27 @@ def _without_echo(envelope: dict[str, Any]) -> Any:
     return plain if plain.keys() | {"isError"} != envelope.keys() | {"isError"} else envelope
 
 
+def _command_issue(name: str | None, envelope: Any) -> str | None:
+    """Inspect only a foreground shell receipt, never text within stdout."""
+    if name not in ("shell_exec", "shell_shell_exec") or not isinstance(envelope, dict):
+        return None
+    if envelope.get("isError"):
+        return None
+    receipt = envelope.get("structuredContent", envelope)
+    if not isinstance(receipt, dict) or not {"stdout", "stderr", "exit_code"} <= receipt.keys():
+        return None
+    code = receipt["exit_code"]
+    if receipt.get("timed_out") is True:
+        return "Command timed out."
+    if receipt.get("signal"):
+        return "Command stopped by signal."
+    if type(code) is int and code != 0:
+        return f"Nonzero exit ({code}). Check whether this was expected."
+    if receipt.get("truncated_stdout") is True or receipt.get("truncated_stderr") is True:
+        return "Command output incomplete. Check missing evidence with a bounded read."
+    return None
+
+
 async def _model_visible_result(envelope: Any, *, video_frame_extractor=None, target=None) -> Any:
     """Give the model MCP images and opt-in video frames without altering the wire envelope.
 
@@ -1360,8 +1381,20 @@ def build_runtime_toolkit(*, pool: Any | None = None) -> Any:
                 async with in_request_order(catalog.ordered_source(tool_ref)):
                     value = await catalog.call_tool(tool_ref, arguments, context, call_id=invocation)
                 envelope = coerce_mcp_result_to_jsonable(value)
+                issue = _command_issue(catalog.reference_name(tool_ref), envelope)
                 result = pages.first(envelope, context=context, tool_ref=tool_ref, invocation=invocation)
-                return await present_result(result, target)
+                visible = await present_result(result, target)
+                if issue and isinstance(visible, (dict, str)):
+                    from openagent_core.mcp._runtime.function import ToolResult
+                    # Keep pagination and destination. This status is for the model
+                    # and its execution trace only. Never replay a command.
+                    shown = visible if isinstance(visible, str) else _json_dump(visible)
+                    return ToolResult(
+                        content=issue + " Verify the outcome before reporting success. "
+                                "Do not blindly repeat writes.\n" + shown,
+                        mcp_result={"isError": True},
+                    )
+                return visible
         except PreDispatchReferenceError as error:
             # An observer may make another lookup after the requested tool
             # already executed. Only this invocation's admission is actionable.

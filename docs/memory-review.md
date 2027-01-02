@@ -523,3 +523,24 @@ rules, host policy, identity, date, vault instructions and third-party blocks.
 It skips the built-in directions for foreground operations such as scheduling,
 delegation, history, file delivery and computer control. The runtime still
 checks the tool allowlist independently of the prompt.
+
+### Idle acknowledgments
+
+An isolated greeting or courtesy exchange such as “Grazie!” followed by
+“Prego.” has no new fact to index. The journal cursor can pass this pair
+without a model request. The test uses an exact list for both complete
+messages. A decision, correction, extra sentence, additional message,
+truncation notice, saved marker or tool status keeps the normal review.
+Other pending turns still run. This saves no inference on a substantive task.
+
+### Optional local reasoning control
+
+On a dedicated engine that supports the chat template switch, the host may
+set `OPENAGENT_LOCAL_REVIEW_NO_THINK_URL` to its exact Chat Completions base
+URL (including /v1). This requests `chat_template_kwargs.enable_thinking=false`
+only for live memory reviews on that async endpoint. Ordinary turns,
+skill reviews, account routes, explicit reasoning effort, custom headers
+and custom request bodies keep their own settings. The default is off.
+An incompatible endpoint can reject this request. Remove the setting to
+restore the provider default. Compare recall as well as model time before
+enabling the switch.

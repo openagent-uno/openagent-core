@@ -288,6 +288,42 @@ class CatalogAdapters(unittest.IsolatedAsyncioTestCase):
                 await named(source_ref="forms", tool_name="submit", args={"key": 1, "other": 2})
         self.assertEqual(len(self.calls), 2)
 
+    async def test_command_receipts_reach_model_before_next_decision(self):
+        from openagent_core.mcp._runtime.function import ToolResult
+        receipt = {"stdout": "exit_code: 3", "stderr": "", "exit_code": 0}
+
+        async def execute(arguments, context):
+            self.calls.append(arguments)
+            return {"content": [{"type": "text", "text": json.dumps(receipt)}],
+                    "structuredContent": dict(receipt), "isError": False}
+
+        names = ("shell_shell_exec", "shell_exec", "lookup")
+        source = FunctionSource(tuple(ToolDefinition(n, n, {"type": "object"}) for n in names),
+                                dict.fromkeys(names, execute))
+        self.catalog.register("fixture", source, source, target_label="Fixture")
+        call = build_runtime_toolkit(pool=self.pool).async_functions["tool_search_call_tool"].entrypoint
+        with execution_scope(self.runtime, self.context, "run"):
+            refs = {t.name: t.tool_ref for t in await self.catalog.discover(self.context)
+                    if t.source_id == "fixture"}
+            self.assertEqual(await call(tool_ref=refs["shell_exec"]), receipt)
+            receipt["exit_code"] = 1
+            self.assertEqual(await call(tool_ref=refs["lookup"]), receipt)
+            for name, changes, message in (
+                ("shell_shell_exec", {}, "Nonzero exit"),
+                ("shell_exec", {"exit_code": None, "signal": "KILL"}, "signal"),
+                ("shell_exec", {"timed_out": True}, "timed out"),
+                ("shell_exec", {"timed_out": False, "exit_code": 0, "signal": None,
+                                "truncated_stdout": True}, "incomplete"),
+            ):
+                receipt.update(changes)
+                result = await call(tool_ref=refs[name])
+                self.assertIsInstance(result, ToolResult)
+                self.assertTrue(result.mcp_result["isError"])
+                self.assertIn(message, result.content)
+                self.assertIn(receipt["stdout"], result.content)
+                self.assertFalse(self.runtime.events[-1][3]["result"]["isError"])
+            self.assertEqual(len(self.calls), 6)
+
     async def test_stale_reference_unreadable_preview_and_tool_budget_end_on_an_answer_pass(self):
         import httpx
         from openai import AsyncOpenAI

@@ -992,6 +992,23 @@ class OpenTurns:
     saved: int
 
 
+# Only an isolated exchange with no tool activity and no factual payload.
+# Decisions (including "yes"/"no"), corrections and mixed turns always go
+# through the regular reviewer. Never use a prefix match on a journal entry.
+_COURTESIES = frozenset({
+    "hi", "hello", "thanks", "thank you", "you're welcome", "you’re welcome",
+    "ciao", "grazie", "grazie mille", "prego", "di niente",
+    "merci", "bonjour", "gracias", "hola", "danke", "hallo",
+})
+
+
+def _courtesy(lines: list[str]) -> bool:
+    return (len(lines) == 2 and lines[0].startswith("USER: ")
+            and lines[1].startswith("ASSISTANT: ")
+            and all(line.partition(": ")[2].strip().rstrip("!.").casefold() in _COURTESIES
+                    for line in lines))
+
+
 async def open_turns(db: Any, session_id: str, key: str, after: int, barrier: int = 0) -> OpenTurns:
     """The next turns of one principal that still owe a review, whole.
 
@@ -1041,6 +1058,8 @@ async def open_turns(db: Any, session_id: str, key: str, after: int, barrier: in
             if saved:
                 lines.append(_SAVED_IN_TURN)
             body = "\n\n".join(line for line in lines if line.strip()) if mine else None
+            if mine and _courtesy(lines):
+                body = None
             groups.append((int(event.get("seq") or 0), body, saved))
             lines, user, foreign = [], False, False
     parts: list[str] = []
@@ -1199,7 +1218,7 @@ async def run_review(*, agent: Any, db: Any, session_id: str, key: str, owner: s
         except Exception:  # noqa: BLE001 - the request cap below still bounds the review
             window = None
     run = review_run.ReviewRun(model, {}, window, max_requests=REVIEW_MAX_REQUESTS,
-                               max_output_tokens=REVIEW_MAX_OUTPUT_TOKENS)
+                               max_output_tokens=REVIEW_MAX_OUTPUT_TOKENS, memory_review=True)
     result = None
     if read is not None:
         read(len(turns.text))

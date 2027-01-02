@@ -4215,3 +4215,20 @@ def test_review_keeps_vault_and_unknown_module_policy():
     custom = PromptBlock("core.tools", "1", "Do not store addresses", "extension")
     scheduler = PromptBlock("module.scheduler", "2", "Schedule", "openagent-module-scheduler")
     assert memory_review.review_blocks((vault, tools, custom, scheduler)) == (vault, custom)
+
+
+@pytest.mark.asyncio
+async def test_courtesy_without_evidence_advances_without_inference(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        await write_turn(c, " Grazie! ", "Prego.")
+        first = await memory_review.open_turns(c.db, "s", KEY, 0)
+        assert not first.text and first.through > 0
+        await write_turn(c, "Thanks", "You're welcome!")
+        await write_turn(c, "Hello", "Hi", tools=("unknown",))
+        await write_turn(c, "Thanks, prefer weekly", "Hi")
+        await write_turn(c, "Grazie", "Prego. Scadenza venerdì.")
+        await write_turn(c, "Yes", "Thanks")
+        await write_turn(c, "Hello", "Hello", saved=True)
+        turns = await memory_review.open_turns(c.db, "s", KEY, first.through)
+        assert turns.turns == 5 and turns.saved == 1
+        assert "prefer weekly" in turns.text and "venerdì" in turns.text

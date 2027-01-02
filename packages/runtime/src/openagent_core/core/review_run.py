@@ -18,8 +18,9 @@ class ReviewStopped(RuntimeError):
 
 
 class ReviewRun:
-    def __init__(self, model, config, window=None, *, max_requests=16, max_output_tokens=None):
+    def __init__(self, model, config, window=None, *, max_requests=16, max_output_tokens=None, memory_review=False):
         self.model = model
+        self.memory_review = memory_review
         # No request is sent past either bound. The output bound counts what
         # earlier requests wrote: it cannot cut the response in progress.
         self.max_requests = max_requests

@@ -1,6 +1,8 @@
 <!-- Concrete host labels in this historical record are anonymized; original bytes and hashes are retained in the protected operator audit. -->
 # OpenAgent core
 
+[Core 1.2.28](docs/releases/v1.2.28.md) adds host verification for ephemeral turns and checks shell receipts before reporting.
+
 [Core 1.2.27](docs/releases/v1.2.27.md) makes notes saved by a file tool visible to the next vault search.
 
 [Core 1.2.26](docs/releases/v1.2.26.md) gives foreground requests priority over memory reviews and supports optional local prefix warming.
