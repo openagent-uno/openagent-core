@@ -340,3 +340,49 @@ class DeliveryChecks(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("chat_template_kwargs", body)
                 else:
                     self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": setting})
+
+
+class ArtifactDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_complete_batch_and_accounting(self):
+        async def verify(ctx, result):
+            self.assertEqual(ctx, context())
+            self.assertEqual(result.tool_calls, 2)
+            return True
+
+        script = Script(EphemeralProviderReply(answer(call(), call("c2")), usage={"total_tokens": 19}))
+        result = await EphemeralToolTurn(script, Tools(), verify=verify, artifact_reply="Saved").run(request(), context())
+        self.assertEqual((result.text, result.total_tokens), ("Saved", 19))
+
+    async def test_one_correction_only_and_no_unverified_text(self):
+        with self.assertRaises(ValueError):
+            EphemeralToolTurn(Script(), Tools(), artifact_reply="Saved")
+        for value, count in [(False, 2), (1, 1), (None, 1)]:
+            async def verify(ctx, result):
+                return value
+            tools = Tools()
+            script = Script(answer(call()), answer(call("next")), answer(call("third")))
+            with self.assertRaisesRegex(EphemeralTurnError, "verification_failed"):
+                await EphemeralToolTurn(script, tools, verify=verify, allow_repair=True,
+                                        artifact_reply="Saved").run(request(), context())
+            self.assertEqual(len(tools.calls), count)
+        with self.assertRaisesRegex(EphemeralTurnError, "verification_failed"):
+            await EphemeralToolTurn(Script(answer()), Tools(), verify=verify, artifact_reply="Saved").run(request(), context())
+
+    def test_strategy_is_bounded_static_guidance(self):
+        from openagent_core.task_strategy import Strategy, guidance, select_strategy
+        self.assertEqual(guidance("ciao"), "")
+        for text, expected in (("fix the code", Strategy.CODE), ("analizza i log", Strategy.DIAGNOSE),
+                               ("scrivi report.json", Strategy.TRANSFORM), ("triage inbox", Strategy.TRIAGE)):
+            self.assertEqual(select_strategy(text), expected)
+            self.assertNotIn(SECRET, guidance(text + SECRET + " " + text))
+
+    async def test_artifact_checks_do_not_retry_an_unknown_outcome(self):
+        async def verify(*args):
+            raise RuntimeError(SECRET)
+        tools = Tools()
+        script = Script(answer(call()), answer(call("again")))
+        with self.assertRaisesRegex(EphemeralTurnError, "verification_unavailable") as error:
+            await EphemeralToolTurn(script, tools, verify=verify, allow_repair=True,
+                                    artifact_reply="Saved").run(request(), context())
+        self.assertNotIn(SECRET, str(error.exception))
+        self.assertEqual(len(tools.calls), 1)

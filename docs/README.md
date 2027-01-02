@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.29](releases/v1.2.29.md) adds verified artifact delivery and task-specific guidance.
+
 [Core 1.2.28](releases/v1.2.28.md) adds host verification for ephemeral turns and checks shell receipts before reporting.
 
 [Core 1.2.27](releases/v1.2.27.md) makes notes saved by a file tool visible to the next vault search.

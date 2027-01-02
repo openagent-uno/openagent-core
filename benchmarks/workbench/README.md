@@ -61,3 +61,20 @@ for **every** participant. Set `RACE_DIRECT=1` for the runner to request that
 same template setting in the preview and transform adapters. Check actual
 reasoning token counters in receipts. Never compare a tuned participant
 against a control running under a different reasoning policy.
+
+## Additional families and artifact-only mode
+
+Set `WORKBENCH_EXTENDED=1` for the runner, series and report processes
+to select eight additional families. Use a fresh evidence root per suite.
+These cover grouped inventory, half-open intervals, per-item rounding,
+quoted messages, frequency ties, multiset subtraction, overnight spans
+and missing observations. Records vary by seed. The prompts and grading
+rules do not. Inspect failures where the intended scalar shape was implicit.
+The evaluator treats a scalar wrapped in an object as an incorrect shape.
+
+The `routed` adapter uses `ROUTED_IMAGE`, a product with automatic
+isolated task selection and artifact-only delivery. The host supplies
+authorized input and output filenames. No semantic validator or expected
+answer is passed to the agent. The external checker grades the full file.
+A host receipt replaces the model's final prose. Never compare the time
+with the ordinary authenticated chat path as if those services were equal.

@@ -1920,6 +1920,8 @@ class Agent:
         # ``session_id`` appends a ``<session-id>`` tag so the LLM can
         # call tools that operate on its own session (e.g. pin_session).
         system = await self._compose_run_prompt(session_id=session_id)
+        from openagent_core.task_strategy import guidance
+        system += guidance(message)
         from openagent_core import session_goal as _session_goal
         system, goal_revision = await _session_goal.snapshot(self._db, session_id, system)
 
@@ -2372,6 +2374,8 @@ class Agent:
         """
         await _status("Loading context...")
         system = await self._compose_run_prompt(session_id=session_id)
+        from openagent_core.task_strategy import guidance
+        system += guidance(message)
         from openagent_core import session_goal as _session_goal
         system, goal_revision = await _session_goal.snapshot(self._db, session_id, system)
 
@@ -3121,6 +3125,8 @@ class Agent:
         await self.initialize()
 
         system = await self._compose_run_prompt(session_id=session_id)
+        from openagent_core.task_strategy import guidance
+        system += guidance(message)
         messages: list[dict[str, Any]] = [{"role": "user", "content": message}]
 
         async for chunk in self.model.stream(messages, system=system):

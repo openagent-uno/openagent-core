@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import itertools
 import json
+import os
 import random
 import statistics
 
@@ -405,9 +406,12 @@ def unique(pairs):
 
 
 def suite(seed):
+    workload = cases
+    if os.environ.get("WORKBENCH_EXTENDED") == "1":
+        from extended import cases as workload
     return {
         name: (json.dumps(data, sort_keys=True), prompt, answer)
-        for name, data, prompt, answer in cases(seed)
+        for name, data, prompt, answer in workload(seed)
     }
 
 

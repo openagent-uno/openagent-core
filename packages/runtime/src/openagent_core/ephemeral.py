@@ -373,11 +373,17 @@ class EphemeralToolTurn:
 
     def __init__(self, provider: EphemeralTurnProvider, tools: EphemeralToolPort, *,
                  verify: Callable[[EphemeralTurnContext, EphemeralTurnResult], Awaitable[bool]] | None = None,
-                 allow_repair: bool = False):
+                 allow_repair: bool = False, artifact_reply: str | None = None):
         # The host owns the check. Never expose a validator, diagnostic or
         # expected answer to a model or let a prompt choose the repair budget.
         if type(allow_repair) is not bool or (allow_repair and verify is None):
             raise ValueError("Repair requires an explicit verifier")
+        if artifact_reply is not None and (
+            verify is None or not isinstance(artifact_reply, str) or not artifact_reply.strip()
+            or len(artifact_reply) > 1024
+        ):
+            raise ValueError("Artifact delivery requires a verifier and a short host reply")
+        self.artifact_reply = artifact_reply
         self.verify, self.allow_repair = verify, allow_repair
         self.provider, self.tools = provider, tools
 
@@ -461,6 +467,9 @@ class EphemeralToolTurn:
             if (content is not None and not isinstance(content, str)) or not isinstance(calls, list):
                 raise EphemeralTurnError("invalid_provider_message")
             if not calls:
+                if self.artifact_reply is not None:
+                    # Only a completed tool batch can produce an artifact.
+                    raise EphemeralTurnError("verification_failed")
                 if not content or not content.strip():
                     raise EphemeralTurnError("empty_provider_message")
                 candidate = EphemeralTurnResult(content, consumed, **totals)
@@ -505,3 +514,19 @@ class EphemeralToolTurn:
                 outstanding.clear()
                 messages.append({"role": "tool", "tool_call_id": ident, "content": encoded})
             _encode(messages)
+
+            if self.artifact_reply is not None:
+                candidate = EphemeralTurnResult(self.artifact_reply, consumed, **totals)
+                try:
+                    valid = await self.verify(context, candidate)
+                except Exception:
+                    raise EphemeralTurnError("verification_unavailable") from None
+                if valid is True:
+                    return candidate
+                if valid is not False or repairing or not self.allow_repair or consumed >= request.max_tool_calls:
+                    raise EphemeralTurnError("verification_failed")
+                repairing = True
+                messages.append({"role": "user", "content": (
+                    "The artifact check failed. Correct only the requested output using the original input. "
+                    "Do not repeat uncertain actions. No new permissions are granted.")})
+                _encode(messages)

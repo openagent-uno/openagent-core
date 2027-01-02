@@ -16,7 +16,15 @@ MODEL = os.environ["RACE_MODEL"]
 
 
 def main(agent, task, n):
-    if agent not in {"transform", "isolated", "preview", "openagent", "pi", "hermes"}:
+    if agent not in {
+        "routed",
+        "transform",
+        "isolated",
+        "preview",
+        "openagent",
+        "pi",
+        "hermes",
+    }:
         raise ValueError("Unknown agent")
     case = suite(n)[task]
     run = f"vx-{agent}-{task}-{n}"
@@ -63,7 +71,7 @@ def main(agent, task, n):
             )
         )
         cmd = f'mkdir -p ~/.pi/agent && cp /in/models.json ~/.pi/agent/ && cd /work && pi -p --no-session --provider race --model {shlex.quote(MODEL)} "$(cat /in/message.txt)"'
-    elif agent in {"transform", "isolated", "preview"}:
+    elif agent in {"routed", "transform", "isolated", "preview"}:
         (i / "invoke.py").write_text("""
 import asyncio, json, pathlib, sys
 from openagent_server.isolated_task import run_isolated_task
@@ -72,7 +80,8 @@ result = asyncio.run(run_isolated_task(
     endpoint=sys.argv[1], model=sys.argv[2], workspace=pathlib.Path("/work"),
     message=pathlib.Path("/in/message.txt").read_text(),
     grant_sandbox_shell=True, json_output="result.json",
-    transform_json=sys.argv[3:4] == ["transform"],
+    **({"auto_route": True, "artifact_only": True} if sys.argv[3:4] == ["routed"]
+       else {"transform_json":sys.argv[3:4]==["transform"]}),
     template_thinking=False if "--direct" in sys.argv[4:] else None,
     preview_input="input.json" if len(sys.argv) >= 4 else None,
 ))
@@ -86,7 +95,7 @@ pathlib.Path("/out/result.json").write_text(json.dumps({"text": result.text}))
                 MODEL,
             ]
         )
-        if agent in {"preview", "transform"}:
+        if agent in {"preview", "transform", "routed"}:
             cmd += " " + agent
             if os.environ.get("RACE_DIRECT") == "1":
                 cmd += " --direct"
@@ -146,6 +155,7 @@ pathlib.Path("/out/result.json").write_text(json.dumps({"text": result.text}))
     image = {
         "pi": "race-pi",
         "hermes": "race-hermes-pyc",
+        "routed": os.environ.get("ROUTED_IMAGE"),
         "openagent": os.environ.get("IMAGE"),
         "isolated": os.environ.get("ISOLATED_IMAGE"),
         "preview": os.environ.get("PREVIEW_IMAGE"),

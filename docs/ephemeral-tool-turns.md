@@ -91,3 +91,19 @@ For compatible local engines only, `OpenAIChatTurnProvider(..., template_thinkin
 sets `chat_template_kwargs.enable_thinking` to false. Omit the argument on
 other endpoints. The default leaves the field out of the request. This is
 a provider setting and also applies to an optional assessment by that provider.
+
+## Artifact delivery
+
+For a tool-only operation, a caller can pass a fixed `artifact_reply` and
+an async `verify` to `EphemeralToolTurn`. After a complete tool batch the
+host must independently check the expected outcome and return exactly
+True. The runner then returns the fixed message without a final model
+request. The verifier receives that host message and the cumulative counters,
+not a model's description of success. Never rely on counters alone. Inspect
+the effect and the tool receipt using caller-owned state.
+
+A text-only proposal fails. Explicit False allows at most one correction
+when enabled, within the original time, authority and tool limits. A verifier
+exception or unknown verdict cannot trigger a retry. Optional response
+assessment still makes an extra request. Do not select this mode for
+conversational responses or uncertain non-repeatable effects.

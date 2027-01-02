@@ -1,5 +1,6 @@
 import json
 import tempfile
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from tasks import check, suite
 
 
 class Grading(unittest.TestCase):
+    @patch.dict("os.environ", WORKBENCH_EXTENDED="0")
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as root:
             work = Path(root)
@@ -42,3 +44,20 @@ class Grading(unittest.TestCase):
             p.unlink()
             p.symlink_to(work / "input.json")
             self.assertFalse(check(work, ('{"k":1}', "", {"k": 1})))
+
+
+class AdditionalFamilies(unittest.TestCase):
+    def test_distinct_and_roundtrip(self):
+
+        with (
+            patch.dict("os.environ", WORKBENCH_EXTENDED="1"),
+            tempfile.TemporaryDirectory() as root,
+        ):
+            a, b = suite(3743), suite(5701)
+            self.assertEqual(len(a), 8)
+            for name, case in a.items():
+                self.assertNotEqual(case[0], b[name][0])
+                work = Path(root)
+                (work / "input.json").write_text(case[0])
+                (work / "result.json").write_text(json.dumps(case[2]))
+                self.assertTrue(check(work, case))
