@@ -47,14 +47,17 @@ async def _prime(client, params):
     ])
     if params.get("tools"):
         request["tools"] = params["tools"]
-    # One digest per SDK client. Record the attempt before yielding to
+    from openagent_core.runtime import current_runtime
+    # Some hosts construct a new client per conversation. Remember only a
+    # digest on the owning runtime. Record the attempt before yielding to
     # prevent concurrent first turns or an unavailable cache from flooding it.
-    key = hashlib.sha256(json.dumps(request, ensure_ascii=False).encode()).digest()
+    scope = current_runtime() or client
+    key = hashlib.sha256(json.dumps([endpoint, request], ensure_ascii=False).encode()).digest()
     now = time.monotonic()
-    previous, expires = getattr(client, "_oa_prefix_attempt", (None, 0))
+    previous, expires = getattr(scope, "_oa_prefix_attempt", (None, 0))
     if previous == key and now < expires:
         return
-    client._oa_prefix_attempt = key, now + 3600
+    scope._oa_prefix_attempt = key, now + 3600
     async with asyncio.timeout(30):
         response = await client.with_options(max_retries=0).chat.completions.create(**request)
     _LOG.info("Local prefix warmup input tokens=%s", getattr(response.usage, "prompt_tokens", None))

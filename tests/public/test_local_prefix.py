@@ -11,6 +11,8 @@ from openagent_core.core.review_run import current
 
 @pytest.mark.asyncio
 async def test_local_prefix_is_explicit_stable_and_separate(monkeypatch):
+    runtime = SimpleNamespace()
+    monkeypatch.setattr("openagent_core.runtime.current_runtime", lambda: runtime)
     create = AsyncMock()
     client = SimpleNamespace(base_url="http://localhost:9000/v1/",
                              chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
@@ -40,6 +42,8 @@ async def test_local_prefix_is_explicit_stable_and_separate(monkeypatch):
     assert params == original
     params["messages"][0]["content"] += "other session"
     await warm.prime_local_prefix(client, params)
+    other = SimpleNamespace(base_url=client.base_url, with_options=client.with_options)
+    await warm.prime_local_prefix(other, params)
     assert create.await_count == 1
     create.side_effect = TimeoutError()
     await warm.prime_local_prefix(client, dict(params, tools=[]))
