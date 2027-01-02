@@ -1114,7 +1114,7 @@ async def run_review(*, agent: Any, db: Any, session_id: str, key: str, owner: s
     ``devices`` are the devices these turns name: no turn from before access
     was withdrawn from one of them is read. ``wanted`` says whether the
     review is still asked for: one that finishes after it was told to stop
-    stores nothing and is ``stopped``. ``read`` is told how many characters
+    stores no position and is ``stopped``. ``read`` is told how many characters
     of transcript this run sends.
     """
     from openagent_core.capabilities import only_tools
@@ -1530,7 +1530,7 @@ async def revoke_device(db: Any, device_id: str, revocation_epoch: int | None = 
         dropped.append(pending)
         elog("memory_review.revoked", session_id=pending.session_id)
     # Told to stop before anything is awaited; whatever one of them still
-    # does, it stores nothing (``_Coordinator._run``).
+    # does, it stores no position (``_Coordinator._run``).
     stopping = _ask_to_stop(dropped)
     try:
         await _store_barrier(db, coordinator, _device_tag(owner, device_id))

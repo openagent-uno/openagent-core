@@ -112,8 +112,9 @@ Two things can happen to a device, and a host tells them apart:
 
 - **Its access is withdrawn** (it was removed or denied).
   `StreamSession.revoke_ingress_device(device_id, revocation_epoch=...)`
-  forgets the reviews of that device's turns on the whole store, not only on
-  its own conversation, and stops the one that runs
+  forgets the reviews of that device's turns on every conversation of the
+  session's owner in the store, not only on its own conversation, and stops
+  the one that runs
   (`memory_review.revoke_device`). A host that withdraws access from a device
   whose sessions are closed calls
   `Agent.revoke_memory_reviews(device_id, revocation_epoch, owner=...)`: a
@@ -297,8 +298,10 @@ A success resets the count it belongs to. The count of a conversation is kept
 with its position, and in memory when the store does not take it; the other
 two are kept in memory only. Every review run counts, whatever started it:
 the turn that ended, or the look for open turns. The failing conversations of
-one user therefore never pause another user: a store-wide pause needs
-failures of two.
+one user on one device therefore never pause another user: a store-wide pause
+needs failures of two principals. A principal is an owner and a device, so
+failures on two devices of one user do pause the store, for every user, for
+that hour.
 
 A failed review also lets the next turn of its principal look for open turns
 again (see [Turns left open](#turns-left-open)).
@@ -327,11 +330,12 @@ sessions, its vault services or its execution service before the agent calls
 Only the reviews of the agent that drains are touched when several agents
 share a store, and the ones that name no agent (below).
 
-A review that was told to stop and finishes all the same stores nothing: a
-model call that swallows its cancellation runs to its end, and the position
+A review that was told to stop and finishes all the same stores no position:
+a model call that swallows its cancellation runs to its end, and the position
 stays where it was (`memory_review.late`). That holds for a stop, a
 withdrawal and a request alike; the turns stay open as for a review that did
-stop.
+stop. Its tools are not taken away, though: a note that such a call still
+writes is written.
 
 A review belongs to the agent, whatever object the host gave the session. A
 host may put a stand-in in front of its agent and hand that to its sessions;
@@ -451,6 +455,16 @@ their principal), `memory_review.revoked`, `memory_review.not_scheduled`
 - The moment of a withdrawal is a time of the server's clock. A clock that is
   set back is covered as far as the newest journal entry shows it; a
   withdrawal the store never took is lost with its process.
+- A stored moment of withdrawal that lies ahead of the clock (the clock was
+  set back after it was stored) covers the turns written until the clock
+  reaches it: they carry the marker, no review reads them, and the position
+  moves past them.
+- A withdrawal that no running process was told about, such as a device
+  suspended while the host was down, stores no moment. A withdrawal waits
+  for the store like any write; until it is written it is held in memory.
+- Waiting reviews start oldest first. With a backlog after a restart, the
+  review of the turn that just ended waits behind the older conversations,
+  for up to three more turn ends of that principal.
 - After a withdrawal, turns whose identity names the device without an
   ingress of it get the checkpoint until the process restarts.
 - Two session objects on one session id that interleave the turns of two

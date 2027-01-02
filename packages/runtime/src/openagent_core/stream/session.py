@@ -651,8 +651,8 @@ class StreamSession:
         ):
             affected = True
         # The memory review of a finished turn runs for that turn's device
-        # too, on this conversation and on every other one of the store. It
-        # goes only when access was withdrawn.
+        # too, on this conversation and on every other one of this owner in
+        # the store. It goes only when access was withdrawn.
         if withdrawn:
             self._withdrawn_ingress_epochs[device_id] = max(
                 self._withdrawn_ingress_epochs.get(device_id, -1), revocation_epoch)
