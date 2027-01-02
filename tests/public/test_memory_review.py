@@ -1662,20 +1662,25 @@ async def test_a_review_that_ignores_its_cancellation_holds_nothing_up(tmp_path,
 
     monkeypatch.setattr(memory_review, "run_review", stubborn)
     async with chat(tmp_path, monkeypatch) as c:
-        session = await c.open()
-        await c.say(session, "The region is eu-west")
-        loop = asyncio.get_running_loop()
-        started = loop.time()
-        await c.say(session, "A request on the same session")
-        # The request waits a short while for it and then goes on beside it.
-        assert loop.time() - started < 1.5
-        assert c.logged("memory_review.stop_slow")[0] == {
-            "level": "warning", "reviews": 1, "waited_seconds": memory_review._STOP_WAIT_SECONDS}
-        started = loop.time()
-        await c.agent.drain_memory_reviews(.2)
-        assert loop.time() - started < 4 and not c.waiting
-        released.set()
-        await asyncio.sleep(.05)
+        try:
+            session = await c.open()
+            await c.say(session, "The region is eu-west")
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            async with asyncio.timeout(8):
+                await c.say(session, "A request on the same session")
+            # The request waits a short while for it and then goes on beside it.
+            assert loop.time() - started < 1.5
+            assert c.logged("memory_review.stop_slow")[0] == {
+                "level": "warning", "reviews": 1, "waited_seconds": memory_review._STOP_WAIT_SECONDS}
+            started = loop.time()
+            async with asyncio.timeout(8):
+                await c.agent.drain_memory_reviews(.2)
+            assert loop.time() - started < 4 and not c.waiting
+        finally:
+            # Whatever failed above, the review that ignores its cancellation ends here.
+            released.set()
+            await asyncio.sleep(.05)
 
 
 @pytest.mark.asyncio
@@ -2155,6 +2160,20 @@ async def test_a_revocation_without_an_epoch_reaches_what_another_conversation_s
         assert c.db._memory_review_coordinator.revoked == {"phone": 4}
 
 
+@pytest.mark.asyncio
+async def test_a_session_asked_to_revoke_at_an_epoch_reaches_the_other_conversations_too(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 600}) as c:
+        first = await c.open()
+        await c.say(first, "From the phone", ingress=phone())
+        second = await c.open("t")
+        await c.say(second, "From the phone, elsewhere", ingress=phone())
+        await c.say(second, "From the laptop", ingress=TrustedIngressIdentity(device_id="laptop", connection_id="c2"))
+        assert len(c.waiting) == 3
+        await first.revoke_ingress_device("phone", revocation_epoch=1)
+        assert [slot[0] for slot in c.waiting] == ["t"] and len(c.logged("memory_review.revoked")) == 2
+        assert c.db._memory_review_coordinator.revoked == {"phone": 1}
+
+
 # ── a turn that never ended ─────────────────────────────────────────
 
 
@@ -2531,6 +2550,47 @@ async def test_the_look_for_open_turns_is_bounded_and_reads_no_unfinished_turn(t
         assert "In A: a fact" in transcript(c.reviews[-1])
         assert not any("In B" in transcript(review) for review in c.reviews)
         assert c.logged("memory_review.sweep")[-1] == {"session_id": "n", "found": 1}
+
+
+@pytest.mark.asyncio
+async def test_what_the_look_finds_starts_without_another_review_to_wake_it(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 600}) as c:
+        await c.say(await c.open("a"), "In A: the region is eu-west")
+    async with chat(tmp_path, monkeypatch) as c:
+        # The turn that looks is parked behind a request: its own review starts nothing.
+        settings = memory_review.MemoryReviewSettings(idle_seconds=0)
+        assert memory_review.schedule(agent=c.agent, db=c.db, session_id="b", key=KEY,
+                                      settings=settings, owner="owner", parked=True)
+        async with asyncio.timeout(10):
+            while not c.reviews or ("a", KEY) in c.waiting:
+                await asyncio.sleep(.01)
+        assert "In A: the region is eu-west" in c.reviews[0]["texts"][-1]
+        assert list(c.waiting) == [("b", KEY)] and c.pending("b").task is None
+        c.waiting.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_drain_leaves_no_look_for_open_turns_running(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 600}) as c:
+        listing, asked = asyncio.Event(), asyncio.Event()
+
+        async def slow(*args, **kwargs):
+            asked.set()
+            await listing.wait()
+            return []
+
+        monkeypatch.setattr(c.db, "list_all_sessions", slow)
+        session = await c.open()
+        await c.say(session, "The region is eu-west")
+        await asyncio.wait_for(asked.wait(), 10)
+        coordinator = c.db._memory_review_coordinator
+        assert len(coordinator.sweeps) == 1
+        await c.agent.drain_memory_reviews(0)
+        await asyncio.sleep(.05)
+        # Nothing of the stopped agent reads the store after its drain.
+        assert not coordinator.sweeps and not c.waiting
+        assert c.logged("memory_review.sweep")[-1]["found"] == 0
+        listing.set()
 
 
 @pytest.mark.asyncio
