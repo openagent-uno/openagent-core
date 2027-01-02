@@ -402,3 +402,41 @@ same nine tool definitions. Foreground messages kept their original
 27,468 characters. Generation, vault writes and host rules still cost
 time. These measurements do not establish an overall advantage over
 another agent.
+
+### Five jobs with a local 35B model, 2 January 2027
+
+Wall seconds to an answer. One run per column. OpenAgent used the 1.2.26
+runtime with a running server, a fresh conversation per job and prefix
+warming enabled. The engine already held a prefix from earlier trials.
+Pi and Hermes started a new process per job. All used the same recorder,
+model, synthetic inputs and result checks. These start conditions and the
+small sample limit comparisons.
+
+| Job | OpenAgent, 32 s gaps | OpenAgent, no gaps | Pi | Hermes |
+| --- | ---: | ---: | ---: | ---: |
+| orders | 16.6 | 15.0 | 19 | 48 |
+| migrate | 15.6 | 13.8 | 12 | 40 |
+| inbox | 16.9 | 17.8 | 16 | 43 |
+| logs | 33.5 | 18.0 | 27 | 79 |
+| bugfix | 57.0 | 34.8 | 36 | 249 |
+| Solved | 4/5 | 5/5 | 5/5 | 5/5 |
+
+The first run lost three country totals by deducting refunds in their
+original currency after converting the order amount to euros. The no-gap
+run passed all checks. Its server exited before the idle review, so it
+did no deferred saving. The spaced run had one warmup, five initial
+requests with 8,240 cached tokens each, and 10.7 to 16.4 seconds of
+review inference per job after the answer. Results vary substantially,
+especially on code generation. Hermes generated 27,623 output tokens on
+the bugfix alone. No overall speed or accuracy ranking follows from this.
+
+### Recall after interruption
+
+On the same engine, one conversation supplied a synthetic project code.
+Another asked an unrelated question 16.5 seconds after the first answer.
+A third asked for the code after a further 65 seconds. On 1.2.26 the review
+restarted and wrote the right Markdown but all three keyword searches
+returned zero hits. The model answered UNKNOWN. The same three conversations
+with the 1.2.27 file index change returned the exact code in 4.2 seconds.
+The regression test also checks an edit and a deletion against a warm
+index. It failed on 1.2.26 and passed with the change.

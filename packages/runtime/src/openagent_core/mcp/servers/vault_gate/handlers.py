@@ -152,8 +152,8 @@ async def vault_search(query: str, limit: int = 20,
                       search_type: str = "content",
                       file_path: str | None = None) -> dict:
     """Search the vault. This is the DEFAULT way to consult memory: it runs
-    over an incremental full-text index, so it stays sub-10ms on a vault of
-    thousands of notes instead of re-reading every file from disk.
+    over an incremental full-text index. Reconcile external writes first,
+    re-reading only changed files.
 
     ``search_type`` controls what is searched:
 
@@ -188,6 +188,10 @@ async def vault_search(query: str, limit: int = 20,
     of the note (e.g. ``"projects/my-project/notes.md"``) and ``query`` to
     the regex pattern."""
     svc = get_service()
+    # The file MCP runs outside VaultService. A successful write there
+    # updates Markdown but cannot update this process's search index.
+    if search_type != "regex":
+        await svc.sync(force=False)
     if search_type == "filename":
         results = await svc.search_files(query, limit=limit)
         return {"query": query, "count": len(results), "results": results,
@@ -232,7 +236,6 @@ async def vault_search(query: str, limit: int = 20,
         # index; steady-state sync is incremental (measured ~250 ms / 7.5k
         # notes). Over-fetch so a canonical analysis buried under repeated
         # receipts remains available to the authority reranker.
-        await svc.sync(force=False)
         requested = max(1, int(limit))
         results = await svc.search(query, limit=min(200, requested * 10))
         results = _canonical_first(results, requested)

@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.27](releases/v1.2.27.md) makes notes saved by a file tool visible to the next vault search.
+
 [Core 1.2.26](releases/v1.2.26.md) gives foreground requests priority over memory reviews and supports optional local prefix warming.
 
 [Core 1.2.25](releases/v1.2.25.md) answers a session turn first and saves what it taught afterwards, in a memory review that runs when the agent is idle. See [memory review](memory-review.md) and the [measurements](qualification/efficiency.md#core-1225).
