@@ -2,9 +2,10 @@
 
 A turn that a stream session owns answers first. What the conversation taught
 is saved afterwards, by a memory review that runs when the agent is idle. The
-user does not wait for the saving. A request on the same conversation stops
-its review before it is answered; a request on another conversation can run
-beside a review that has already started (see [Limits](#limits)).
+user does not wait for the saving. A request on any conversation of the agent
+stops the review that is running before it is answered (see
+[When a review starts](#when-a-review-starts) for the two cases in which a
+review goes on beside a request of another conversation).
 
 Every other run keeps the memory checkpoint inside the turn: a delegated
 child, a scheduled task, a workflow block, an event run and a one-shot turn
@@ -197,10 +198,27 @@ running, before the request is answered, and they wait again when its turn has
 ended. The request waits at most half a second for a running review to stop
 and then goes on; a review that takes longer is cancelled and logged
 (`memory_review.stop_slow`). A review that was stopped reads its turns again
-from the start when it runs next. A request on another session does not stop
-a running review; it only keeps the next one waiting. Closing a stream session
-starts nothing: its review waits under the same rule and runs after the
-session is gone.
+from the start when it runs next. Closing a stream session starts nothing: its
+review waits under the same rule and runs after the session is gone.
+
+A request on another session id of the agent stops the running review too
+(`review_yield_to_requests`, on by default), within the same half second: one
+request waits once, whichever review is running. The review is not parked and
+keeps the time it has already waited. It is held until that request has been
+answered and then starts again under the rule above. Two things bound what a
+busy agent can throw away:
+
+- A review gives way to requests of other conversations twice. From its third
+  run on it goes on beside them until it has run to an end; its own
+  conversation, a stop of the agent and a withdrawal still stop it.
+- A review that has waited `review_max_wait_seconds` in all, before or after
+  giving way, starts on the busy agent and does not give way to other
+  conversations any more.
+
+A review that is only waiting is not touched by a request on another
+conversation; the request keeps it waiting, as any run does. With
+`review_yield_to_requests: false` a request on another session never stops a
+running review: it is answered beside it.
 
 ## What a review reads
 
@@ -404,13 +422,15 @@ Under `memory.vault_reminder`:
 | `review_idle_seconds` | `15` | How long the agent must have been idle before a review starts. `0` starts it as soon as no other run is in progress. |
 | `review_max_wait_seconds` | `300` | After this wait a review starts on a busy agent too. |
 | `review_stop_grace_seconds` | `5` | Time a stop gives the review that is running. |
+| `review_yield_to_requests` | `true` | A request on another conversation of the agent stops the running review, twice per review at most. Off: only a request on its own conversation does. |
 
 A disposable run that keeps no vault should set `enabled: false`.
 
 Fixed in `learning/memory_review.py`: three failures before a conversation
 pauses, six before a principal or the store does (the store: at least two
 from each of two principals), a pause of one hour, half a second for a
-request to wait for the review it stops, twelve conversations looked through
+request to wait for the review it stops, two times that a review gives way to
+requests of other conversations, twelve conversations looked through
 for open turns, 24,000 characters of turns per review, and per turn end four
 review runs and 48,000 characters.
 
@@ -423,7 +443,10 @@ review runs and 48,000 characters.
 `memory_review.failed` (`cause`, `cancelled` for a review that stopped
 unasked), `memory_review.paused` (`scope`: `conversation`, `principal` or
 `store`; `session_id` is empty when the whole store pauses),
-`memory_review.stopped`, `memory_review.stop_slow`, `memory_review.late` (a
+`memory_review.stopped` (`reason`: `own_request`, `other_request`, `stop` or
+`withdrawal`; `yields`: how many times the review has given way to another
+conversation since it last ran to an end), `memory_review.stop_slow`,
+`memory_review.late` (a
 review finished after it was told to stop and stored no position),
 `memory_review.held` (`runs`, `chars`: reviews wait for the next turn end of
 their principal), `memory_review.revoked`, `memory_review.not_scheduled`
@@ -469,11 +492,18 @@ their principal), `memory_review.revoked`, `memory_review.not_scheduled`
   ingress of it get the checkpoint until the process restarts.
 - Two session objects on one session id that interleave the turns of two
   devices write one stretch: neither turn is reviewed.
-- Whether the agent is idle is known per store, not per conversation. A
-  request on another conversation can start while a review runs; the review
-  goes on beside it. A review that does not stop within half a second of a
-  request on its own conversation is cancelled and goes on until the
-  cancellation reaches it, beside that request.
+- Whether the agent is idle is known per store, not per conversation, and a
+  request is a message that a stream session receives: a run that starts
+  another way (a schedule, a workflow, an event, a one-shot turn) keeps
+  reviews waiting and stops none. A review that has given way twice, one that
+  started after `review_max_wait_seconds`, and every review with
+  `review_yield_to_requests: false` goes on beside a request of another
+  conversation. A review that does not stop within half a second of the
+  request that stops it is cancelled and goes on until the cancellation
+  reaches it, beside that request.
+- A review that gave way reads its turns again from the start: the model time
+  of the stopped run is spent. Each run, stopped or not, counts towards the
+  four runs a turn end may start.
 - The caps of a review are checked between requests: the response that is
   being generated when a cap is reached is not cut.
 - The tool families, the list of tools a review may call and the caps of the

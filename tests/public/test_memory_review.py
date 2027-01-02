@@ -42,6 +42,9 @@ MARKER = _REVIEW_MARKER
 MISSION = "You are the memory review of a conversation."
 SAVED = "SAVED: the assistant already wrote to the vault in this turn."
 KEY = memory_review.review_key("owner")
+# For tests that need a review at work while a turn of another conversation
+# runs or ends: by default that request would stop the review.
+BESIDE = {"review_yield_to_requests": False}
 
 
 class Provider(Model):
@@ -645,7 +648,7 @@ async def test_a_review_waits_until_the_agent_has_been_idle(tmp_path, monkeypatc
 
 @pytest.mark.asyncio
 async def test_a_review_that_ends_while_a_run_is_in_progress_starts_no_other(tmp_path, monkeypatch):
-    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 0.2}) as c:
+    async with chat(tmp_path, monkeypatch, config={**BESIDE, "review_idle_seconds": 0.2}) as c:
         session, other, third = await c.open(), await c.open("t"), await c.open("u")
         await c.say(session, "The deadline is 2031-03-01")
         await c.say(other, "The venue is the old mill")
@@ -709,14 +712,14 @@ async def test_a_quick_follow_up_parks_the_waiting_review_and_the_next_one_cover
 
 @pytest.mark.asyncio
 async def test_a_message_stops_a_running_review_and_its_turns_stay_open(tmp_path, monkeypatch):
-    async with chat(tmp_path, monkeypatch) as c:
+    async with chat(tmp_path, monkeypatch, config={"review_yield_to_requests": False}) as c:
         c.provider.hold = asyncio.Event()
         session, other = await c.open(), await c.open("t")
         await c.say(session, "Use tabs, not spaces")
         await asyncio.wait_for(c.provider.reviewing.wait(), 10)
         assert await position(c) == 0
         running = c.pending().task
-        # A request on another session does not stop it.
+        # With the setting off a request on another session does not stop it.
         c.provider.hold_turn = asyncio.Event()
         c.provider.answering.clear()
         await c.send(other, "Unrelated")
@@ -724,7 +727,8 @@ async def test_a_message_stops_a_running_review_and_its_turns_stay_open(tmp_path
         assert not running.done()
         c.provider.hold_turn.set()
         await c.turn_over(other, 2)
-        assert not running.done()
+        assert not running.done() and not c.logged("memory_review.stopped")
+        assert (c.pending().yields, c.pending().held_by) == (0, None)
         # One on its own session does, before that request is answered.
         c.provider.reviewing.clear()
         c.provider.answering.clear()
@@ -732,6 +736,8 @@ async def test_a_message_stops_a_running_review_and_its_turns_stay_open(tmp_path
         await c.send(session, "Also wrap at 100 columns")
         await asyncio.wait_for(c.provider.answering.wait(), 10)
         assert running.cancelled() and c.pending().parked and c.pending().task is None
+        assert c.logged("memory_review.stopped") == [
+            {"session_id": "s", "reason": "own_request", "yields": 0}]
         c.provider.hold_turn.set()
         await c.turn_over(session, 3)
         # The stopped review moved nothing: the next one reads both turns.
@@ -754,12 +760,250 @@ async def test_stopping_a_review_waits_until_it_has_stopped(tmp_path, monkeypatc
         running = c.pending().task
         await memory_review.preempt(c.db, "s")
         assert running.done() and c.pending().parked
+        # Its own request stopped it: that is not giving way to another conversation.
+        assert c.logged("memory_review.stopped") == [
+            {"session_id": "s", "reason": "own_request", "yields": 0}]
+        assert c.pending().held_by is None
         # Released, it starts again from the beginning.
         memory_review.resume(c.db, "s")
         assert c.pending().task is not None and not c.pending().parked
         c.provider.hold.set()
         await c.review_done()
         assert await position(c) == (await journal(c))[-1]["seq"]
+
+# ── a running review gives way to a request on another conversation ──
+
+
+@pytest.mark.asyncio
+async def test_a_request_on_another_conversation_stops_the_running_review(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        session, other = await c.open(), await c.open("t")
+        await c.say(session, "Use tabs, not spaces")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        pending = c.pending()
+        running, created = pending.task, pending.created
+        c.provider.hold_turn = asyncio.Event()
+        c.provider.answering.clear()
+        await c.send(other, "Unrelated")
+        await asyncio.wait_for(c.provider.answering.wait(), 10)
+        # It was stopped before that request reached the model.
+        assert running.cancelled() and c.pending() is pending and pending.task is None
+        assert c.logged("memory_review.stopped") == [
+            {"session_id": "s", "reason": "other_request", "yields": 1}]
+        assert c.logged("memory_review.end")[-1] == {"session_id": "s", "outcome": "stopped"}
+        # Not parked and not a new review: the time it has waited goes on counting.
+        assert not pending.parked and pending.created == created
+        assert (pending.yields, pending.held_by) == (1, "t")
+        assert await position(c) == 0
+        # While that request is answered it does not start again, idle time zero or not.
+        await asyncio.sleep(.3)
+        assert pending.task is None and len(c.reviews) == 1
+        c.provider.hold = None
+        c.provider.hold_turn.set()
+        await c.turn_over(other, 2)
+        await c.review_done()
+        await c.review_done("t")
+        # The stopped review moved nothing: the next one reads the turn from the start.
+        assert sorted("Use tabs, not spaces" in transcript(r) for r in c.reviews) == [False, True, True]
+        assert await position(c) == (await journal(c))[-1]["seq"]
+        assert [e["forced"] for e in c.logged("memory_review.start")] == [False, False, False]
+        assert len(c.logged("memory_review.stopped")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_review_gives_way_to_other_conversations_twice_and_then_runs_beside_them(
+        tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        assert memory_review.YIELDS_TO_OTHERS == 2
+        c.provider.hold = asyncio.Event()
+        session, other = await c.open(), await c.open("t")
+        await c.say(session, "The region is eu-west")
+        for count in (1, 2):
+            await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+            pending = c.pending()
+            running = pending.task
+            c.provider.reviewing.clear()
+            # A request on another conversation arrives and is answered.
+            await memory_review.preempt(c.db, "t")
+            assert running.cancelled() and (pending.yields, pending.held_by) == (count, "t")
+            memory_review.resume(c.db, "t")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        assert c.pending() is pending and pending.held_by is None
+        running = pending.task
+        await c.say(other, "Unrelated")
+        # The third request is answered beside it.
+        assert not running.done() and (pending.yields, pending.held_by) == (2, None)
+        assert c.logged("memory_review.stopped") == [
+            {"session_id": "s", "reason": "other_request", "yields": 1},
+            {"session_id": "s", "reason": "other_request", "yields": 2}]
+        # Its own conversation still stops it.
+        await memory_review.preempt(c.db, "s")
+        assert running.cancelled() and pending.parked
+        assert c.logged("memory_review.stopped")[-1] == {
+            "session_id": "s", "reason": "own_request", "yields": 2}
+        memory_review.resume(c.db, "s")
+        c.provider.hold.set()
+        await c.review_done()
+        await c.review_done("t")
+        assert await position(c) == [e for e in await journal(c) if e["type"] == "turn/end"][-1]["seq"]
+
+
+@pytest.mark.asyncio
+async def test_what_a_review_gave_way_to_is_forgotten_once_it_has_run_to_an_end(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        session, other = await c.open(), await c.open("t")
+        await c.say(session, "The region is eu-west")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        first = c.pending()
+        c.provider.hold_turn = asyncio.Event()
+        c.provider.answering.clear()
+        await c.send(other, "Unrelated")
+        await asyncio.wait_for(c.provider.answering.wait(), 10)
+        assert first.yields == 1
+        c.provider.hold = None
+        c.provider.hold_turn.set()
+        await c.turn_over(other, 2)
+        await c.review_done()
+        assert (first.yields, first.held_by) == (0, None)
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_started_on_a_busy_agent_does_not_give_way(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 600,
+                                                   "review_max_wait_seconds": 0.3}) as c:
+        c.provider.hold = asyncio.Event()
+        session, other = await c.open(), await c.open("t")
+        await c.say(session, "The budget is 40 thousand")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        pending = c.pending()
+        running = pending.task
+        assert c.logged("memory_review.start")[0]["forced"] is True and pending.forced
+        await c.say(other, "Unrelated")
+        assert not running.done() and not c.logged("memory_review.stopped")
+        assert (pending.yields, pending.held_by) == (0, None)
+        c.provider.hold.set()
+        await c.review_done()
+        await c.review_done("t")
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_gave_way_starts_on_a_busy_agent_once_it_waited_long_enough(
+        tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, config={"review_max_wait_seconds": 1.0}) as c:
+        c.provider.hold = asyncio.Event()
+        session, other = await c.open(), await c.open("t")
+        await c.say(session, "The budget is 40 thousand")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        pending = c.pending()
+        c.provider.hold_turn = asyncio.Event()
+        c.provider.answering.clear()
+        c.provider.reviewing.clear()
+        await c.send(other, "A question that never ends")
+        await asyncio.wait_for(c.provider.answering.wait(), 10)
+        assert pending.task is None and pending.held_by == "t"
+        # That request is still being answered when the review has waited its time.
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        assert c.logged("memory_review.start")[-1]["forced"] is True
+        assert pending.task is not None and pending.held_by is None
+        # Started that way, it gives way to no other conversation.
+        third = await c.open("u")
+        c.provider.answering.clear()
+        await c.send(third, "Another conversation")
+        await asyncio.wait_for(c.provider.answering.wait(), 10)
+        assert not pending.task.done() and len(c.logged("memory_review.stopped")) == 1
+        c.provider.hold.set()
+        c.provider.hold_turn.set()
+        await c.review_done()
+
+
+@pytest.mark.asyncio
+async def test_a_request_on_another_conversation_leaves_a_waiting_review_as_it_is(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 0.5}) as c:
+        session, other = await c.open(), await c.open("t")
+        await c.say(session, "The port is 8443")
+        pending = c.pending()
+        created = pending.created
+        assert pending.task is None
+        await c.say(other, "Unrelated")
+        assert c.pending() is pending and pending.task is None and not pending.parked
+        assert (pending.yields, pending.held_by, pending.created) == (0, None, created)
+        assert not c.logged("memory_review.stopped") and not c.reviews
+        await c.review_done()
+        await c.review_done("t")
+        assert len(c.reviews) == 2 and not c.logged("memory_review.stopped")
+
+
+def _stubborn(monkeypatch):
+    """A review that ignores its cancellation until the event it returns is set."""
+    released = asyncio.Event()
+
+    async def stubborn(**kwargs):
+        while not released.is_set():
+            try:
+                await released.wait()
+            except asyncio.CancelledError:
+                pass
+        return "reviewed"
+
+    monkeypatch.setattr(memory_review, "run_review", stubborn)
+    return released
+
+
+@pytest.mark.asyncio
+async def test_a_request_waits_half_a_second_at_most_for_the_review_of_another_conversation(
+        tmp_path, monkeypatch):
+    released = _stubborn(monkeypatch)
+    async with chat(tmp_path, monkeypatch) as c:
+        try:
+            session, other = await c.open(), await c.open("t")
+            await c.say(session, "The region is eu-west")
+            running = c.pending().task
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            async with asyncio.timeout(8):
+                await c.say(other, "A request on another conversation")
+            waited = loop.time() - started
+            assert memory_review._STOP_WAIT_SECONDS <= waited < 1.5
+            assert c.logged("memory_review.stop_slow") == [{
+                "level": "warning", "reviews": 1, "waited_seconds": memory_review._STOP_WAIT_SECONDS}]
+            assert not running.done() and c.pending().yields == 1
+        finally:
+            released.set()
+            await asyncio.sleep(.05)
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_stops_the_review_of_another_conversation_holds_it_until_answered(
+        tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        other = await c.open("t")
+        await c.say(other, "The port is 8443")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        pending = c.pending("t")
+        await memory_review.preempt(c.db, "s")
+        assert pending.task is None and pending.held_by == "s" and not pending.parked
+        # Nothing runs on the agent and its idle time is zero: it waits for that request.
+        await asyncio.sleep(.2)
+        assert pending.task is None and len(c.reviews) == 1
+        memory_review.resume(c.db, "s")
+        assert pending.task is not None and pending.held_by is None
+        c.provider.hold.set()
+        await c.review_done("t")
+        assert len(c.reviews) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_stop_says_why_the_review_stopped(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        session = await c.open()
+        await c.say(session, "Use tabs, not spaces")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        await c.agent.drain_memory_reviews(0)
+        assert c.logged("memory_review.stopped") == [{"session_id": "s", "reason": "stop", "yields": 0}]
 
 
 @pytest.mark.asyncio
@@ -1253,6 +1497,10 @@ def test_settings_come_from_the_reminder_family_and_reject_nonsense():
     assert settings({}) == memory_review.MemoryReviewSettings(True, 15.0, 300.0, 5.0)
     assert not settings({"memory": {"vault_reminder": {"enabled": False}}}).enabled
     assert not settings({"memory": {"vault_reminder": {"review_after_answer": False}}}).enabled
+    assert settings({}).yield_to_requests
+    assert not settings({"memory": {"vault_reminder": {"review_yield_to_requests": False}}}).yield_to_requests
+    # Only an explicit ``false`` turns it off, like the other switches of the family.
+    assert settings({"memory": {"vault_reminder": {"review_yield_to_requests": 0}}}).yield_to_requests
     tuned = settings({"memory": {"vault_reminder": {
         "review_idle_seconds": 0, "review_max_wait_seconds": 60, "review_stop_grace_seconds": "2"}}})
     assert (tuned.idle_seconds, tuned.max_wait_seconds, tuned.stop_grace_seconds) == (0.0, 60.0, 2.0)
@@ -1577,7 +1825,7 @@ async def test_protected_content_holds_for_every_session_object_of_the_conversat
 
 @pytest.mark.asyncio
 async def test_a_stop_lets_the_running_review_finish_and_starts_no_other(tmp_path, monkeypatch):
-    async with chat(tmp_path, monkeypatch) as c:
+    async with chat(tmp_path, monkeypatch, config=BESIDE) as c:
         c.provider.hold = asyncio.Event()
         session, other = await c.open(), await c.open("t")
         await c.say(session, "The region is eu-west")
@@ -1987,7 +2235,7 @@ class Front:
 
 @pytest.mark.asyncio
 async def test_the_reviews_of_sessions_behind_a_stand_in_are_the_agents_to_drain(tmp_path, monkeypatch):
-    async with chat(tmp_path, monkeypatch) as c:
+    async with chat(tmp_path, monkeypatch, config=BESIDE) as c:
         front = Front(c.agent)
         c.provider.hold = asyncio.Event()
         session, other = await c.open(agent=front), await c.open("t", agent=front)
@@ -2108,7 +2356,7 @@ async def test_a_device_revoked_while_its_turn_runs_is_reviewed_for_neither_turn
 async def test_a_revocation_reaches_the_reviews_of_closed_sessions_and_other_conversations(tmp_path, monkeypatch):
     key = memory_review.review_key("owner", None, phone())
     settings = memory_review.MemoryReviewSettings(idle_seconds=600)
-    async with chat(tmp_path, monkeypatch) as c:
+    async with chat(tmp_path, monkeypatch, config=BESIDE) as c:
         c.provider.hold = asyncio.Event()
         session = await c.open()
         await c.say(session, "From the phone: the safe code is 4411", ingress=phone())
@@ -3551,7 +3799,7 @@ class Plain:
 
 @pytest.mark.asyncio
 async def test_the_reviews_behind_a_stand_in_that_names_no_agent_are_drained_all_the_same(tmp_path, monkeypatch):
-    async with chat(tmp_path, monkeypatch) as c:
+    async with chat(tmp_path, monkeypatch, config=BESIDE) as c:
         plain = Plain(c.agent)
         assert memory_review.review_scope(plain) is None
         c.provider.hold = asyncio.Event()
@@ -3935,7 +4183,7 @@ async def test_a_review_that_is_not_wanted_any_more_asks_the_model_nothing(tmp_p
 async def test_a_review_that_succeeds_ends_the_pause_of_its_principal(tmp_path, monkeypatch):
     limit = memory_review.PRINCIPAL_FAILURES_BEFORE_PAUSE
     monkeypatch.setattr(memory_review, "_sweep", _no_look)
-    async with chat(tmp_path, monkeypatch) as c:
+    async with chat(tmp_path, monkeypatch, config=BESIDE) as c:
         coordinator = memory_review._coordinator(c.db)
         alice_key = memory_review.review_key("alice")
         c.provider.fail_review = True

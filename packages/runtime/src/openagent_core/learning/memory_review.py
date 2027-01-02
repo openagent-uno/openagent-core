@@ -106,6 +106,9 @@ CHARS_PER_TURN = 2 * TRANSCRIPT_CHAR_BUDGET
 # How long a request waits for the review it stops, and how many recent
 # conversations of an owner are looked through for turns left open by a stop.
 _STOP_WAIT_SECONDS = 0.5
+# How many times one review gives way to requests on other conversations
+# (``review_yield_to_requests``) before it runs beside them.
+YIELDS_TO_OTHERS = 2
 SWEEP_SESSIONS = 12
 _CHILD_ORIGINS = ("delegation", "scheduler", "workflow")
 
@@ -144,6 +147,8 @@ class MemoryReviewSettings:
     idle_seconds: float = 15.0
     max_wait_seconds: float = 300.0
     stop_grace_seconds: float = 5.0
+    # A request on another conversation of the agent stops the running review.
+    yield_to_requests: bool = True
 
     @classmethod
     def from_config(cls, config: dict | None) -> "MemoryReviewSettings":
@@ -162,6 +167,7 @@ class MemoryReviewSettings:
             idle_seconds=seconds("review_idle_seconds", 15.0),
             max_wait_seconds=seconds("review_max_wait_seconds", 300.0),
             stop_grace_seconds=seconds("review_stop_grace_seconds", 5.0),
+            yield_to_requests=values.get("review_yield_to_requests", True) is not False,
         )
 
 
@@ -219,10 +225,14 @@ class _Pending:
 
     ``parked`` while a request on that session is being answered: the turn it
     starts releases the review when it ends. ``task`` while it runs.
+    ``held_by`` names the other conversation whose request stopped it: it waits
+    until that request has been answered, or until it has waited long enough
+    to start on a busy agent.
     """
 
     __slots__ = ("session_id", "key", "agent", "scope", "settings", "context", "ingress", "principal",
-                 "owner", "created", "parked", "task", "again", "stopping")
+                 "owner", "created", "parked", "task", "again", "stopping", "stop_reason", "forced",
+                 "yields", "held_by")
 
     def __init__(self, session_id: str, key: str) -> None:
         self.session_id = session_id
@@ -242,6 +252,14 @@ class _Pending:
         # Somebody asked the running review to stop: a request, a stop, a
         # revocation. A review that stops unasked has failed.
         self.stopping = False
+        # Why: ``own_request``, ``other_request``, ``stop`` or ``withdrawal``.
+        self.stop_reason: str | None = None
+        # Started on a busy agent because it had waited long enough.
+        self.forced = False
+        # Times it gave way to a request on another conversation since it last
+        # ran to an end.
+        self.yields = 0
+        self.held_by: str | None = None
 
 
 class _Foreground:
@@ -348,18 +366,22 @@ class _Coordinator:
         forced = choice is not None
         if choice is None and self.foreground == 0:
             quiet = now - self.quiet_since
-            choice = next((p for p in waiting if quiet >= p.settings.idle_seconds), None)
+            choice = next((p for p in waiting
+                           if p.held_by is None and quiet >= p.settings.idle_seconds), None)
         if choice is not None:
             self.start(choice, loop, forced=forced)
             return
         moments = [p.created + p.settings.max_wait_seconds for p in waiting]
         if self.foreground == 0:
-            moments += [self.quiet_since + p.settings.idle_seconds for p in waiting]
+            moments += [self.quiet_since + p.settings.idle_seconds
+                        for p in waiting if p.held_by is None]
         self.timer = loop.call_later(max(0.0, min(moments) - now), self.poke)
 
     def start(self, pending: _Pending, loop: asyncio.AbstractEventLoop, *, forced: bool = False) -> None:
         context = pending.context.copy() if pending.context is not None else contextvars.Context()
         self.running = pending
+        pending.forced = forced
+        pending.held_by = None
         try:
             pending.task = loop.create_task(
                 self._run(pending), name=f"memory-review:{pending.session_id}", context=context,
@@ -389,6 +411,7 @@ class _Coordinator:
         outcome = "stopped"
         cancelled = False
         pending.stopping = False
+        pending.stop_reason = None
         self.spend(pending.key, runs=1)
 
         def wanted() -> bool:
@@ -408,7 +431,8 @@ class _Coordinator:
                 task = asyncio.current_task()
                 cancelled = task is not None and task.cancelling() > 0
                 if pending.stopping:
-                    elog("memory_review.stopped", session_id=pending.session_id)
+                    elog("memory_review.stopped", session_id=pending.session_id,
+                         reason=pending.stop_reason, yields=pending.yields)
                     raise
                 # Nobody here asked it to stop: it counts as a failure, so a
                 # review that keeps being cancelled from inside cannot start
@@ -436,6 +460,10 @@ class _Coordinator:
                 pending.task = None
             if self.running is pending:
                 self.running = None
+            if outcome != "stopped":
+                # It ran to an end: what it gave way to before no longer counts.
+                pending.yields = 0
+                pending.held_by = None
             # A review that a request stopped stays, parked by that request.
             # One with more to read, or with a turn that ended while it ran,
             # stays too and starts again under the same rule.
@@ -1429,21 +1457,24 @@ async def _sweep(coordinator: _Coordinator, source: _Pending) -> None:
             coordinator.poke()
 
 
-def _ask_to_stop(pendings: list[_Pending]) -> list[asyncio.Task]:
+def _ask_to_stop(pendings: list[_Pending], reason: str) -> list[asyncio.Task]:
     """Tell running reviews to stop. From here on none of them stores anything."""
     tasks = []
     for pending in pendings:
         task = pending.task
         if task is not None and not task.done():
+            if not pending.stopping:
+                pending.stop_reason = reason
             pending.stopping = True
             task.cancel()
             tasks.append(task)
     return tasks
 
 
-async def _stop(pendings: list[_Pending], wait_seconds: float = _STOP_WAIT_SECONDS) -> None:
+async def _stop(pendings: list[_Pending], wait_seconds: float = _STOP_WAIT_SECONDS, *,
+                reason: str) -> None:
     """Ask running reviews to stop and wait a short while for them."""
-    await _stopped(_ask_to_stop(pendings), wait_seconds)
+    await _stopped(_ask_to_stop(pendings, reason), wait_seconds)
 
 
 async def _stopped(tasks: list[asyncio.Task], wait_seconds: float = _STOP_WAIT_SECONDS) -> None:
@@ -1461,6 +1492,14 @@ async def preempt(db: Any, session_id: str) -> None:
 
     They are parked: ``resume`` releases them when the request has been
     answered, and a stopped one starts again from the beginning.
+
+    The review that runs for another conversation stops for it too
+    (``review_yield_to_requests``), within the same wait: it is held until this
+    request has been answered and then waits like any other. It does so
+    ``YIELDS_TO_OTHERS`` times; after that, or once it was started on a busy
+    agent because it had waited ``review_max_wait_seconds``, it runs beside
+    the requests of other conversations. One that is only waiting is left as
+    it is.
     """
     coordinator = _peek(db)
     if coordinator is None:
@@ -1476,7 +1515,17 @@ async def preempt(db: Any, session_id: str) -> None:
             # It has had its turn: it waits like a new one.
             pending.created = time.monotonic()
             running.append(pending)
-    await _stop(running)
+    tasks = _ask_to_stop(running, "own_request")
+    other = coordinator.running
+    if (other is not None and other.session_id != session_id and other.task is not None
+            and not other.task.done() and not other.stopping and not other.forced
+            and other.settings.yield_to_requests and other.yields < YIELDS_TO_OTHERS):
+        # Its wait goes on from where it was: the time it may wait in all
+        # (``review_max_wait_seconds``) still ends it.
+        other.yields += 1
+        other.held_by = session_id
+        tasks += _ask_to_stop([other], "other_request")
+    await _stopped(tasks)
 
 
 def resume(db: Any, session_id: str) -> None:
@@ -1488,6 +1537,9 @@ def resume(db: Any, session_id: str) -> None:
     for pending in coordinator.pending.values():
         if pending.session_id == session_id and pending.parked:
             pending.parked = False
+            released = True
+        if pending.held_by == session_id:
+            pending.held_by = None
             released = True
     if released:
         coordinator.poke()
@@ -1531,7 +1583,7 @@ async def revoke_device(db: Any, device_id: str, revocation_epoch: int | None = 
         elog("memory_review.revoked", session_id=pending.session_id)
     # Told to stop before anything is awaited; whatever one of them still
     # does, it stores no position (``_Coordinator._run``).
-    stopping = _ask_to_stop(dropped)
+    stopping = _ask_to_stop(dropped, "withdrawal")
     try:
         await _store_barrier(db, coordinator, _device_tag(owner, device_id))
     finally:
@@ -1624,6 +1676,6 @@ async def drain(db: Any, grace_seconds: float, *, agent: Any = None,
             coordinator.pending.pop((pending.session_id, pending.key), None)
         coordinator.draining -= 1
         try:
-            await _stop(left, 2.0)
+            await _stop(left, 2.0, reason="stop")
         finally:
             coordinator.poke()
