@@ -378,3 +378,27 @@ client); four to five more are the first request of 9,700 tokens against
 - The list and code mode runs were made shortly before the last changes, which
   only affect long texts and calls that use a tool name as its reference.
 - Seconds depend on the one machine used. Calls and tokens compare better.
+
+## Core 1.2.26
+
+On a Windows RTX 3090 running a local 35B model under Seppia 0.9.0,
+two synthetic task requests had the same tools and system rules but
+different session contexts. Splitting the system text into two system
+messages gave zero cached tokens on the second request. Repeating the
+first identical request hit 9,680 tokens.
+
+A separate one-token request with only the stable system prefix, the tools
+and a synthetic user message primed the engine. With the original roles and
+the session-specific tail restored, both probes then hit 8,240 tokens
+out of 9,697 and 9,736 respectively. These probes used a common test
+label and a one-token output cap. The cold prime took 21.72 seconds and
+the probes took 4.08 and 2.91 seconds. Engine load varied during this
+experiment. These times measure a cache mechanism, not end-to-end speed.
+The warmup itself costs an extra request. See the [opt-in setting](../releases/v1.2.26.md).
+
+A real server trial also exercised the registered memory child. Its
+first system message fell from 24,878 to 14,451 characters, with the
+same nine tool definitions. Foreground messages kept their original
+27,468 characters. Generation, vault writes and host rules still cost
+time. These measurements do not establish an overall advantage over
+another agent.

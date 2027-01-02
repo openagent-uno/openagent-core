@@ -1,7 +1,9 @@
 <!-- Concrete host labels in this historical record are anonymized; original bytes and hashes are retained in the protected operator audit. -->
 # OpenAgent core
 
-[Core 1.2.25](docs/releases/v1.2.25.md) is the stable embedding release.
+[Core 1.2.26](docs/releases/v1.2.26.md) gives foreground requests priority over memory reviews and supports optional local prefix warming.
+
+[Core 1.2.25](docs/releases/v1.2.25.md) introduced deferred memory review.
 A turn of a stream session answers first; what it taught is saved afterwards
 by a [memory review](docs/memory-review.md) that runs when the agent is idle.
 Core 1.2.23 fixed a close of the store that never returned when it was
