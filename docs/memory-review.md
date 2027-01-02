@@ -424,7 +424,7 @@ review runs and 48,000 characters.
 unasked), `memory_review.paused` (`scope`: `conversation`, `principal` or
 `store`; `session_id` is empty when the whole store pauses),
 `memory_review.stopped`, `memory_review.stop_slow`, `memory_review.late` (a
-review finished after it was told to stop and stored nothing),
+review finished after it was told to stop and stored no position),
 `memory_review.held` (`runs`, `chars`: reviews wait for the next turn end of
 their principal), `memory_review.revoked`, `memory_review.not_scheduled`
 (`error_type` is `stopping` for an agent that is going away),

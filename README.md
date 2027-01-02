@@ -1,11 +1,11 @@
 <!-- Concrete host labels in this historical record are anonymized; original bytes and hashes are retained in the protected operator audit. -->
 # OpenAgent core
 
-[Core 1.2.23](docs/releases/v1.2.23.md) is the stable embedding release.
-It fixes a close of the store that never returned when it was cancelled
-midway, a defect of 1.2.22. A row written to the model catalog is read back
-at once, token counts no longer wait for a vocabulary download that cannot
-finish, and subprocess MCP servers start without a pause between them.
+[Core 1.2.24](docs/releases/v1.2.24.md) is the stable embedding release.
+A turn of a stream session answers first; what it taught is saved afterwards
+by a [memory review](docs/memory-review.md) that runs when the agent is idle.
+Core 1.2.23 fixed a close of the store that never returned when it was
+cancelled midway, a defect of 1.2.22.
 
 Read [agnostic architecture](docs/AGNOSTICISM.md), [components](docs/COMPONENTS.md)
 and [usage](docs/USAGE.md) before integration or development.
@@ -20,7 +20,7 @@ An embedding host builds its own worker and sandbox from pinned Core packages; t
 standalone app/CLI/server are maintained in the `openagent` product monorepo.
 
 Embedding hosts can compose [MongoDB runtime and document storage](docs/mongodb-storage.md)
-with host-owned settings and catalogs. Use version `1.2.23` of Core, Gateway,
+with host-owned settings and catalogs. Use version `1.2.24` of Core, Gateway,
 the Python SDK and any SQLite, PostgreSQL or MongoDB adapter you select.
 Optional modules retain independent versions. See the [module contract](docs/modules-v1.1.md)
 and [acceptance ledger](docs/migration/implementation.md) for integration details.
@@ -28,14 +28,14 @@ and [acceptance ledger](docs/migration/implementation.md) for integration detail
 Public architecture and product installation guides are published at
 [openagent.uno](https://openagent.uno/guide/architecture). Download the exact
 Core wheel set and manifest from
-[`v1.2.23`](https://github.com/openagent-uno/openagent-core/releases/tag/v1.2.23).
+[`v1.2.24`](https://github.com/openagent-uno/openagent-core/releases/tag/v1.2.24).
 
 ```sh
 pip install --no-index --find-links /path/to/verified-wheelhouse \
-  openagent-core==1.2.23 openagent-storage-sqlite==1.2.23
+  openagent-core==1.2.24 openagent-storage-sqlite==1.2.24
 # Include the extras' third-party dependencies in the verified wheelhouse.
 pip install --no-index --find-links /path/to/verified-wheelhouse \
-  'openagent-core[engine,providers,modules,retrieval]==1.2.23'
+  'openagent-core[engine,providers,modules,retrieval]==1.2.24'
 ```
 
 Packages shown above are independent distribution names. Hosts pin exact wheel

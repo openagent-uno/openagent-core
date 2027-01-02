@@ -1,5 +1,7 @@
 # OpenAgent core documentation
 
+[Core 1.2.24](releases/v1.2.24.md) answers a session turn first and saves what it taught afterwards, in a memory review that runs when the agent is idle. See [memory review](memory-review.md) and the [measurements](qualification/efficiency.md#core-1224).
+
 [Core 1.2.23](releases/v1.2.23.md) fixes a close of the store that never returned when it was cancelled while the catalog connection closed. Hosts on 1.2.22 should upgrade. See [catalog concurrency](model-catalog-concurrency.md#reading-back-what-was-just-written).
 
 [Core 1.2.22](releases/v1.2.22.md) reads a catalog row back as soon as it is written, bounds the load of the token vocabulary and starts subprocess MCP servers without a pause. See [catalog concurrency](model-catalog-concurrency.md#reading-back-what-was-just-written), the [context report](context-report.md#token-vocabulary-on-a-host-without-outbound-access) and [turn latency](turn-latency.md).

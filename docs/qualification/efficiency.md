@@ -314,6 +314,60 @@ failure on every run without the fix.
 The bound on the vocabulary load was not timed on a host without outbound
 access; it is covered by tests with a loader that never answers.
 
+## Core 1.2.24
+
+Core 1.2.24 answers a session turn first and leaves its memory to a
+[review](../memory-review.md) that runs when the agent is idle. Measured on
+the complete standalone stack with the local 35B model, the five jobs of
+[Core 1.2.20](#core-1220), each in a conversation of its own.
+
+### Five jobs through one running server
+
+| Seconds from message to answer | orders | migrate | inbox | logs | bugfix |
+| --- | --- | --- | --- | --- | --- |
+| 1.2.22, memory saved inside the turn (two rounds) | 23.3, 31.4 | 21.7, 19.3 | 24.8, 22.2 | 22.9, 23.2 | 33.4, 80.6 |
+| 1.2.24, 45 seconds between two jobs | 18.9 | 16.8 | 21.3 | 24.5 | 46.5 |
+| 1.2.24, 30 seconds between two jobs | 27.5 | 22.8 | 22.4 | 29.1 | 51.9 |
+| 1.2.24, 8 seconds between two jobs | 26.7 | 19.0 | 22.5 | 24.6 | 59.9 |
+
+With 45 seconds between two jobs a review ran after every answer and had
+ended before the next job: three model requests and 10.4 to 12.3 seconds of
+model time each. Its first request reads about 9,200 tokens that this engine
+does not reuse, which is 6 to 7 of those seconds.
+
+With 30 seconds the review of one job was still running when the next job
+started: it starts after 15 idle seconds and took 12 to 20 seconds in this
+round. A request on another conversation does not stop a running review, so
+the two shared the model and the job waited 3 to 5 seconds longer. With 8
+seconds the agent was never idle for 15 seconds and no review started; the
+turns stay open for a later one.
+
+Every job passed every check, except `bugfix` in the round with 8 seconds
+(2 of 13) and `orders` in the first 1.2.22 round (6 of 9). The rounds are one
+run each, and `bugfix` varies by a factor of two between runs of one version,
+so the table shows that the answer no longer waits for the saving, not a
+difference per job.
+
+### One process for each job
+
+A job that starts its own server and stops it afterwards gets the marker of
+a review too, and the server stops before the review runs. Nothing is saved
+in such a run; a disposable run that keeps no vault loses nothing by that,
+and one that keeps a vault saves when its user writes next
+([memory-review.md](../memory-review.md#limits)).
+
+| Seconds from start to end (two rounds) | orders | bugfix | logs | migrate | inbox |
+| --- | --- | --- | --- | --- | --- |
+| 1.2.22 | 32, 36 | 67, 45 | 32, 38 | 25, 27 | 32, 30 |
+| 1.2.24 | 25, 33 | 38, 83 | 28, 25 | 21, 24 | 29, 27 |
+| Pi, same hour as 1.2.24 | 19, 16 | 49, 29 | 27, 20 | 12, 14 | 16, 17 |
+
+Checks failed in these rounds: `orders` 6 of 9 in the second round of 1.2.24
+and of Pi, and `bugfix` 2 of 13 in the first round of 1.2.22. Seven to nine
+seconds of each 1.2.24 job are outside the model (start, stop and the
+client); four to five more are the first request of 9,700 tokens against
+1,450 for Pi.
+
 ## Limits
 
 - All runs use small local models with synthetic data, at temperature 0. Three
