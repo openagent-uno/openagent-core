@@ -513,3 +513,13 @@ their principal), `memory_review.revoked`, `memory_review.not_scheduled`
   tool result is saved only if the answer states it.
 
 Tests: `tests/public/test_memory_review.py`.
+
+## Prompt scope since 1.2.26
+
+Only a live memory child registered with the store gets the dedicated
+`core.memory_review` block. An ordinary delegation or a transcript that
+mentions a review still gets its ordinary prompt. The child keeps framework
+rules, host policy, identity, date, vault instructions and third-party blocks.
+It skips the built-in directions for foreground operations such as scheduling,
+delegation, history, file delivery and computer control. The runtime still
+checks the tool allowlist independently of the prompt.

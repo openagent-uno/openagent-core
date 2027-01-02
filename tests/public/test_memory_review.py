@@ -281,6 +281,8 @@ async def test_a_session_turn_answers_with_the_marker_and_is_reviewed_after(tmp_
         assert c.turns[0]["texts"][-1] == MARKER + "\n\nMy dog is called Otto"
         assert not any(CHECKPOINT in text for text in c.turns[0]["texts"])
         review, = c.reviews
+        assert "Review only for durable memory" in review["texts"][0]
+        assert "Review only for durable memory" not in c.turns[0]["texts"][0]
         assert "USER: My dog is called Otto" in transcript(review)
         assert "ASSISTANT: Answer 1." in transcript(review)
         assert review["tools"] == frozenset({"vault", "vault_gate"})
@@ -4204,3 +4206,12 @@ async def test_a_review_that_succeeds_ends_the_pause_of_its_principal(tmp_path, 
         await memory_review.drain(c.db, 5, agent=c.agent, start_waiting=True)
         assert "A fact of y" in transcript(c.reviews[-1]) and not coordinator.paused_keys
 
+
+
+def test_review_keeps_vault_and_unknown_module_policy():
+    from openagent_core.prompts import PromptBlock, rule_blocks
+
+    vault, tools = rule_blocks("module.vault.discipline", "core.tools")
+    custom = PromptBlock("core.tools", "1", "Do not store addresses", "extension")
+    scheduler = PromptBlock("module.scheduler", "2", "Schedule", "openagent-module-scheduler")
+    assert memory_review.review_blocks((vault, tools, custom, scheduler)) == (vault, custom)

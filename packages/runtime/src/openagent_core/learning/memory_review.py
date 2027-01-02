@@ -1096,6 +1096,25 @@ word: saved, if you wrote to the vault, otherwise nothing.
 """
 
 
+# Keep the framework, vault rules (including alternative backends), host
+# policy and extensions. Only omit known instructions for unavailable work.
+_FOREGROUND_RULES = {
+    "openagent-core": {"core.tools", "core.computers", "core.managers", "module.models",
+                       "module.delegation", "module.attachments"},
+    "openagent-module-mcp": {"module.mcp"},
+    "openagent-module-sessions": {"module.sessions.history"},
+    "openagent-module-search": {"module.search.federation"},
+    "openagent-module-scheduler": {"module.scheduler"},
+    "openagent-module-workflows": {"module.workflows"},
+    "openagent-module-events": {"module.events"},
+}
+
+
+def review_blocks(modules):
+    return tuple(block for block in modules
+                 if block.id not in _FOREGROUND_RULES.get(block.provenance, ()))
+
+
 def review_prompt(transcript: str, code: str | None = None) -> str:
     """The mission and the turns, fenced by a code the turns cannot contain."""
     code = code or uuid.uuid4().hex[:12]
