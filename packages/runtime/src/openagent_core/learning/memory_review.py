@@ -1283,6 +1283,12 @@ async def revoke_device(db: Any, device_id: str, revocation_epoch: int | None = 
     await _stop(dropped)
 
 
+def device_revoked(db: Any, ingress: Any) -> bool:
+    """Whether a turn this device sends now is below a revocation of the store."""
+    coordinator = _peek(db)
+    return coordinator is not None and _revoked(coordinator, ingress)
+
+
 def started(db: Any, agent: Any) -> None:
     """An agent that a stop marked as going away has been started again."""
     coordinator = _peek(db)

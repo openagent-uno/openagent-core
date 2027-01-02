@@ -801,7 +801,9 @@ class StreamSession:
         """
         try:
             from openagent_core.capabilities import procedure_read_only
-            from openagent_core.learning.memory_review import mark_turn, turn_context
+            from openagent_core.learning.memory_review import (
+                device_revoked, mark_turn, turn_context,
+            )
 
             db = self._memory_db()
             if (
@@ -817,6 +819,8 @@ class StreamSession:
                 or self._memory_turn_was_protected(written=False)
                 or db is None
                 or procedure_read_only()
+                # No review is scheduled for a device the store knows as revoked.
+                or device_revoked(db, ingress_identity)
             ):
                 return None
             key = self._memory_key(ingress_identity, principal)

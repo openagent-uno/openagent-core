@@ -2131,6 +2131,14 @@ async def test_a_revocation_reaches_the_reviews_of_closed_sessions_and_other_con
         assert len(c.waiting) == 2
         await memory_review.revoke_device(None, "phone")
         c.waiting.clear()
+        # A session that never saw the revocation tells its run no review
+        # follows a turn of the old authorization: the run gets its checkpoint.
+        fresh = await c.open("v")
+        await c.say(fresh, "Still the old phone", ingress=phone(3, "c6"))
+        assert prefixes(c)[-1] == "checkpoint" and "memory_review" not in (await ends(c, "v"))[-1]
+        await c.say(fresh, "The phone, authorized again", ingress=phone(4, "c7"))
+        assert prefixes(c)[-1] == "marker" and (await ends(c, "v"))[-1]["memory_review"]
+        await memory_review.drain(c.db, 0)
 
 
 # ── a turn that never ended ─────────────────────────────────────────
