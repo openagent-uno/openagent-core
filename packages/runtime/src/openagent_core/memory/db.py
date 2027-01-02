@@ -984,6 +984,15 @@ CREATE TABLE IF NOT EXISTS memory_review_positions (
     updated_at      REAL NOT NULL,
     PRIMARY KEY (session_id, review_key)
 );
+-- ``memory_review_barriers`` keeps the moment access was last withdrawn from
+-- a device (``memory_review.revoke_device``): no memory review reads a turn
+-- that began before it. ``device`` is an opaque key of the owner and the
+-- device; nothing that names either is stored.
+CREATE TABLE IF NOT EXISTS memory_review_barriers (
+    device      TEXT PRIMARY KEY,
+    barrier_ms  INTEGER NOT NULL,
+    updated_at  REAL NOT NULL
+);
 
 -- ── Events (webhook channel) ──
 --

@@ -50,30 +50,34 @@ def procedure_reads(pairs):
         _procedure_reads.reset(token)
 
 
-_denied_tools = ContextVar("openagent_denied_tools", default=frozenset())
+_only_tools = ContextVar("openagent_only_tools", default=None)
 
 
 @contextmanager
-def denied_tools(names):
-    """During this work these tools cannot run, whatever else allows them.
+def only_tools(names):
+    """During this work no tool runs but the ones named here, whatever else allows more.
 
     A name matches as its source offers it, and with the source in front of it
-    (``delete_note`` of ``vault`` is ``vault_delete_note``). Scopes add up: an
-    inner one can only refuse more.
+    (``read_note`` of ``vault`` is ``vault_read_note``). The check is made when
+    a tool is called, on every route to it: a tool that is listed nowhere is
+    refused also when a discovery gateway or a script asks for it. Scopes
+    narrow: inside another one only the names both allow remain.
     """
-    token = _denied_tools.set(_denied_tools.get() | frozenset(names))
+    allowed = frozenset(names)
+    outer = _only_tools.get()
+    token = _only_tools.set(allowed if outer is None else outer & allowed)
     try:
         yield
     finally:
-        _denied_tools.reset(token)
+        _only_tools.reset(token)
 
 
 def _tool_denied(source_id: str, name: str) -> bool:
-    denied = _denied_tools.get()
-    if not denied:
+    allowed = _only_tools.get()
+    if allowed is None:
         return False
     prefix = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in source_id)
-    return name in denied or prefix + "_" + name in denied
+    return name not in allowed and prefix + "_" + name not in allowed
 
 
 DENIED_TOOL_ERROR = "This work is not allowed to call this tool"
@@ -81,7 +85,8 @@ DENIED_TOOL_ERROR = "This work is not allowed to call this tool"
 
 def tool_denied(name: str) -> bool:
     """Whether the work in progress is refused the tool a model calls by this name."""
-    return name in _denied_tools.get()
+    allowed = _only_tools.get()
+    return allowed is not None and name not in allowed
 
 
 async def run_read_probe(callback, argument):

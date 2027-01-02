@@ -317,6 +317,9 @@ class StreamSession:
         # checked again at dispatch time so a frame accepted immediately
         # before the callback cannot start work after revocation.
         self._revoked_ingress_epochs: dict[str, int] = {}
+        # The part of those that withdrew access (``revoke_ingress_device``):
+        # a turn below one of these is left to no memory review.
+        self._withdrawn_ingress_epochs: dict[str, int] = {}
         self._burst_timer: asyncio.Task | None = None
         # Serialises the dispatch-loop's TextFinal handler with the
         # burst-drain task. Without it, a fresh TextFinal arriving in
@@ -598,12 +601,19 @@ class StreamSession:
         device_id: str,
         *,
         revocation_epoch: int | None = None,
+        withdrawn: bool = True,
     ) -> bool:
         """Drop and cancel only work owned by one authenticated device.
 
         A durable session can be attached by several devices. Revocation must
         cancel A's active turn and buffered media without closing the shared
         holder or disturbing an unrelated turn/burst owned by B.
+
+        ``withdrawn=False`` is for a host that closes a device's transports
+        without having withdrawn its access: the device disconnected, or its
+        membership could not be read. The work in progress is dropped all the
+        same, but the memory of its turns stays with their review: the device
+        is expected back.
         """
 
         affected = False
@@ -641,16 +651,21 @@ class StreamSession:
         ):
             affected = True
         # The memory review of a finished turn runs for that turn's device
-        # too, on this conversation and on every other one of the store.
-        try:
-            from openagent_core.learning.memory_review import revoke_device
-            if every_epoch:
-                # The host named no epoch: whatever this device has waiting
-                # goes, also what another conversation saw at a later epoch.
-                await revoke_device(self._memory_db(), device_id, None)
-            await revoke_device(self._memory_db(), device_id, revocation_epoch)
-        except Exception as e:  # noqa: BLE001 - revocation of the turn itself goes on
-            logger.debug("memory review revocation failed: %s", type(e).__name__)
+        # too, on this conversation and on every other one of the store. It
+        # goes only when access was withdrawn.
+        if withdrawn:
+            self._withdrawn_ingress_epochs[device_id] = max(
+                self._withdrawn_ingress_epochs.get(device_id, -1), revocation_epoch)
+            try:
+                from openagent_core.learning.memory_review import revoke_device
+                owner = self.handle or None
+                if every_epoch:
+                    # The host named no epoch: whatever this device has waiting
+                    # goes, also what another conversation saw at a later epoch.
+                    await revoke_device(self._memory_db(), device_id, None, owner=owner)
+                await revoke_device(self._memory_db(), device_id, revocation_epoch, owner=owner)
+            except Exception as e:  # noqa: BLE001 - revocation of the turn itself goes on
+                logger.debug("memory review revocation failed: %s", type(e).__name__)
 
         async with self._dispatch_lock:
             kept_burst: list[TextFinal] = []
@@ -788,6 +803,25 @@ class StreamSession:
             logger.debug("memory review key failed: %s", type(e).__name__)
             return None
 
+    def _memory_access_withdrawn(self, turn: dict[str, Any]) -> bool:
+        """Whether access was withdrawn from a device of this turn since it began.
+
+        As this session was told, or as the store was by another conversation.
+        A device whose transports were only closed keeps the review of its turn.
+        """
+        ingress = turn.get("ingress")
+        device_id = _ingress_device_id(ingress)
+        barrier = self._withdrawn_ingress_epochs.get(device_id) if device_id is not None else None
+        if barrier is not None and _ingress_auth_epoch(ingress) < barrier:
+            return True
+        try:
+            from openagent_core.learning.memory_review import device_revoked
+            return device_revoked(self._memory_db(), ingress, turn.get("principal"),
+                                  self.handle or None)
+        except Exception as e:  # noqa: BLE001 - what cannot be asked is not reviewed
+            logger.debug("memory review revocation check failed: %s", type(e).__name__)
+            return True
+
     async def _preempt_memory_review(self) -> None:
         """A new request stops the memory reviews of this session id."""
         try:
@@ -824,8 +858,9 @@ class StreamSession:
                 or self._memory_turn_was_protected(written=False)
                 or db is None
                 or procedure_read_only()
-                # No review is scheduled for a device the store knows as revoked.
-                or device_revoked(db, ingress_identity)
+                # No review is scheduled for a device the store knows access
+                # was withdrawn from.
+                or device_revoked(db, ingress_identity, principal, self.handle or None)
             ):
                 return None
             key = self._memory_key(ingress_identity, principal)
@@ -1203,8 +1238,9 @@ class StreamSession:
                 memory_turn = None
             if self._memory_protected or self._memory_turn_was_protected(written=False):
                 memory_turn = None
-            if memory_turn is not None and self._ingress_is_revoked(memory_turn.get("ingress")):
-                # Its device was revoked while the turn ran: nothing reviews it.
+            if memory_turn is not None and self._memory_access_withdrawn(memory_turn):
+                # Access was withdrawn from its device while the turn ran:
+                # nothing reviews it.
                 memory_turn = None
             if memory_turn is not None and self._memory_keys - {memory_turn["key"]}:
                 # Somebody else wrote into the stretch after the turn was

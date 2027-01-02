@@ -957,6 +957,10 @@ async def _invoke_registered_tool(
         if {"run_workflow", "workflow_manager_run_workflow"} & candidates:
             if _tool_is_denied(server, tool):
                 _deny_tool(server, tool)
+            from openagent_core.capabilities import DENIED_TOOL_ERROR, _tool_denied
+            if _tool_denied(server, "run_workflow"):
+                # Work that may call only some tools (``capabilities.only_tools``).
+                raise PermissionError(DENIED_TOOL_ERROR)
             from openagent_core.core.execution_origin import current_execution_origin
 
             call_args = _decode_tool_args(args)
@@ -988,6 +992,14 @@ async def _invoke_registered_tool(
 
     if _resolved_server is not None:
         _require_server_allowed(_resolved_server)
+
+    if fn is not None:
+        # Work that may call only some tools (``capabilities.only_tools``) is
+        # refused every other one here too, also a plain callable that no
+        # ``FunctionCall`` wraps.
+        from openagent_core.capabilities import DENIED_TOOL_ERROR, _tool_denied
+        if _tool_denied(_resolved_server or server, str(getattr(fn, "name", None) or tool)):
+            raise PermissionError(DENIED_TOOL_ERROR)
 
     if fn is None:
         misses = _note_miss(server, tool)

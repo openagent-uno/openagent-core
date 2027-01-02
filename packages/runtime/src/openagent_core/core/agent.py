@@ -1691,16 +1691,21 @@ class Agent:
         except Exception as e:  # noqa: BLE001 - a review never holds a stop
             logger.debug("memory review drain failed: %s", type(e).__name__)
 
-    async def revoke_memory_reviews(self, device_id: str, revocation_epoch: int | None = None) -> None:
-        """A device was revoked: no memory review runs for the turns it wrote.
+    async def revoke_memory_reviews(self, device_id: str, revocation_epoch: int | None = None, *,
+                                    owner: str | None = None) -> None:
+        """Access was withdrawn from a device: no memory review reads the turns it wrote.
 
-        A session that is open revokes its own device already. A host calls
-        this for the conversations whose sessions are closed: their reviews
-        wait on the store, not on a session.
+        Only for a real withdrawal: a device that merely disconnected, or
+        whose membership could not be read, keeps its reviews. A session that
+        is open tells the store itself. A host calls this for the
+        conversations whose sessions are closed: their reviews wait on the
+        store, not on a session. The withdrawal is kept in the store, so it
+        holds after a restart. ``owner`` names whose device it is when device
+        ids are unique only per owner.
         """
         try:
             from openagent_core.learning.memory_review import revoke_device
-            await revoke_device(self._db, device_id, revocation_epoch)
+            await revoke_device(self._db, device_id, revocation_epoch, owner=owner)
         except Exception as e:  # noqa: BLE001 - revocation of everything else goes on
             logger.debug("memory review revocation failed: %s", type(e).__name__)
 

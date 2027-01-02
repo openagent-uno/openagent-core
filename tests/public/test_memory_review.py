@@ -4,6 +4,7 @@ import contextvars
 import json
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +53,7 @@ class Provider(Model):
     reviewing: asyncio.Event
     answering: asyncio.Event
     fail_review = False
+    swallows = False            # goes on and finishes after it was cancelled
     during_turn = None
     saves_in_turn = False
     answer = None
@@ -68,7 +70,7 @@ class Provider(Model):
         run = review_run.current.get()
         self.requests.append({"texts": texts, "review": review, "tools": current_tool_allowlist(),
                               "read_only": procedure_read_only(),
-                              "denied": capabilities._denied_tools.get(),
+                              "only": capabilities._only_tools.get(),
                               "principal": current_on_behalf_identity(),
                               "origin": current_execution_origin(), "ingress": current_ingress_identity(),
                               "run": rt.current_run_id(), "emitter": current_child_stream_emitter(),
@@ -77,7 +79,11 @@ class Provider(Model):
         if review:
             self.reviewing.set()
             if self.hold is not None:
-                await self.hold.wait()
+                try:
+                    await self.hold.wait()
+                except asyncio.CancelledError:
+                    if not self.swallows:
+                        raise
             if self.fail_review:
                 raise RuntimeError("provider down")
             return ProviderResponse(role="assistant", content="saved")
@@ -1156,9 +1162,9 @@ async def test_a_range_that_was_not_reviewed_is_not_passed(tmp_path, monkeypatch
         first = [e["seq"] for e in await journal(c) if e["type"] == "turn/end"][5]
         real = memory_review.open_turns
 
-        async def then_fail(db, session_id, key, after):
+        async def then_fail(db, session_id, key, after, barrier=0):
             c.provider.fail_review = after >= first
-            return await real(db, session_id, key, after)
+            return await real(db, session_id, key, after, barrier)
 
         monkeypatch.setattr(memory_review, "open_turns", then_fail)
         await c.agent.drain_memory_reviews(start_waiting=True)
@@ -1419,35 +1425,36 @@ async def test_a_revoked_device_stops_its_review_and_its_turns_are_never_read_fo
         await c.review_done()
         assert len(c.reviews) == before + 1
         assert "office is in Turin" in transcript(c.reviews[-1]) and "4411" not in transcript(c.reviews[-1])
-        # The phone, authorized again, is a new principal of this conversation.
+        # The phone, authorized again, is the same principal of this
+        # conversation, and what it wrote before is still read by nobody.
         await c.say(session, "From the phone again: call me Ada", ingress=phone(1, "c3"))
         await c.review_done()
         assert len(c.reviews) == before + 2
         assert "call me Ada" in transcript(c.reviews[-1])
         assert all("4411" not in transcript(r) for r in c.reviews[before:])
         keys = [end["memory_review"] for end in await ends(c)]
-        assert len(set(keys)) == 3
-        assert keys[0] == memory_review.review_key("owner", None, phone())
-        assert keys[2] == memory_review.review_key("owner", None, phone(1, "c3"))
-        # The revoked turn stays unreviewed, under a key nobody writes with again.
-        assert await memory_review.reviewed_seq(c.db, "s", keys[0]) is None
+        assert keys[0] == keys[2] == memory_review.review_key("owner", None, phone()) != keys[1]
+        assert await memory_review.reviewed_seq(c.db, "s", keys[0]) == [
+            e["seq"] for e in await journal(c) if e["type"] == "turn/end"][-1]
 
 
-def test_the_key_of_a_turn_names_its_owner_principal_device_and_authorization():
+def test_the_key_of_a_turn_names_its_owner_principal_and_device():
     key = memory_review.review_key
     assert key("owner") == key("owner", None, None) == KEY and len(KEY) == 16
     distinct = {
         key("owner"), key("other"), key("owner", PRINCIPAL), key("owner", None, phone()),
-        key("owner", PRINCIPAL, phone()), key("owner", PRINCIPAL, phone(1)),
+        key("owner", PRINCIPAL, phone()),
         key("owner", OnBehalfIdentity(tenant_id="tenant", principal_type="user", handle="owner",
                                       device_id="laptop"), phone()),
         key("owner", OnBehalfIdentity(tenant_id="tenant", principal_type="user", handle="owner",
                                       device_id="phone", auth_kind="token"), phone()),
         key("owner", PRINCIPAL, TrustedIngressIdentity(device_id="laptop", connection_id="c1")),
     }
-    assert len(distinct) == 9
-    # The connection is not part of it: a reconnect stays the same principal.
+    assert len(distinct) == 8
+    # The connection is not part of it, nor the authorization epoch a host
+    # counts for the device: a reconnect stays the same principal.
     assert key("owner", PRINCIPAL, phone(0, "c1")) == key("owner", PRINCIPAL, phone(0, "c9"))
+    assert key("owner", PRINCIPAL, phone(0)) == key("owner", PRINCIPAL, phone(3))
 
 
 # ── protected content ───────────────────────────────────────────────
@@ -2003,16 +2010,15 @@ async def test_the_reviews_of_sessions_behind_a_stand_in_are_the_agents_to_drain
         await front.drain_memory_reviews(5, start_waiting=True)
         assert any("The region is eu-west" in transcript(review) for review in c.reviews[1:])
         assert not c.waiting
-        # An object that cannot say whose it is, is its own.
-        alone = object()
-        assert memory_review.review_scope(alone) is alone and memory_review.review_scope(front) is c.agent
+        # An object that cannot say whose it is names no agent.
+        assert memory_review.review_scope(object()) is None
+        assert memory_review.review_scope(front) is c.agent is memory_review.review_scope(c.agent)
 
         class Silent:
             def __getattr__(self, name):
                 raise RuntimeError("not now")
 
-        silent = Silent()
-        assert memory_review.review_scope(silent) is silent
+        assert memory_review.review_scope(Silent()) is None
 
 
 @pytest.mark.asyncio
@@ -2138,7 +2144,7 @@ async def test_a_revocation_reaches_the_reviews_of_closed_sessions_and_other_con
         assert scheduled(phone(4, "c5"), "u") is True
         # An older barrier never lowers a newer one.
         await memory_review.revoke_device(c.db, "phone", 2)
-        assert c.db._memory_review_coordinator.revoked == {"tablet": 1, "phone": 4}
+        assert c.db._memory_review_coordinator.revoked == {(None, "tablet"): 1, (None, "phone"): 4}
         assert len(c.waiting) == 2
         await memory_review.revoke_device(None, "phone")
         c.waiting.clear()
@@ -2163,7 +2169,7 @@ async def test_a_revocation_without_an_epoch_reaches_what_another_conversation_s
         # The session that is asked only ever saw the first authorization.
         await first.revoke_ingress_device("phone")
         assert not c.waiting and len(c.logged("memory_review.revoked")) == 2
-        assert c.db._memory_review_coordinator.revoked == {"phone": 4}
+        assert c.db._memory_review_coordinator.revoked == {("owner", "phone"): 4}
 
 
 @pytest.mark.asyncio
@@ -2177,7 +2183,7 @@ async def test_a_session_asked_to_revoke_at_an_epoch_reaches_the_other_conversat
         assert len(c.waiting) == 3
         await first.revoke_ingress_device("phone", revocation_epoch=1)
         assert [slot[0] for slot in c.waiting] == ["t"] and len(c.logged("memory_review.revoked")) == 2
-        assert c.db._memory_review_coordinator.revoked == {"phone": 1}
+        assert c.db._memory_review_coordinator.revoked == {("owner", "phone"): 1}
 
 
 # ── a turn that never ended ─────────────────────────────────────────
@@ -2345,33 +2351,39 @@ async def test_failures_counted_before_a_restart_still_count_after_it(tmp_path, 
         assert prefixes(c) == ["marker", "checkpoint"] and not c.waiting
 
 
+async def _no_look(*_args):
+    """The look for open turns, switched off: it would start reviews of its own."""
+
+
 @pytest.mark.asyncio
-async def test_reviews_that_fail_on_every_conversation_pause_the_whole_store(tmp_path, monkeypatch):
+async def test_reviews_that_fail_for_several_principals_pause_the_whole_store(tmp_path, monkeypatch):
     limit = memory_review.STORE_FAILURES_BEFORE_PAUSE
+    monkeypatch.setattr(memory_review, "_sweep", _no_look)
     async with chat(tmp_path, monkeypatch) as c:
         coordinator = memory_review._coordinator(c.db)
 
-        async def one(name, text="A fact"):
-            session = await c.open(name)
+        async def one(name, handle, text="A fact"):
+            session = await c.open(name, handle=handle)
             await c.say(session, text)
             await c.review_done(name)
             return session
 
         c.provider.fail_review = True
         for n in range(limit - 1):
-            await one("a%d" % n)
+            await one("a%d" % n, ("alice", "bob")[n % 2])
         # A review that works in between: the failures were not in a row.
         c.provider.fail_review = False
-        await one("fine")
-        assert coordinator.failed_in_a_row == 0
+        await one("fine", "alice")
+        assert coordinator.failed_in_a_row == []
         c.provider.fail_review = True
         for n in range(limit - 1):
-            await one("b%d" % n)
-        assert not c.logged("memory_review.paused") and coordinator.failed_in_a_row == limit - 1
-        await one("last")
-        assert [(p["session_id"], p["failures"]) for p in c.logged("memory_review.paused")] == [(None, limit)]
-        # Every conversation gets its checkpoint back, also one that never failed.
-        fresh = await one("fresh")
+            await one("b%d" % n, ("alice", "bob")[n % 2])
+        assert not c.logged("memory_review.paused") and len(coordinator.failed_in_a_row) == limit - 1
+        await one("last", "bob")
+        assert [(p["session_id"], p["scope"], p["failures"]) for p in c.logged("memory_review.paused")] == [
+            (None, "store", limit)]
+        # Every conversation gets its checkpoint back, also of somebody whose reviews never failed.
+        fresh = await one("fresh", "carol")
         assert prefixes(c)[-1] == "checkpoint" and not c.waiting
         assert "memory_review" not in (await ends(c, "fresh"))[-1]
         # When the pause is over the turns are left to a review again.
@@ -2380,6 +2392,84 @@ async def test_reviews_that_fail_on_every_conversation_pause_the_whole_store(tmp
         await c.say(fresh, "And again")
         await c.review_done("fresh")
         assert prefixes(c)[-1] == "marker" and coordinator.paused_all == 0.0
+
+
+@pytest.mark.asyncio
+async def test_one_failure_of_somebody_else_does_not_make_it_the_whole_store(tmp_path, monkeypatch):
+    limit = memory_review.STORE_FAILURES_BEFORE_PAUSE
+    assert memory_review.STORE_FAILURES_EACH == 2
+    monkeypatch.setattr(memory_review, "_sweep", _no_look)
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.fail_review = True
+        for n, handle in enumerate(["alice"] * (limit - 1) + ["bob"]):
+            session = await c.open("s%d" % n, handle=handle)
+            await c.say(session, "A fact")
+            await c.review_done("s%d" % n)
+        # Six in a row on the store, five of them one user's: the store goes on.
+        assert not [p for p in c.logged("memory_review.paused") if p["scope"] == "store"]
+        assert memory_review._coordinator(c.db).paused_all == 0.0
+        carol = await c.open("carol", handle="carol")
+        await c.say(carol, "A fact")
+        assert prefixes(c)[-1] == "marker"
+        await memory_review.drain(c.db, 0)
+
+
+@pytest.mark.asyncio
+async def test_the_failing_conversations_of_one_principal_pause_that_principal_alone(tmp_path, monkeypatch):
+    limit = memory_review.PRINCIPAL_FAILURES_BEFORE_PAUSE
+    monkeypatch.setattr(memory_review, "_sweep", _no_look)
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        alice_key = memory_review.review_key("alice")
+
+        async def one(name, handle, text="A fact"):
+            session = await c.open(name, handle=handle)
+            await c.say(session, text)
+            await c.review_done(name)
+            return session
+
+        c.provider.fail_review = True
+        for n in range(limit - 1):
+            await one("a%d" % n, "alice")
+        assert not c.logged("memory_review.paused")
+        await one("last", "alice")
+        assert [(p["scope"], p["failures"]) for p in c.logged("memory_review.paused")] == [("principal", limit)]
+        assert coordinator.paused_all == 0.0 and list(coordinator.paused_keys) == [alice_key]
+        # Every conversation of that principal gets its checkpoint, also a new one.
+        c.provider.fail_review = False
+        fresh = await one("fresh", "alice")
+        assert prefixes(c)[-1] == "checkpoint" and "memory_review" not in (await ends(c, "fresh"))[-1]
+        # Somebody else is reviewed as before.
+        await one("bob", "bob")
+        assert prefixes(c)[-1] == "marker" and (await ends(c, "bob"))[-1]["memory_review"]
+        assert "A fact" in transcript(c.reviews[-1])
+        # When the pause is over the principal's turns are left to a review again.
+        coordinator.paused_keys[alice_key] = time.monotonic() - 1
+        await c.say(fresh, "And again")
+        await c.review_done("fresh")
+        assert prefixes(c)[-1] == "marker" and not coordinator.paused_keys
+
+
+@pytest.mark.asyncio
+async def test_one_conversation_that_keeps_failing_pauses_nothing_but_itself(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        session = await c.open()
+        c.provider.fail_review = True
+        for n in range(memory_review.PRINCIPAL_FAILURES_BEFORE_PAUSE + 2):
+            # As when each pause of this conversation has run out.
+            coordinator.paused.clear()
+            await c.say(session, "Fact %d" % n)
+            await c.review_done()
+        scopes = [p["scope"] for p in c.logged("memory_review.paused")]
+        assert scopes and set(scopes) == {"conversation"}
+        assert not coordinator.paused_keys and coordinator.paused_all == 0.0
+        # Another conversation of the same principal is still left to a review.
+        c.provider.fail_review = False
+        other = await c.open("t")
+        await c.say(other, "The port is 8443")
+        await c.review_done("t")
+        assert prefixes(c)[-1] == "marker" and "The port is 8443" in transcript(c.reviews[-1])
 
 
 # ── a text the journal did not keep whole ───────────────────────────
@@ -2612,7 +2702,7 @@ async def test_nothing_is_found_for_a_principal_that_is_revoked_or_stopping_mean
         real = memory_review._owes_review
 
         def revoke():
-            coordinator.revoked["phone"] = 1
+            coordinator.revoked[(None, "phone")] = 1
 
         def stop():
             coordinator.stopped.append(c.agent)
@@ -2651,16 +2741,80 @@ async def test_nothing_is_found_for_a_principal_that_is_revoked_or_stopping_mean
 # ── what a review may call ──────────────────────────────────────────
 
 
+def _note_vault_catalog():
+    """The tools of the note vault, read from the list its own server serves."""
+    import re
+
+    import openagent_core
+
+    served = Path(openagent_core.__file__).parent / "mcp/servers/vault/src/createServer.ts"
+    names = tuple(re.findall(r'^\s*name: "(\w+)",\s*$', served.read_text(encoding="utf-8"), re.M))
+    assert {"read_note", "write_note", "delete_note", "move_file"} <= set(names)
+    return names
+
+
+def _vault_gate_catalog():
+    """The toolkit that a host loads beside the note vault, as it builds it."""
+    from openagent_core.mcp.servers.tool_search.adapters import _functions_dict
+    from openagent_core.mcp.servers.vault_gate.adapters import build_runtime_toolkit
+
+    toolkit = build_runtime_toolkit()
+    assert {"vault_gate", "vault_doctor", "vault_search"} <= set(_functions_dict(toolkit))
+    return toolkit
+
+
+def _document_vault_module(called):
+    """The document vault's own module over a store that only records."""
+    from openagent_core.dream_evidence import DocumentDreamEvidence
+    from openagent_core.memory.vault.document_store import DocumentVault
+    from openagent_module_vault.document_backend import DocumentModule
+
+    class Store:
+        dream_queue = object()
+
+        def __getattr__(self, operation):
+            async def record(_context, **arguments):
+                called.append("documents:" + operation)
+                return {"path": arguments.get("path", ""), "revision": 1, "notes": []}
+            return record
+
+    class Evidence:
+        async def enabled(self, _vault, _context):
+            return True
+
+        async def read(self, _store, _execution):
+            called.append("documents:evidence")
+            return {}
+
+    store, evidence = Store(), Evidence()
+    services = SimpleNamespace(
+        optional=lambda key: {DocumentVault: store, DocumentDreamEvidence: evidence}.get(key),
+        require=lambda key: store)
+    return DocumentModule(SimpleNamespace(services=services, config=SimpleNamespace(surfaces=())))
+
+
+_DOCUMENT_ARGUMENTS = {
+    "vault_read_note": {"path": "topics/a.md"},
+    "vault_write_note": {"path": "topics/a.md", "content": "A", "expected_revision": 0},
+    "vault_search": {"query": "a"},
+    "vault_backlinks": {"path": "topics/a.md"},
+    "vault_history": {"path": "topics/a.md"},
+    "vault_forget_note": {"path": "topics/a.md", "expected_revision": 1},
+}
+
+
 @pytest.mark.asyncio
-async def test_a_review_is_refused_the_tools_that_remove_or_move_a_note(tmp_path, monkeypatch):
-    from openagent_core import ExecutionContext, PrincipalRef
+async def test_a_review_may_call_the_listed_tools_of_either_vault_and_nothing_else(tmp_path, monkeypatch):
+    from openagent_core import ExecutionContext, PrincipalRef, runtime as runtime_module
     from openagent_core.capabilities import (
-        DENIED_TOOL_ERROR, CapabilityCatalog, FunctionSource, ToolDefinition, denied_tools, tool_denied,
+        DENIED_TOOL_ERROR, CapabilityCatalog, FunctionSource, ToolDefinition, only_tools, tool_denied,
     )
     from openagent_core.mcp._runtime.function import Function, FunctionCall
+    from openagent_core.mcp.servers.tool_search.adapters import (
+        _call_scoped_tool_impl, _functions_dict, _invoke_registered_tool,
+    )
 
-    denied = memory_review.REVIEW_DENIED_TOOLS
-    assert {"vault_delete_note", "vault_move_note", "vault_rename_note"} <= set(denied)
+    allowed = memory_review.REVIEW_TOOLS
     principal = PrincipalRef("host", "tenant", "alice")
     context = ExecutionContext(principal, principal, principal, "session", "agent", (principal,))
     called = []
@@ -2668,52 +2822,168 @@ async def test_a_review_is_refused_the_tools_that_remove_or_move_a_note(tmp_path
     async def authorize(*args, **kwargs):
         return True
 
-    def tool(name):
+    def served(name):
         async def run(_arguments, _context):
             called.append(name)
             return {"ok": name}
         return run
 
-    catalog = CapabilityCatalog(SimpleNamespace(authorize=authorize))
-    for source_id, names in (("vault", ("delete_note", "move_note", "write_note")),
-                             ("vault-gate", ("vault_rename_note", "vault_gate"))):
+    note_vault = _note_vault_catalog()
+    gate = _vault_gate_catalog()
+    gate_names = tuple(_functions_dict(gate))
+    documents = _document_vault_module(called)
+    document_names = tuple(tool.name for tool in documents.source.tools)
+    assert "vault_review_activity" in document_names
+
+    # Both flavours as a model is offered them: the note vault with its gate,
+    # and the document vault.
+    files = CapabilityCatalog(SimpleNamespace(authorize=authorize))
+    for source_id, names in (("vault", note_vault), ("vault-gate", gate_names)):
         source = FunctionSource(tuple(ToolDefinition(name, "A vault tool", {}) for name in names),
-                                {name: tool(name) for name in names})
-        catalog.register(source_id, source, source, target_label="fixture")
-    refs = {descriptor.name: descriptor.tool_ref for descriptor in await catalog.discover(context)}
-    with denied_tools(denied):
-        for name in ("delete_note", "move_note", "vault_rename_note"):
-            with pytest.raises(PermissionError, match=DENIED_TOOL_ERROR):
-                await catalog.call_tool(refs[name], {}, context)
-        assert await catalog.call_tool(refs["write_note"], {}, context) == {"ok": "write_note"}
-        assert await catalog.call_tool(refs["vault_gate"], {}, context) == {"ok": "vault_gate"}
-        # An inner scope can only refuse more.
-        with denied_tools(("vault_gate",)):
-            assert tool_denied("vault_delete_note") and tool_denied("vault_gate")
-        assert not tool_denied("vault_gate")
-    assert called == ["write_note", "vault_gate"]
-    assert await catalog.call_tool(refs["delete_note"], {}, context) == {"ok": "delete_note"}
+                                {name: served(source_id + ":" + name) for name in names})
+        files.register(source_id, source, source, target_label="fixture")
+    stored = CapabilityCatalog(SimpleNamespace(authorize=authorize))
+    stored.register("vault", documents.source, documents.source, target_label="fixture")
 
-    # Whatever serves the tool: the call a model makes stops before its entrypoint.
-    def delete(path: str = "") -> str:
-        called.append("function")
-        return "deleted"
+    model_names = {
+        **{"vault_" + name: (files, "vault", name) for name in note_vault},
+        **{name: (files, "vault-gate", name) for name in gate_names},
+    }
+    document_model_names = {name: (stored, "vault", name) for name in document_names}
+    every = set(model_names) | set(document_model_names)
+    # What must never be within reach of a review, by name: it removes, moves
+    # or forgets a note, or runs over the whole vault.
+    never = {"vault_delete_note", "vault_move_note", "vault_move_file", "vault_manage_tags",
+             "vault_rename_note", "vault_doctor", "vault_dream", "vault_init", "vault_regenerate_derived",
+             "vault_gate", "vault_forget_note", "vault_review_activity"}
+    assert never <= every and not never & allowed
+    # Every vault name on the list is a tool one of the two vaults really has,
+    # and the rest of the list is the discovery gateway.
+    assert {name for name in allowed if name.startswith("vault_")} <= every
+    assert {name for name in allowed if not name.startswith("vault_")} == {
+        "tool_search_list_servers", "tool_search_list_tools", "tool_search_describe_tool",
+        "tool_search_call_tool", "tool_search_call_named_tool"}
+    assert "run_python" not in allowed and not any("workflow" in name for name in allowed)
 
-    def call():
-        return FunctionCall(function=Function(name="vault_delete_note", entrypoint=delete), arguments={})
+    async def refs_of(catalog):
+        return {(descriptor.source_id, descriptor.name): descriptor.tool_ref
+                for descriptor in await catalog.discover(context)}
 
-    with denied_tools(denied):
-        for result in (await call().aexecute(), call().execute()):
-            assert (result.status, result.error) == ("failure", DENIED_TOOL_ERROR)
-    assert "function" not in called
-    assert (await call().aexecute()).status == "success" and call().execute().result == "deleted"
+    refs = {files: await refs_of(files), stored: await refs_of(stored)}
+    assert len(refs[files]) == len(model_names) and len(refs[stored]) == len(document_names)
 
-    # A review runs inside that refusal, and a turn does not.
+    # 1. The catalog, which every native call and every script ends in.
+    pool = {catalog: SimpleNamespace(_capability_binding=SimpleNamespace(catalog=catalog))
+            for catalog in (files, stored)}
+    for catalog, names in ((files, model_names), (stored, document_model_names)):
+        tokens = (runtime_module._current_runtime.set(SimpleNamespace(capabilities=catalog)),
+                  runtime_module._current_context.set(context))
+        try:
+            with only_tools(allowed):
+                for name, (_, source_id, offered) in sorted(names.items()):
+                    arguments = _DOCUMENT_ARGUMENTS.get(name, {}) if catalog is stored else {}
+                    ref = refs[catalog][(source_id, offered)]
+                    called.clear()
+                    if name in allowed:
+                        assert not tool_denied(name)
+                        await catalog.call_tool(ref, arguments, context)
+                        # A script reaches a tool through the same call.
+                        await _call_scoped_tool_impl(pool[catalog], ref, arguments)
+                        assert len(called) == 2, name
+                        continue
+                    assert tool_denied(name)
+                    with pytest.raises(PermissionError, match=DENIED_TOOL_ERROR):
+                        await catalog.call_tool(ref, arguments, context)
+                    with pytest.raises(PermissionError, match=DENIED_TOOL_ERROR):
+                        await _call_scoped_tool_impl(pool[catalog], ref, arguments)
+                    assert not called, name
+        finally:
+            runtime_module._current_context.reset(tokens[1])
+            runtime_module._current_runtime.reset(tokens[0])
+    # Outside a review nothing of this applies.
+    called.clear()
+    assert await files.call_tool(refs[files][("vault", "delete_note")], {}, context) == {"ok": "vault:delete_note"}
+
+    # 2. The call a model makes, whatever serves the tool, and 3. the
+    # discovery gateway, which resolves a name to the toolkit's own function.
+    def recorded(name):
+        async def run(**_arguments):
+            called.append(name)
+            return {"ok": name}
+        return run
+
+    for function in _functions_dict(gate).values():
+        function.entrypoint = recorded(function.name)
+    note_toolkit = SimpleNamespace(name="vault", functions={}, async_functions={
+        "vault_" + name: Function(name="vault_" + name, entrypoint=recorded("vault_" + name))
+        for name in note_vault})
+    document_toolkit = SimpleNamespace(name="vault", functions={}, async_functions={
+        name: Function(name=name, entrypoint=recorded(name)) for name in document_names})
+    plain = {}
+
+    def raw(name):
+        def run(**_arguments):
+            called.append("raw:" + name)
+            return {"ok": name}
+        return run
+
+    for flavour, toolkits in (("files", {"vault": note_toolkit, "vault-gate": gate}),
+                              ("documents", {"vault": document_toolkit})):
+        plain[flavour] = {server: SimpleNamespace(name=server, functions={
+            name: raw(name) for name in _functions_dict(toolkit)}, async_functions={})
+            for server, toolkit in toolkits.items()}
+        for served_by in (toolkits, plain[flavour]):
+            broker = SimpleNamespace(toolkit_by_name=served_by.get, _toolkit_by_name=served_by)
+            for server, toolkit in served_by.items():
+                for name, function in sorted(_functions_dict(toolkit).items()):
+                    called.clear()
+                    with only_tools(allowed):
+                        if name in allowed:
+                            await _invoke_registered_tool(broker, server, name, {})
+                            if isinstance(function, Function):
+                                assert (await FunctionCall(function=function, arguments={}).aexecute()
+                                        ).status == "success"
+                            assert called, name
+                            continue
+                        with pytest.raises(PermissionError, match=DENIED_TOOL_ERROR):
+                            await _invoke_registered_tool(broker, server, name, {})
+                        # The name without the source in front of it is the same tool.
+                        if name.startswith(server + "_"):
+                            with pytest.raises(PermissionError, match=DENIED_TOOL_ERROR):
+                                await _invoke_registered_tool(broker, server, name[len(server) + 1:], {})
+                        if isinstance(function, Function):
+                            for result in (await FunctionCall(function=function, arguments={}).aexecute(),
+                                           FunctionCall(function=function, arguments={}).execute()):
+                                assert (result.status, result.error) == ("failure", DENIED_TOOL_ERROR)
+                    assert not called, name
+    # A workflow that a gateway would run in this process is refused as well.
+    runner_calls = []
+
+    async def runner(*args, **kwargs):
+        runner_calls.append(args)
+        return {"ok": True}
+
+    workflows = SimpleNamespace(toolkit_by_name=lambda _name: None, _toolkit_by_name={},
+                                _interactive_workflow_runner=runner)
+    with only_tools(allowed):
+        with pytest.raises(PermissionError, match=DENIED_TOOL_ERROR):
+            await _invoke_registered_tool(workflows, "workflow-manager", "run_workflow", {"id_or_name": "w"})
+    assert not runner_calls
+
+    # Scopes narrow: inside another one only what both allow remains.
+    with only_tools(allowed):
+        with only_tools(("vault_read_note", "vault_delete_note")):
+            assert not tool_denied("vault_read_note")
+            assert tool_denied("vault_delete_note") and tool_denied("vault_write_note")
+        assert not tool_denied("vault_write_note")
+    assert not tool_denied("vault_delete_note")
+
+    # A review runs inside that list, and a turn does not.
     async with chat(tmp_path, monkeypatch) as c:
         session = await c.open()
         await c.say(session, "My dog is called Otto")
         await c.review_done()
-        assert c.reviews[0]["denied"] == frozenset(denied) and c.turns[0]["denied"] == frozenset()
+        assert c.reviews[0]["only"] == allowed and c.turns[0]["only"] is None
 
 
 # ── the agent is busy, or is not ────────────────────────────────────
@@ -2896,3 +3166,599 @@ async def test_a_write_waits_for_another_tasks_transaction_to_end(tmp_path, monk
         assert not c.logged("memory_review.persist_busy")
         assert await memory_review.reviewed_seq(c.db, "s", KEY) == 7
         assert await rows(c, "SELECT session_id FROM vault_save_reminders") == [("half",)]
+
+
+# ── access withdrawn, and a device that only went away ──────────────
+
+
+async def last_end(c, session_id="s"):
+    return [e["seq"] for e in await journal(c, session_id) if e["type"] == "turn/end"][-1]
+
+
+@pytest.mark.asyncio
+async def test_what_a_withdrawal_forbids_is_still_forbidden_after_a_restart(tmp_path, monkeypatch):
+    key = memory_review.review_key("owner", None, phone())
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        session, other = await c.open(), await c.open("t")
+        await c.say(session, "From the phone: the safe code is 4411", ingress=phone(1))
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        await c.say(other, "From the phone: the alarm code is 9922", ingress=phone(1))
+        assert len(c.waiting) == 2
+        await session.revoke_ingress_device("phone", revocation_epoch=2)
+        assert not c.waiting
+        (tag, barrier), = await rows(c, "SELECT device, barrier_ms FROM memory_review_barriers")
+        # Nothing that names the owner or the device is kept, and the moment
+        # is not before anything the journal holds.
+        assert "phone" not in tag and "owner" not in tag and len(tag) == 24
+        assert barrier >= max(e["ts_ms"] for e in await journal(c) + await journal(c, "t"))
+        forbidden = await last_end(c), await last_end(c, "t")
+    # The next process counts the epochs of devices from 0 again and knows of
+    # no withdrawal but the one the store kept.
+    async with chat(tmp_path, monkeypatch) as c:
+        assert not memory_review._coordinator(c.db).revoked and not c.waiting
+        session = await c.open()
+        await c.say(session, "From the phone again: call me Ada", ingress=phone(0, "c7"))
+        await c.review_done()
+        await c.review_done("t")
+        read = [transcript(review) for review in c.reviews]
+        assert len(read) == 1 and "call me Ada" in read[0]
+        assert "4411" not in read[0] and "9922" not in read[0]
+        # Both conversations are past what was forbidden: nothing looks at it again.
+        assert await position(c, "s", key) == await last_end(c) > forbidden[0]
+        assert await position(c, "t", key) == forbidden[1]
+        assert [d["outcome"] for d in c.logged("memory_review.done")] in (
+            ["reviewed", "nothing_reviewable"], ["nothing_reviewable", "reviewed"])
+
+
+@pytest.mark.asyncio
+async def test_a_device_whose_transports_were_only_closed_keeps_its_reviews(tmp_path, monkeypatch):
+    key = memory_review.review_key("owner", None, phone())
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        session = await c.open()
+        await c.say(session, "From the phone: my dentist is Dr. Rossi", ingress=phone(1))
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        running = c.pending().task
+        # The host closed what the device had open and did not withdraw its access.
+        await session.revoke_ingress_device("phone", revocation_epoch=2, withdrawn=False)
+        assert not running.done() and list(c.waiting) == [("s", key)]
+        assert not c.logged("memory_review.revoked") and not memory_review._coordinator(c.db).revoked
+        assert await rows(c, "SELECT device FROM memory_review_barriers") == []
+        assert not memory_review.device_revoked(c.db, phone(1))
+        # A turn the disconnect cut short stays with its review as well.
+        c.provider.hold_turn = asyncio.Event()
+        c.provider.answering.clear()
+        await c.send(session, "From the phone: and my doctor is Dr. Bianchi", ingress=phone(2, "c2"))
+        await asyncio.wait_for(c.provider.answering.wait(), 10)
+        await session.revoke_ingress_device("phone", revocation_epoch=3, withdrawn=False)
+        async with asyncio.timeout(10):
+            while len(await ends(c)) < 2:
+                await asyncio.sleep(.01)
+        assert (await ends(c))[-1].get("memory_review") == key
+        c.provider.hold_turn = c.provider.hold = None
+        c.provider.hold_turn = None
+        # The device is back, at whatever epoch the host counts now.
+        await c.say(session, "From the phone: I am back", ingress=phone(3, "c3"), turns=2)
+        await c.review_done()
+        read = "\n".join(transcript(review) for review in c.reviews)
+        for text in ("Dr. Rossi", "Dr. Bianchi", "I am back"):
+            assert text in read
+        assert await position(c, "s", key) == await last_end(c)
+
+
+@pytest.mark.asyncio
+async def test_access_withdrawn_during_a_turn_leaves_it_to_no_review(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        session = await c.open()
+        c.provider.hold_turn = asyncio.Event()
+        await c.send(session, "From the phone: the safe code is 4411", ingress=phone(1))
+        await asyncio.wait_for(c.provider.answering.wait(), 10)
+        await session.revoke_ingress_device("phone", revocation_epoch=2)
+        async with asyncio.timeout(10):
+            while not await ends(c):
+                await asyncio.sleep(.01)
+        assert "memory_review" not in (await ends(c))[-1] and not c.waiting
+        c.provider.hold_turn = None
+
+
+@pytest.mark.asyncio
+async def test_a_device_that_comes_back_finds_the_turns_it_left_open(tmp_path, monkeypatch):
+    key = memory_review.review_key("owner", None, phone())
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        session = await c.open()
+        await c.say(session, "Open at epoch 1: the region is eu-west", ingress=phone(1))
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        assert (await ends(c))[-1]["memory_review"] == key
+        # The process stops with the review in the middle.
+    async with chat(tmp_path, monkeypatch) as c:
+        session = await c.open()
+        # After the restart the host counts this device's epochs from 0.
+        await c.say(session, "Back at epoch 0: the port is 8443", ingress=phone(0, "c2"))
+        await c.review_done()
+        review, = c.reviews
+        assert "the region is eu-west" in transcript(review) and "the port is 8443" in transcript(review)
+        assert {end["memory_review"] for end in await ends(c)} == {key}
+        # And at a later epoch of the same process it is the same principal still.
+        await c.say(session, "At epoch 5: the zone is b", ingress=phone(5, "c3"))
+        await c.review_done()
+        assert "the zone is b" in transcript(c.reviews[-1]) and len(c.reviews) == 2
+        assert await position(c, "s", key) == await last_end(c)
+
+
+@pytest.mark.asyncio
+async def test_a_withdrawal_reaches_a_turn_whose_identity_names_the_device_without_sending_it(
+        tmp_path, monkeypatch):
+    laptop = TrustedIngressIdentity(device_id="laptop", connection_id="c2")
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        session = await c.open(on_behalf_identity=PRINCIPAL)
+        # No device sent it; its verified identity is the phone's.
+        await c.say(session, "For the phone: the safe code is 4411")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        running = c.pending().task
+        assert c.pending().ingress is None
+        await c.agent.revoke_memory_reviews("phone", 3)
+        assert running.cancelled() and not c.waiting and c.logged("memory_review.revoked")
+        c.provider.hold = None
+        # Nor is a turn another device sends for that identity left to a
+        # review: that identity has no epoch that could be above the withdrawal.
+        await c.say(session, "From the laptop, for the phone: the alarm code is 9922", ingress=laptop)
+        assert prefixes(c)[-1] == "checkpoint" and "memory_review" not in (await ends(c))[-1]
+        assert not c.waiting and not c.reviews[1:]
+        assert memory_review.device_revoked(c.db, None, PRINCIPAL)
+        assert memory_review.device_revoked(c.db, laptop, PRINCIPAL)
+        assert not memory_review.device_revoked(c.db, laptop)
+    async with chat(tmp_path, monkeypatch) as c:
+        session = await c.open(on_behalf_identity=PRINCIPAL)
+        await c.say(session, "For the phone, after the restart: call me Ada")
+        await c.review_done()
+        read = "\n".join(transcript(review) for review in c.reviews)
+        assert "call me Ada" in read and "4411" not in read and "9922" not in read
+
+
+@pytest.mark.asyncio
+async def test_a_withdrawal_is_of_one_owners_device_and_not_of_anothers_with_the_same_id(tmp_path, monkeypatch):
+    alice_key = memory_review.review_key("alice", None, phone())
+    bob_key = memory_review.review_key("bob", None, phone())
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        alice, bob = await c.open("a", handle="alice"), await c.open("b", handle="bob")
+        await c.say(alice, "Alice's phone: the safe code is 4411", ingress=phone())
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        await c.say(bob, "Bob's phone: the gate code is 9922", ingress=phone())
+        assert set(c.waiting) == {("a", alice_key), ("b", bob_key)}
+        await alice.revoke_ingress_device("phone")
+        assert list(c.waiting) == [("b", bob_key)]
+        assert memory_review._coordinator(c.db).revoked == {("alice", "phone"): 1}
+        assert memory_review.device_revoked(c.db, phone(), None, "alice")
+        assert not memory_review.device_revoked(c.db, phone(), None, "bob")
+        # Bob's phone gets the marker for its next turn, Alice's old authorization the checkpoint.
+        c.provider.reviewing.clear()
+        await c.say(bob, "Bob's phone: and the door code is 7700", ingress=phone())
+        assert prefixes(c)[-1] == "marker"
+        # (on a conversation whose session did not see the withdrawal itself)
+        await c.say(await c.open("a2", handle="alice"), "Alice's phone, as it was authorized before",
+                    ingress=phone())
+        assert prefixes(c)[-1] == "checkpoint"
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        # The process stops with Bob's review in the middle.
+    async with chat(tmp_path, monkeypatch) as c:
+        alice, bob = await c.open("a", handle="alice"), await c.open("b", handle="bob")
+        await c.say(bob, "Bob's phone after the restart", ingress=phone(0, "c5"))
+        await c.review_done("b")
+        await c.say(alice, "Alice's phone after the restart", ingress=phone(0, "c6"))
+        await c.review_done("a")
+        bobs, alices = (transcript(review) for review in c.reviews)
+        assert "9922" in bobs and "7700" in bobs and "Bob's phone after the restart" in bobs
+        assert "Alice's phone after the restart" in alices and "4411" not in alices
+        # A device without a named owner is the device of that id, whoever owns it.
+        await c.agent.revoke_memory_reviews("phone")
+        assert memory_review.device_revoked(c.db, phone(), None, "bob")
+        assert memory_review.device_revoked(c.db, phone(), None, "alice")
+        assert memory_review.device_revoked(c.db, phone())
+
+
+@pytest.mark.asyncio
+async def test_a_withdrawal_the_store_did_not_take_is_kept_until_it_does(tmp_path, monkeypatch):
+    key = memory_review.review_key("owner", None, phone())
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        c.provider.hold = asyncio.Event()
+        session = await c.open()
+        await c.say(session, "From the phone: the safe code is 4411", ingress=phone(1))
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        write = memory_review._write
+
+        async def refused(_db, _statement):
+            return None
+
+        monkeypatch.setattr(memory_review, "_write", refused)
+        await session.revoke_ingress_device("phone", revocation_epoch=2)
+        monkeypatch.setattr(memory_review, "_write", write)
+        assert c.logged("memory_review.barrier_not_stored") and len(coordinator.unstored) == 1
+        assert await rows(c, "SELECT device FROM memory_review_barriers") == []
+        moment = dict(coordinator.barriers)
+        c.provider.hold = None
+        await asyncio.sleep(.02)
+        # The device is authorized again. Before its review reads anything the
+        # store takes the withdrawal, at the moment it happened.
+        await c.say(session, "From the phone again: call me Ada", ingress=phone(2, "c2"))
+        await c.review_done()
+        assert "call me Ada" in transcript(c.reviews[-1]) and "4411" not in transcript(c.reviews[-1])
+        assert not coordinator.unstored and coordinator.barriers == moment
+        assert dict(await rows(c, "SELECT device, barrier_ms FROM memory_review_barriers")) == moment
+        assert await position(c, "s", key) == await last_end(c)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_stores_the_withdrawal_the_store_did_not_take(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        write = memory_review._write
+
+        async def refused(_db, _statement):
+            return None
+
+        monkeypatch.setattr(memory_review, "_write", refused)
+        await c.agent.revoke_memory_reviews("phone", 2, owner="owner")
+        monkeypatch.setattr(memory_review, "_write", write)
+        moment = dict(coordinator.barriers)
+        assert len(coordinator.unstored) == 1 and moment
+        await memory_review.drain(c.db, 0, agent=c.agent, stopping=True)
+        assert not coordinator.unstored
+        assert dict(await rows(c, "SELECT device, barrier_ms FROM memory_review_barriers")) == moment
+        memory_review.started(c.db, c.agent)
+
+
+@pytest.mark.asyncio
+async def test_a_review_reads_nothing_when_the_store_cannot_say_what_was_withdrawn(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        session = await c.open()
+        await c.db._conn.execute("DROP TABLE memory_review_barriers")
+        await c.db._conn.commit()
+        await c.say(session, "From the phone: the region is eu-west", ingress=phone())
+        await c.review_done()
+        assert not c.reviews
+        assert [f["cause"] for f in c.logged("memory_review.failed")] == ["OperationalError"]
+        assert [e["outcome"] for e in c.logged("memory_review.end")] == ["failed"]
+        # A turn that names no device asks nothing of that table.
+        other = await c.open("t")
+        await c.say(other, "No device: the port is 8443")
+        await c.review_done("t")
+        assert "the port is 8443" in transcript(c.reviews[-1])
+
+
+@pytest.mark.asyncio
+async def test_the_barrier_of_a_withdrawal_closes_the_turns_that_began_before_it(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        await write_turn(c, "Before the withdrawal")
+        await asyncio.sleep(.005)
+        events = await journal(c)
+        barrier = events[-1]["ts_ms"]
+        # A turn that began before it and ended after it is closed as well.
+        await c.db._conn.execute("UPDATE session_events SET ts_ms = ? WHERE session_id = 's' AND seq = 1",
+                                 (barrier,))
+        await c.db._conn.commit()
+        await asyncio.sleep(.005)
+        last = await write_turn(c, "After the withdrawal")
+        turns = await memory_review.open_turns(c.db, "s", KEY, 0, barrier)
+        assert "After the withdrawal" in turns.text and "Before the withdrawal" not in turns.text
+        assert (turns.turns, turns.through) == (1, last)
+        assert (await memory_review.open_turns(c.db, "s", KEY, 0, barrier - 1)).turns == 2
+        assert (await memory_review.open_turns(c.db, "s", KEY, 0)).turns == 2
+        assert (await memory_review.open_turns(c.db, "s", KEY, 0, barrier + 60_000)).turns == 0
+        # The moments of two withdrawals: the later one holds, for the owner's
+        # device and for the device whoever owns it.
+        assert await memory_review._barrier(c.db, "owner", ()) == 0
+        assert await memory_review._barrier(c.db, "owner", ("phone",)) == 0
+        await memory_review.revoke_device(c.db, "phone", owner="owner")
+        mine = await memory_review._barrier(c.db, "owner", ("phone",))
+        assert mine >= barrier and await memory_review._barrier(c.db, "other", ("phone",)) == 0
+        assert await memory_review._barrier(c.db, None, ("phone",)) == 0
+        await asyncio.sleep(.005)
+        await memory_review.revoke_device(c.db, "phone")
+        everyones = await memory_review._barrier(c.db, None, ("phone",))
+        assert everyones > mine
+        assert await memory_review._barrier(c.db, "owner", ("laptop", "phone")) == everyones
+        assert await memory_review._barrier(c.db, "other", ("phone",)) == everyones
+        assert await memory_review._barrier(c.db, "owner", ("laptop",)) == 0
+        assert memory_review._device_tag("owner", "phone") != memory_review._device_tag(None, "phone")
+        assert memory_review._device_tag("", "phone") == memory_review._device_tag(None, "phone")
+
+
+# ── a review that finishes after it was told to stop ────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_finishes_after_it_was_told_to_stop_stores_nothing(tmp_path, monkeypatch):
+    key = memory_review.review_key("owner", None, phone())
+
+    async def stopped_by(tmp, how):
+        async with chat(tmp, monkeypatch) as c:
+            session = await c.open()
+            await c.say(session, "Reviewed: the region is eu-west", ingress=phone())
+            await c.review_done()
+            before = await position(c, "s", key)
+            c.provider.hold, c.provider.swallows = asyncio.Event(), True
+            c.provider.reviewing.clear()
+            await c.say(session, "Open: the port is 8443", ingress=phone())
+            await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+            task = c.pending().task
+            await how(c, session)
+            # The model went on after the cancellation and the run came to its end.
+            await asyncio.wait({task}, timeout=10)
+            assert task.done() and len(c.reviews) == 2
+            assert len(c.logged("memory_review.late")) == 1
+            assert [e["outcome"] for e in c.logged("memory_review.end")] == ["reviewed", "stopped"]
+            assert [d["outcome"] for d in c.logged("memory_review.done")] == ["reviewed"]
+            assert await position(c, "s", key) == before
+            assert await rows(c, "SELECT failures FROM memory_review_positions") == [(0,)]
+            c.provider.hold, c.provider.swallows = None, False
+            return c
+
+    async def withdrawal(c, session):
+        await session.revoke_ingress_device("phone")
+        assert not c.waiting
+
+    async def stop(c, _session):
+        await memory_review.drain(c.db, 0, agent=c.agent, stopping=True)
+        assert not c.waiting
+        memory_review.started(c.db, c.agent)
+
+    async def request(c, _session):
+        await memory_review.preempt(c.db, "s")
+        assert c.pending().parked
+
+    for n, how in enumerate((withdrawal, stop, request)):
+        directory = tmp_path / str(n)
+        directory.mkdir()
+        await stopped_by(directory, how)
+
+
+# ── a stand-in that does not say whose reviews these are ────────────
+
+
+class Plain:
+    """A stand-in that forwards what a session asks of the agent, and not the agent's name for its reviews."""
+
+    def __init__(self, agent):
+        object.__setattr__(self, "_agent", agent)
+
+    def __getattr__(self, name):
+        if name == "memory_review_scope":
+            raise AttributeError(name)
+        return getattr(self._agent, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._agent, name, value)
+
+
+@pytest.mark.asyncio
+async def test_the_reviews_behind_a_stand_in_that_names_no_agent_are_drained_all_the_same(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        plain = Plain(c.agent)
+        assert memory_review.review_scope(plain) is None
+        c.provider.hold = asyncio.Event()
+        session, other = await c.open(agent=plain), await c.open("t", agent=plain)
+        await c.say(session, "The region is eu-west")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        await c.say(other, "The port is 8443")
+        running = c.pending().task
+        assert c.pending().agent is plain and c.pending().scope is None and len(c.waiting) == 2
+        # Said once for that kind of object, however many turns it serves.
+        assert c.logged("memory_review.scope_unknown") == [{"level": "warning", "agent_type": "Plain"}]
+        # The stop of the agent finds them: they belong to no agent in particular.
+        await c.agent.drain_memory_reviews(0)
+        assert running.cancelled() and not c.waiting
+        assert c.logged("memory_review.drain")[-1]["reviews"] == 2
+        c.provider.hold = None
+        await c.say(session, "And the zone is b")
+        await c.review_done()
+        assert "The region is eu-west" in transcript(c.reviews[-1])
+        # Once the only agent of the store is stopping, nothing is scheduled behind it.
+        await memory_review.drain(c.db, 0, agent=c.agent, stopping=True)
+        await c.say(session, "Said while the agent stops")
+        assert not c.waiting
+        assert c.logged("memory_review.not_scheduled")[-1]["error_type"] == "stopping"
+        assert "memory_review" not in (await ends(c))[-1] or not c.waiting
+        # The agent is started again: its stand-in is served again.
+        memory_review.started(c.db, c.agent)
+        await c.say(session, "Said when it is up again")
+        await c.review_done()
+        assert "Said when it is up again" in transcript(c.reviews[-1])
+
+
+@pytest.mark.asyncio
+async def test_another_agent_of_the_store_keeps_the_reviews_that_name_no_agent(tmp_path, monkeypatch):
+    settings = memory_review.MemoryReviewSettings(idle_seconds=600)
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+
+        class Second:
+            """Another agent of the same store."""
+
+        second = Second()
+        second.memory_review_scope = second
+        memory_review.started(c.db, c.agent)
+        memory_review.started(c.db, second)
+
+        def scheduled(agent, session_id):
+            return memory_review.schedule(agent=agent, db=c.db, session_id=session_id, key=KEY,
+                                          settings=settings, owner=None)
+
+        await memory_review.drain(c.db, 0, agent=second, stopping=True)
+        # One agent stopped and the other is up: a review that names no agent may be its.
+        assert scheduled(object(), "u") is True and scheduled(second, "v") is False
+        assert list(c.waiting) == [("u", KEY)]
+        await memory_review.drain(c.db, 0, agent=c.agent, stopping=True)
+        assert not c.waiting and scheduled(object(), "u") is False and scheduled(c.agent, "w") is False
+        memory_review.started(c.db, c.agent)
+        assert scheduled(object(), "u") is True
+        await memory_review.drain(c.db, 0)
+        assert [ref() for ref in coordinator.scopes] == [c.agent, second]
+
+
+# ── what one turn may start ─────────────────────────────────────────
+
+
+async def left_open(tmp_path, monkeypatch, names, text="In %s: a fact"):
+    """A process that stopped with one open turn on each of these conversations."""
+    async with chat(tmp_path, monkeypatch, config={"review_idle_seconds": 600}) as c:
+        for age, name in enumerate(names):
+            await c.say(await c.open(name), text % name.upper())
+            await c.db._conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?",
+                                     (1000 + age, name))
+            await c.db._conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_a_turn_starts_a_bounded_number_of_reviews_and_the_next_one_the_rest(
+        tmp_path, monkeypatch):
+    assert memory_review.RUNS_PER_TURN == 4
+    assert memory_review.CHARS_PER_TURN == 2 * memory_review.TRANSCRIPT_CHAR_BUDGET == 48_000
+    await left_open(tmp_path, monkeypatch, "abcdefg")
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        session = await c.open("n")
+        await c.say(session, "In N: a new conversation")
+        async with asyncio.timeout(10):
+            while not c.logged("memory_review.held"):
+                await asyncio.sleep(.01)
+        await asyncio.sleep(.1)
+        # Its own review and three of the seven it found; the other four wait.
+        assert len(c.reviews) == 4 and len(c.waiting) == 4
+        assert c.logged("memory_review.sweep") == [{"session_id": "n", "found": 7}]
+        assert coordinator.spent[KEY][0] == 4 and coordinator.is_spent(KEY)
+        held = c.logged("memory_review.held")[-1]
+        assert held["runs"] == 4 and held["chars"] == sum(d["chars"] for d in c.logged("memory_review.done"))
+        assert all(p.task is None for p in c.waiting.values())
+        # Somebody else is not held back by it.
+        other = await c.open("x", handle="someone-else")
+        await c.say(other, "In X: the turn of somebody else")
+        await c.review_done("x")
+        assert len(c.reviews) == 5 and len(c.waiting) == 4
+        # The next turn of the principal ends: four more, the oldest first.
+        await c.say(session, "In N: one more")
+        async with asyncio.timeout(10):
+            while len(c.logged("memory_review.held")) < 2:
+                await asyncio.sleep(.01)
+        await asyncio.sleep(.1)
+        assert len(c.reviews) == 9 and list(c.waiting) == [("n", KEY)]
+        await c.say(session, "In N: and one more")
+        await c.reviewed(10)
+        read = "\n".join(transcript(review) for review in c.reviews)
+        for name in "ABCDEFG":
+            assert read.count("In %s: a fact" % name) == 1
+        assert "In N: one more" in transcript(c.reviews[-1]) and "and one more" in transcript(c.reviews[-1])
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_a_turn_starts_reviews_up_to_a_number_of_characters(tmp_path, monkeypatch):
+    await left_open(tmp_path, monkeypatch, "abc")
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        # No new run once the runs since the turn ended have read this much.
+        monkeypatch.setattr(memory_review, "CHARS_PER_TURN", 100)
+        session = await c.open("n")
+        await c.say(session, "In N: a new conversation")
+        async with asyncio.timeout(10):
+            while not c.logged("memory_review.held"):
+                await asyncio.sleep(.01)
+        await asyncio.sleep(.1)
+        sizes = [d["chars"] for d in c.logged("memory_review.done")]
+        assert len(sizes) == len(c.reviews) < 4 and sum(sizes) >= 100 > sum(sizes[:-1])
+        assert coordinator.spent[KEY] == [len(sizes), sum(sizes)]
+        assert len(c.waiting) == 4 - len(sizes)
+        # A stop with time for them starts what was held back.
+        await c.agent.drain_memory_reviews(5, start_waiting=True)
+        assert len(c.reviews) == 4 and not c.waiting
+    assert not coordinator.is_spent("nobody")
+    coordinator.spend("k", chars=99)
+    assert not coordinator.is_spent("k")
+    coordinator.spend("k", chars=1)
+    assert coordinator.is_spent("k")
+    monkeypatch.undo()
+    coordinator.spend("r", runs=memory_review.RUNS_PER_TURN - 1)
+    assert not coordinator.is_spent("r")
+    coordinator.spend("r", runs=1)
+    assert coordinator.is_spent("r")
+
+
+# ── the look for open turns, again ──────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_failed_review_lets_the_next_turn_of_its_principal_look_again(tmp_path, monkeypatch):
+    await left_open(tmp_path, monkeypatch, "a")
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.fail_review = True
+        await c.say(await c.open("b"), "In B: a fact")
+        await c.reviewed(2)
+        assert c.logged("memory_review.sweep") == [{"session_id": "b", "found": 1}]
+        assert [e["outcome"] for e in c.logged("memory_review.end")] == ["failed", "failed"]
+        c.provider.fail_review = False
+        # Both turns are still open, and the principal's next turn ends on a third conversation.
+        await c.say(await c.open("c"), "In C: a fact")
+        await c.reviewed(5)
+        assert c.logged("memory_review.sweep")[-1] == {"session_id": "c", "found": 2}
+        read = "\n".join(transcript(review) for review in c.reviews[2:])
+        for name in "ABC":
+            assert read.count("In %s: a fact" % name) == 1
+        # Nothing failed since: the turn after it looks for nothing.
+        await c.say(await c.open("d"), "In D: a fact")
+        await c.reviewed(6)
+        assert len(c.logged("memory_review.sweep")) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_look_passes_over_the_sessions_of_other_work_to_find_a_conversation(tmp_path, monkeypatch):
+    monkeypatch.setattr(memory_review, "SWEEP_SESSIONS", 2)
+    await left_open(tmp_path, monkeypatch, "a")
+    async with chat(tmp_path, monkeypatch) as c:
+        # Since then the owner's delegated and scheduled work left more recent sessions.
+        for n, origin in enumerate(memory_review._CHILD_ORIGINS * 2):
+            await c.db.upsert_session("work-%d" % n, client_id="owner", origin=origin)
+        assert set(memory_review._CHILD_ORIGINS) == {"delegation", "scheduler", "workflow"}
+        recent = await c.db.list_all_sessions("owner", limit=3)
+        assert "a" not in [row["session_id"] for row in recent]
+        await c.say(await c.open("n"), "In N: a new conversation")
+        await c.reviewed(2)
+        assert c.logged("memory_review.sweep") == [{"session_id": "n", "found": 1}]
+        assert "In A: a fact" in transcript(c.reviews[-1])
+
+
+# ── a cancellation nobody here asked for ────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_a_request_stopped_once_is_not_excused_the_next_time(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        c.provider.hold = asyncio.Event()
+        session = await c.open()
+        await c.say(session, "The region is eu-west")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        pending = c.pending()
+        # A request stops it, and when the request is answered it starts again.
+        await memory_review.preempt(c.db, "s")
+        assert pending.stopping and pending.parked and pending.task is None
+        assert c.logged("memory_review.stopped") and not coordinator.failures
+        c.provider.reviewing.clear()
+        memory_review.resume(c.db, "s")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        assert pending.stopping is False
+        # This time something else cancels its task: nobody here asked for that.
+        task = pending.task
+        task.cancel()
+        await asyncio.wait({task}, timeout=10)
+        assert task.cancelled()
+        assert len(c.logged("memory_review.stopped")) == 1
+        assert [f["cause"] for f in c.logged("memory_review.failed")] == ["cancelled"]
+        assert [e["outcome"] for e in c.logged("memory_review.end")] == ["stopped", "failed"]
+        # It counts as a failure of the conversation, its principal and the store.
+        assert coordinator.failures == {("s", KEY): 1}
+        assert coordinator.failed_by_key == {KEY: ["s"]} and coordinator.failed_in_a_row == [KEY]
+        assert not c.waiting
+        c.provider.hold = None

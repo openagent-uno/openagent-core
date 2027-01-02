@@ -28,9 +28,13 @@ What is kept where:
   row failed. A review that is stopped or fails leaves the position where it
   was, so the next review covers the same turns again.
 
-One review covers the turns of one principal (owner handle, verified
-identity, device and its authorization epoch) and runs as that principal. A
-turn that another principal also wrote into is not reviewed at all.
+* In ``memory_review_barriers`` (``memory/db.py``): per owner and device, as
+  one opaque key, the moment access was last withdrawn from that device. No
+  review reads a turn that began before it, in this process or a later one.
+
+One review covers the turns of one principal (owner handle, verified identity
+and device) and runs as that principal. A turn that another principal also
+wrote into is not reviewed at all.
 
 Nothing about a principal is stored: a review runs only from a turn that a
 verified request of that principal just ended. That is also how turns left
@@ -50,6 +54,7 @@ import hashlib
 import json
 import time
 import uuid
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -76,14 +81,27 @@ _TOOL_PARAMETER_CHARS = 200
 REVIEW_MAX_REQUESTS = 8
 REVIEW_MAX_OUTPUT_TOKENS = 4000
 
-# After this many failed reviews in a row the turns of that principal get the
-# in-turn checkpoint again for a while, instead of a review that keeps failing.
+# After this many failed reviews in a row on one conversation, the turns of
+# that principal there get the in-turn checkpoint again for a while, instead
+# of a review that keeps failing.
 FAILURES_BEFORE_PAUSE = 3
 PAUSE_SECONDS = 3600.0
 
-# Failed reviews in a row on the whole store, whatever the conversation,
-# before every turn gets its checkpoint again for the same while.
+# A longer run of failures pauses the narrowest circle that holds all of it.
+# This many in a row of one principal, on more than one conversation: every
+# conversation of that principal. This many in a row on the store, at least
+# ``STORE_FAILURES_EACH`` from each of two principals (the provider is down,
+# not one user's turns): every turn of the store.
+PRINCIPAL_FAILURES_BEFORE_PAUSE = 6
 STORE_FAILURES_BEFORE_PAUSE = 6
+STORE_FAILURES_EACH = 2
+
+# What the end of one turn may start: this many review runs of its principal,
+# and no further run once the ones started have read this many characters
+# (one run reads up to ``TRANSCRIPT_CHAR_BUDGET``, so at most three budgets in
+# all). What is left waits for the next turn of that principal to end.
+RUNS_PER_TURN = 4
+CHARS_PER_TURN = 2 * TRANSCRIPT_CHAR_BUDGET
 
 # How long a request waits for the review it stops, and how many recent
 # conversations of an owner are looked through for turns left open by a stop.
@@ -91,10 +109,20 @@ _STOP_WAIT_SECONDS = 0.5
 SWEEP_SESSIONS = 12
 _CHILD_ORIGINS = ("delegation", "scheduler", "workflow")
 
-# A review writes and patches notes. It is refused the vault tools that
-# remove or move a note and the ones that run maintenance on the whole vault.
-REVIEW_DENIED_TOOLS = ("vault_delete_note", "vault_move_note", "vault_rename_note",
-                       "vault_dream", "vault_init")
+# The only tools a review may call, by the exact name a model calls them:
+# search, read, write and update of notes in both vault flavours, the check
+# of a note before it is written, and the discovery gateway a deployment may
+# serve them through. Any other tool is refused when it is called, by
+# whatever route (``capabilities.only_tools``): the ones that delete, move,
+# rename or forget a note, and the ones that run over the whole vault.
+REVIEW_TOOLS = frozenset({
+    "vault_search", "vault_search_notes", "vault_read_note", "vault_read_multiple_notes",
+    "vault_list_directory", "vault_list_notes", "vault_get_notes_info", "vault_get_frontmatter",
+    "vault_list_all_tags", "vault_backlinks", "vault_history", "vault_validate_note",
+    "vault_write_note", "vault_patch_note", "vault_update_frontmatter",
+    "tool_search_list_servers", "tool_search_list_tools", "tool_search_describe_tool",
+    "tool_search_call_tool", "tool_search_call_named_tool",
+})
 
 _COORDINATOR_ATTR = "_memory_review_coordinator"
 _WRITE_ATTEMPTS = 6
@@ -140,18 +168,37 @@ class MemoryReviewSettings:
 def review_key(handle: Any, principal: Any = None, ingress: Any = None) -> str:
     """Who a turn was written by, as an opaque key.
 
-    The owner handle, the verified identity of the turn, the device that sent
-    it and that device's authorization epoch. A device that is revoked and
-    authorized again has a new epoch, so a review never joins its turns from
-    before and after.
+    The owner handle, the verified identity of the turn and the device that
+    sent it. The authorization epoch of the device is not part of it: a host
+    may count epochs in memory and advance them on any disconnect, and a
+    device that comes back must find the turns it left open. What a real
+    revocation forbids is kept apart by the barrier of ``revoke_device``.
     """
     parts = [str(handle or "")]
     for name in ("tenant_id", "principal_type", "handle", "device_id", "auth_kind"):
         parts.append(str(getattr(principal, name, "") or ""))
     parts.append(str(getattr(ingress, "device_id", "") or ""))
-    epoch = getattr(ingress, "auth_epoch", 0)
-    parts.append(str(epoch if type(epoch) is int and epoch >= 0 else 0))
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
+
+
+def _device_ids(ingress: Any, principal: Any) -> tuple[str, ...]:
+    """The devices a turn names: the one that sent it and the one its identity carries."""
+    found = []
+    for source in (ingress, principal):
+        device = getattr(source, "device_id", None)
+        if isinstance(device, str) and device and device not in found:
+            found.append(device)
+    return tuple(found)
+
+
+def _epoch(ingress: Any) -> int:
+    value = getattr(ingress, "auth_epoch", 0)
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _device_tag(owner: str | None, device: str) -> str:
+    """One owner's device, or with no owner the device of whoever owns it, as an opaque key."""
+    return hashlib.sha256(f"{owner or ''}\0{device}".encode()).hexdigest()[:24]
 
 
 # ── the reviews of one store that wait, run or are parked ───────────
@@ -174,8 +221,8 @@ class _Pending:
     starts releases the review when it ends. ``task`` while it runs.
     """
 
-    __slots__ = ("session_id", "key", "agent", "scope", "settings", "context", "ingress", "owner",
-                 "created", "parked", "task", "again", "stopping")
+    __slots__ = ("session_id", "key", "agent", "scope", "settings", "context", "ingress", "principal",
+                 "owner", "created", "parked", "task", "again", "stopping")
 
     def __init__(self, session_id: str, key: str) -> None:
         self.session_id = session_id
@@ -186,6 +233,7 @@ class _Pending:
         self.settings = MemoryReviewSettings()
         self.context: contextvars.Context | None = None
         self.ingress: Any = None
+        self.principal: Any = None
         self.owner: str | None = None
         self.created = time.monotonic()
         self.parked = False
@@ -237,15 +285,29 @@ class _Coordinator:
         self.positions: dict[tuple[str, str], int] = {}
         self.failures: dict[tuple[str, str], int] = {}
         self.paused: dict[tuple[str, str], float] = {}
-        # Reviews that failed one after the other, on any conversation, and
-        # until when every turn of this store gets its checkpoint again.
-        self.failed_in_a_row = 0
+        # Reviews that failed one after the other: of each principal (the
+        # conversations they failed on), and on the whole store (whose they
+        # were). Until when a principal, and the store, is paused.
+        self.failed_by_key: dict[str, list[str]] = {}
+        self.failed_in_a_row: list[str] = []
+        self.paused_keys: dict[str, float] = {}
         self.paused_all = 0.0
-        # Devices that were revoked, with the epoch from which they are
-        # authorized again: no review runs for a turn of an older epoch.
-        self.revoked: dict[str, int] = {}
+        # Review work started since the last turn of a principal ended:
+        # runs, and characters read.
+        self.spent: dict[str, list[int]] = {}
+        # Devices access was withdrawn from, per owner (``None``: whoever owns
+        # it), with the epoch from which they are authorized again: no review
+        # runs for a turn of an older epoch. ``barriers`` is the moment of
+        # each withdrawal as this process knows it, ``unstored`` the ones the
+        # store has not taken yet.
+        self.revoked: dict[tuple[str | None, str], int] = {}
+        self.barriers: dict[str, int] = {}
+        self.unstored: set[str] = set()
         # Agents that are stopping: nothing is scheduled for them any more.
+        # ``scopes`` are the agents of this store that named themselves.
         self.stopped: list[Any] = []
+        self.scopes: list[weakref.ref] = []
+        self.warned_scopes: set[str] = set()
         # Principals whose open turns were looked for in this process, and
         # the tasks that are looking.
         self.swept: set[str] = set()
@@ -271,7 +333,8 @@ class _Coordinator:
         if self.draining or self.running is not None:
             return
         waiting = sorted(
-            (p for p in self.pending.values() if not p.parked and p.task is None),
+            (p for p in self.pending.values()
+             if not p.parked and p.task is None and not self.is_spent(p.key)),
             key=lambda p: p.created,
         )
         if not waiting:
@@ -311,16 +374,35 @@ class _Coordinator:
              waited_seconds=round(time.monotonic() - pending.created, 3), forced=forced,
              foreground=self.foreground)
 
+    def is_spent(self, key: str) -> bool:
+        """Whether the last turn end of this principal has started all it may."""
+        runs, chars = self.spent.get(key, (0, 0))
+        return runs >= RUNS_PER_TURN or chars >= CHARS_PER_TURN
+
+    def spend(self, key: str, *, runs: int = 0, chars: int = 0) -> None:
+        spent = self.spent.setdefault(key, [0, 0])
+        spent[0] += runs
+        spent[1] += chars
+
     async def _run(self, pending: _Pending) -> None:
         slot = (pending.session_id, pending.key)
         outcome = "stopped"
         cancelled = False
         pending.stopping = False
+        self.spend(pending.key, runs=1)
+
+        def wanted() -> bool:
+            # Not once somebody asked it to stop or took it away: a request,
+            # a stop, a revocation.
+            return not pending.stopping and self.pending.get(slot) is pending
+
         try:
             try:
                 outcome = await run_review(
                     agent=pending.agent, db=self.db, session_id=pending.session_id,
                     key=pending.key, owner=pending.owner,
+                    devices=_device_ids(pending.ingress, pending.principal),
+                    wanted=wanted, read=lambda chars: self.spend(pending.key, chars=chars),
                 )
             except asyncio.CancelledError:
                 task = asyncio.current_task()
@@ -346,7 +428,9 @@ class _Coordinator:
                 self._note_failure(pending)
                 await self._store_failure(pending)
             elif outcome in ("reviewed", "more"):
-                self.failed_in_a_row = 0
+                self.failed_in_a_row.clear()
+                self.failed_by_key.pop(pending.key, None)
+                self.paused_keys.pop(pending.key, None)
         finally:
             if pending.task is asyncio.current_task():
                 pending.task = None
@@ -360,25 +444,44 @@ class _Coordinator:
             elif outcome != "stopped" and self.pending.get(slot) is pending:
                 del self.pending[slot]
             elog("memory_review.end", session_id=pending.session_id, outcome=outcome)
+            if self.is_spent(pending.key) and any(
+                    p.key == pending.key and p.task is None for p in self.pending.values()):
+                elog("memory_review.held", session_id=pending.session_id,
+                     runs=self.spent[pending.key][0], chars=self.spent[pending.key][1])
             if not (cancelled and outcome == "failed"):
                 # Not while this task is being cancelled from outside.
                 self.poke()
 
     def _note_failure(self, pending: _Pending) -> None:
-        """Count a failed review, for its principal and for the whole store."""
+        """Count a failed review: for its conversation, its principal and the store."""
         slot = (pending.session_id, pending.key)
+        now = time.monotonic()
         count = self.failures.get(slot, 0) + 1
         self.failures[slot] = count
-        self.failed_in_a_row += 1
+        # Its turns stay open: the next turn of this principal looks for them
+        # again, on whatever conversation it ends.
+        self.swept.discard(pending.key)
         if count >= FAILURES_BEFORE_PAUSE:
-            self.paused[slot] = time.monotonic() + PAUSE_SECONDS
+            self.paused[slot] = now + PAUSE_SECONDS
             elog("memory_review.paused", level="warning", session_id=pending.session_id,
-                 failures=count, seconds=PAUSE_SECONDS)
-        if self.failed_in_a_row >= STORE_FAILURES_BEFORE_PAUSE:
-            self.failed_in_a_row = 0
-            self.paused_all = time.monotonic() + PAUSE_SECONDS
+                 scope="conversation", failures=count, seconds=PAUSE_SECONDS)
+        mine = self.failed_by_key.setdefault(pending.key, [])
+        mine.append(pending.session_id)
+        del mine[:-PRINCIPAL_FAILURES_BEFORE_PAUSE]
+        if len(mine) >= PRINCIPAL_FAILURES_BEFORE_PAUSE and len(set(mine)) > 1:
+            mine.clear()
+            self.paused_keys[pending.key] = now + PAUSE_SECONDS
+            elog("memory_review.paused", level="warning", session_id=pending.session_id,
+                 scope="principal", failures=PRINCIPAL_FAILURES_BEFORE_PAUSE, seconds=PAUSE_SECONDS)
+        row = self.failed_in_a_row
+        row.append(pending.key)
+        del row[:-STORE_FAILURES_BEFORE_PAUSE]
+        if (len(row) >= STORE_FAILURES_BEFORE_PAUSE
+                and sum(row.count(key) >= STORE_FAILURES_EACH for key in set(row)) > 1):
+            row.clear()
+            self.paused_all = now + PAUSE_SECONDS
             elog("memory_review.paused", level="warning", session_id=None,
-                 failures=STORE_FAILURES_BEFORE_PAUSE, seconds=PAUSE_SECONDS)
+                 scope="store", failures=STORE_FAILURES_BEFORE_PAUSE, seconds=PAUSE_SECONDS)
 
     async def _store_failure(self, pending: _Pending) -> None:
         """Keep the count across a restart; a longer stored run of failures counts."""
@@ -390,20 +493,21 @@ class _Coordinator:
             if stored >= FAILURES_BEFORE_PAUSE and slot not in self.paused:
                 self.paused[slot] = time.monotonic() + PAUSE_SECONDS
                 elog("memory_review.paused", level="warning", session_id=pending.session_id,
-                     failures=stored, seconds=PAUSE_SECONDS)
+                     scope="conversation", failures=stored, seconds=PAUSE_SECONDS)
 
     def is_paused(self, session_id: str, key: str) -> bool:
         if self.paused_all:
             if time.monotonic() < self.paused_all:
                 return True
             self.paused_all = 0.0
-        until = self.paused.get((session_id, key))
-        if until is None:
-            return False
-        if time.monotonic() >= until:
-            del self.paused[(session_id, key)]
-            return False
-        return True
+        for paused, slot in ((self.paused_keys, key), (self.paused, (session_id, key))):
+            until = paused.get(slot)
+            if until is None:
+                continue
+            if time.monotonic() < until:
+                return True
+            del paused[slot]
+        return False
 
 
 def _peek(db: Any) -> _Coordinator | None:
@@ -740,6 +844,65 @@ async def _count_failure(db: Any, session_id: str, key: str, position: int) -> i
     return await _write(db, statement)
 
 
+async def _store_barrier(db: Any, coordinator: _Coordinator, tag: str, *, again: bool = False) -> None:
+    """Keep the moment access was withdrawn from a device, for every later process.
+
+    The moment is now, and not before the newest entry of the journal, so a
+    clock that was set back cannot leave a turn that already ended on the
+    allowed side. It only moves forward. ``again`` stores a moment the store
+    did not take when it was set: it stays that moment.
+    """
+    if not again:
+        coordinator.barriers[tag] = max(int(time.time() * 1000), coordinator.barriers.get(tag, 0))
+        coordinator.unstored.add(tag)
+
+    def statement(raw: Any) -> int:
+        moment = coordinator.barriers.get(tag, 0)
+        if not again:
+            newest = raw.execute(
+                "SELECT ts_ms FROM session_events ORDER BY rowid DESC LIMIT 1").fetchone()
+            moment = max(moment, int(newest[0]) if newest else 0)
+        raw.execute(
+            "INSERT INTO memory_review_barriers (device, barrier_ms, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(device) DO UPDATE SET "
+            "barrier_ms = MAX(barrier_ms, excluded.barrier_ms), updated_at = excluded.updated_at",
+            (tag, moment, time.time()),
+        )
+        return moment
+
+    moment = await _write(db, statement)
+    if moment is None:
+        elog("memory_review.barrier_not_stored", level="error")
+        return
+    coordinator.barriers[tag] = max(int(moment), coordinator.barriers.get(tag, 0))
+    coordinator.unstored.discard(tag)
+
+
+async def _barrier(db: Any, owner: str | None, devices: tuple[str, ...]) -> int:
+    """The moment before which the turns of these devices are closed to a review.
+
+    ``0`` without a withdrawal. Raises when the store cannot say: what is not
+    known to be allowed is not read.
+    """
+    coordinator = _coordinator(db)
+    for tag in tuple(coordinator.unstored):
+        # A withdrawal the store had not taken: it must, before the next read.
+        await _store_barrier(db, coordinator, tag, again=True)
+    tags = [_device_tag(scope, device) for device in devices for scope in {owner or None, None}]
+    if not tags:
+        return 0
+    conn = getattr(db, "_conn", None)
+    if conn is None:
+        raise RuntimeError("the store of the memory review is closed")
+    cursor = await conn.execute(
+        "SELECT MAX(barrier_ms) FROM memory_review_barriers WHERE device IN (%s)"
+        % ",".join("?" * len(tags)), tuple(tags))
+    row = await cursor.fetchone()
+    await cursor.close()
+    stored = int(row[0]) if row and row[0] is not None else 0
+    return max([stored, *(coordinator.barriers.get(tag, 0) for tag in tags)])
+
+
 # ── what a review reads ─────────────────────────────────────────────
 
 
@@ -801,12 +964,13 @@ class OpenTurns:
     saved: int
 
 
-async def open_turns(db: Any, session_id: str, key: str, after: int) -> OpenTurns:
+async def open_turns(db: Any, session_id: str, key: str, after: int, barrier: int = 0) -> OpenTurns:
     """The next turns of one principal that still owe a review, whole.
 
     Reads the journal after ``after``. A turn counts when its end carries this
-    key, it has a user message and every user message in it carries the same
-    key. One in which the model already wrote to the vault is read like the
+    key, it has a user message, every user message in it carries the same
+    key and the first of them was written after ``barrier`` (the moment access
+    was last withdrawn from its device). One in which the model already wrote to the vault is read like the
     others and says so, so the review saves only what was left out. A text
     the journal kept only the start of says how much is missing. Turns are
     added while they fit the budget together, so none is cut to make room for
@@ -833,6 +997,9 @@ async def open_turns(db: Any, session_id: str, key: str, after: int) -> OpenTurn
         data = event.get("data") or {}
         text = str(data.get("text") or "")
         if kind == "user/message":
+            if not user and barrier and int(event.get("ts_ms") or 0) <= barrier:
+                # It began before access was withdrawn from its device.
+                foreign = True
             user = True
             foreign = foreign or data.get("memory_key") != key
             lines.append("USER: " + text + _cut_notice(data))
@@ -938,21 +1105,30 @@ async def _discard_child(agent: Any, db: Any, child: str) -> None:
              step="purge", error_type=type(exc).__name__)
 
 
-async def run_review(*, agent: Any, db: Any, session_id: str, key: str, owner: str | None) -> str:
+async def run_review(*, agent: Any, db: Any, session_id: str, key: str, owner: str | None,
+                     devices: tuple[str, ...] = (), wanted: Callable[[], bool] | None = None,
+                     read: Callable[[int], None] | None = None) -> str:
     """Review the next open turns of one principal. Returns what happened.
 
     ``more`` means another range of turns follows: the caller starts again.
+    ``devices`` are the devices these turns name: no turn from before access
+    was withdrawn from one of them is read. ``wanted`` says whether the
+    review is still asked for: one that finishes after it was told to stop
+    stores nothing and is ``stopped``. ``read`` is told how many characters
+    of transcript this run sends.
     """
-    from openagent_core.capabilities import denied_tools
+    from openagent_core.capabilities import only_tools
     from openagent_core.core import review_policy, review_run
     from openagent_core.core.child_session import mint_child_session_id, run_child_session
     from openagent_core.runtime import current_runtime
 
     coordinator = _coordinator(db)
     position = await _position(db, session_id, key)
-    turns = await open_turns(db, session_id, key, position)
+    turns = await open_turns(db, session_id, key, position, await _barrier(db, owner, devices))
     if turns.through <= position:
         return "nothing_new"
+    if wanted is not None and not wanted():
+        return "stopped"
     if not turns.text:
         # Turns ended since the last review and none of them is this
         # principal's to read.
@@ -978,6 +1154,8 @@ async def run_review(*, agent: Any, db: Any, session_id: str, key: str, owner: s
     run = review_run.ReviewRun(model, {}, window, max_requests=REVIEW_MAX_REQUESTS,
                                max_output_tokens=REVIEW_MAX_OUTPUT_TOKENS)
     result = None
+    if read is not None:
+        read(len(turns.text))
     try:
         if current_runtime() is not None and owner:
             # With a host runtime the child session is not stamped for us: link
@@ -991,7 +1169,7 @@ async def run_review(*, agent: Any, db: Any, session_id: str, key: str, owner: s
             except Exception as exc:  # noqa: BLE001
                 elog("memory_review.link_error", level="warning", session_id=session_id,
                      error_type=type(exc).__name__)
-        with run.scope(), denied_tools(REVIEW_DENIED_TOOLS):
+        with run.scope(), only_tools(REVIEW_TOOLS):
             result = await run_child_session(
                 agent=agent, db=db, parent_session_id=session_id,
                 origin="delegation", origin_ref=origin_ref,
@@ -1013,6 +1191,11 @@ async def run_review(*, agent: Any, db: Any, session_id: str, key: str, owner: s
         elog("memory_review.failed", level="warning", session_id=session_id,
              cause="limited" if run.limited else "child_failed")
         return "failed"
+    if wanted is not None and not wanted():
+        # It was told to stop and finished all the same: the turns stay open,
+        # as for a review that did stop.
+        elog("memory_review.late", level="warning", session_id=session_id)
+        return "stopped"
     if not await set_reviewed_seq(db, session_id, key, turns.through):
         elog("memory_review.position_not_stored", level="warning", session_id=session_id)
     elog("memory_review.done", session_id=session_id, outcome="reviewed", through_seq=turns.through,
@@ -1069,21 +1252,57 @@ def review_scope(agent: Any) -> Any:
 
     A host may hand its sessions a stand-in that forwards to the agent. The
     stop of that agent must still find the reviews those sessions scheduled,
-    so an agent names itself through ``memory_review_scope``.
+    so an agent names itself through ``memory_review_scope`` and a stand-in
+    forwards that. ``None`` for an object that names no agent: its reviews
+    belong to no agent in particular, and the stop of any agent of the store
+    ends them (``drain``).
     """
     try:
-        return getattr(agent, "memory_review_scope", agent)
-    except Exception:  # noqa: BLE001 - an object that cannot be asked is its own scope
-        return agent
+        return getattr(agent, "memory_review_scope", None)
+    except Exception:  # noqa: BLE001 - an object that cannot be asked names nobody
+        return None
 
 
-def _revoked(coordinator: _Coordinator, ingress: Any) -> bool:
-    device = getattr(ingress, "device_id", None)
-    if not isinstance(device, str) or not device:
+def _known(coordinator: _Coordinator, scope: Any) -> None:
+    """An agent of this store named itself."""
+    coordinator.scopes[:] = [ref for ref in coordinator.scopes if ref() is not None]
+    if scope is None or any(ref() is scope for ref in coordinator.scopes):
+        return
+    try:
+        coordinator.scopes.append(weakref.ref(scope))
+    except TypeError:  # an object that cannot be referred to weakly is not tracked
+        pass
+
+
+def _going_away(coordinator: _Coordinator, scope: Any) -> bool:
+    """Whether the agent a review would belong to is stopping.
+
+    A review without an agent of its own is going away once an agent of the
+    store has stopped and none that named itself is still up.
+    """
+    if scope is not None:
+        return any(stopped is scope for stopped in coordinator.stopped)
+    if not coordinator.stopped:
         return False
-    barrier = coordinator.revoked.get(device)
-    epoch = getattr(ingress, "auth_epoch", 0)
-    return barrier is not None and (epoch if type(epoch) is int and epoch >= 0 else 0) < barrier
+    return not any(ref() is not None and not any(stopped is ref() for stopped in coordinator.stopped)
+                   for ref in coordinator.scopes)
+
+
+def _revoked(coordinator: _Coordinator, ingress: Any, principal: Any = None,
+             owner: str | None = None) -> bool:
+    """Whether access was withdrawn from a device this turn names, and not given back to it.
+
+    The epoch of a turn belongs to the device that sent it. A device that the
+    identity names without having sent the turn has no epoch: it counts as
+    older than any withdrawal.
+    """
+    sender = getattr(ingress, "device_id", None)
+    for device in _device_ids(ingress, principal):
+        for scope in {owner or None, None}:
+            barrier = coordinator.revoked.get((scope, device))
+            if barrier is not None and (device != sender or _epoch(ingress) < barrier):
+                return True
+    return False
 
 
 def schedule(*, agent: Any, db: Any, session_id: str, key: str, settings: MemoryReviewSettings,
@@ -1094,8 +1313,12 @@ def schedule(*, agent: Any, db: Any, session_id: str, key: str, settings: Memory
     The review waits until the agent is idle (``_Coordinator.poke``). ``parked``
     records it without letting it start: a request on the session is already on
     its way, and the turn it starts releases the review when it ends. Nothing
-    is recorded for a device that was revoked or an agent that is stopping:
-    the turn stays open. Never raises.
+    is recorded for a device access was withdrawn from or an agent that is
+    stopping: the turn stays open. Never raises.
+
+    The end of a turn also gives its principal a fresh allowance of review
+    work (``RUNS_PER_TURN``, ``CHARS_PER_TURN``): reviews of that principal
+    that waited for one may start again.
     """
     try:
         loop = asyncio.get_running_loop()
@@ -1106,13 +1329,21 @@ def schedule(*, agent: Any, db: Any, session_id: str, key: str, settings: Memory
              error_type=type(exc).__name__)
         return False
     scope = review_scope(agent)
-    if _revoked(coordinator, ingress):
+    if _revoked(coordinator, ingress, principal, owner):
         elog("memory_review.revoked", session_id=session_id)
         return False
-    if any(stopped is scope for stopped in coordinator.stopped):
+    if _going_away(coordinator, scope):
         elog("memory_review.not_scheduled", level="warning", session_id=session_id,
              error_type="stopping")
         return False
+    if scope is None:
+        name = type(agent).__name__
+        if name not in coordinator.warned_scopes:
+            # Said once per kind of object: the stop of any agent ends these.
+            coordinator.warned_scopes.add(name)
+            elog("memory_review.scope_unknown", level="warning", agent_type=name)
+    else:
+        _known(coordinator, scope)
     slot = (session_id, key)
     pending = coordinator.pending.get(slot)
     if pending is None:
@@ -1122,6 +1353,8 @@ def schedule(*, agent: Any, db: Any, session_id: str, key: str, settings: Memory
         pending.again = True
     pending.agent, pending.settings, pending.context = agent, settings, detached
     pending.scope, pending.ingress, pending.owner, pending.parked = scope, ingress, owner, parked
+    pending.principal = principal
+    coordinator.spent.pop(key, None)
     elog("memory_review.pending", session_id=session_id, parked=parked)
     if key not in coordinator.swept and owner:
         # The first turn of this principal that ends in this process: look
@@ -1151,10 +1384,13 @@ async def _owes_review(db: Any, session_id: str, key: str, position: int) -> boo
 async def _sweep(coordinator: _Coordinator, source: _Pending) -> None:
     """Find the turns of this principal that a stop left without their review.
 
-    Looks through the most recent conversations of the same owner. Each one
-    with an open turn of this principal gets a review like the one that was
-    just scheduled: same verified identity, same agent, same wait for an idle
-    agent. Nothing is read here but journal positions.
+    Looks through the most recent conversations of the same owner, as the
+    store lists them for that owner: a conversation whose row names no owner
+    is not found. Each one with an open turn of this principal gets a review
+    like the one that was just scheduled: same verified identity, same agent,
+    same wait for an idle agent. Nothing is read here but journal positions,
+    and what the reviews it finds may start is bounded like any other
+    (``_Coordinator.is_spent``).
     """
     db = coordinator.db
     found = 0
@@ -1173,12 +1409,13 @@ async def _sweep(coordinator: _Coordinator, source: _Pending) -> None:
             if not await _owes_review(db, session_id, source.key, position):
                 continue
             if (coordinator.draining or slot in coordinator.pending
-                    or _revoked(coordinator, source.ingress)
-                    or any(stopped is source.scope for stopped in coordinator.stopped)):
+                    or _revoked(coordinator, source.ingress, source.principal, source.owner)
+                    or _going_away(coordinator, source.scope)):
                 continue
             pending = coordinator.pending[slot] = _Pending(session_id, source.key)
             pending.agent, pending.scope, pending.settings = source.agent, source.scope, source.settings
             pending.context, pending.ingress, pending.owner = source.context, source.ingress, source.owner
+            pending.principal = source.principal
             found += 1
             if found >= SWEEP_SESSIONS:
                 break
@@ -1192,8 +1429,8 @@ async def _sweep(coordinator: _Coordinator, source: _Pending) -> None:
             coordinator.poke()
 
 
-async def _stop(pendings: list[_Pending], wait_seconds: float = _STOP_WAIT_SECONDS) -> None:
-    """Ask running reviews to stop and wait a short while for them."""
+def _ask_to_stop(pendings: list[_Pending]) -> list[asyncio.Task]:
+    """Tell running reviews to stop. From here on none of them stores anything."""
     tasks = []
     for pending in pendings:
         task = pending.task
@@ -1201,6 +1438,15 @@ async def _stop(pendings: list[_Pending], wait_seconds: float = _STOP_WAIT_SECON
             pending.stopping = True
             task.cancel()
             tasks.append(task)
+    return tasks
+
+
+async def _stop(pendings: list[_Pending], wait_seconds: float = _STOP_WAIT_SECONDS) -> None:
+    """Ask running reviews to stop and wait a short while for them."""
+    await _stopped(_ask_to_stop(pendings), wait_seconds)
+
+
+async def _stopped(tasks: list[asyncio.Task], wait_seconds: float = _STOP_WAIT_SECONDS) -> None:
     if not tasks:
         return
     _, late = await asyncio.wait(tasks, timeout=wait_seconds)
@@ -1247,54 +1493,67 @@ def resume(db: Any, session_id: str) -> None:
         coordinator.poke()
 
 
-async def revoke_device(db: Any, device_id: str, revocation_epoch: int | None = None) -> None:
-    """Forget the reviews of turns a revoked device wrote, on the whole store.
+async def revoke_device(db: Any, device_id: str, revocation_epoch: int | None = None, *,
+                        owner: str | None = None) -> None:
+    """Access was withdrawn from a device: no review reads what it wrote so far.
 
-    Every conversation is covered, also one whose session object is gone. The
-    turns stay unreviewed for good: the key of a turn holds the authorization
-    epoch of its device, a device that is authorized again has a newer one,
-    and no review is scheduled below ``revocation_epoch`` from now on. Without
-    an epoch every review this device has waiting or running is dropped.
+    For a host to call only when access was really withdrawn, not when a
+    device merely disconnected or could not be checked. Every conversation is
+    covered, also one whose session object is gone, and every later process:
+    the moment is kept in the store (``_store_barrier``) and no review reads a
+    turn that began before it. ``owner`` names whose device it is; without
+    one the device of that id is meant whoever owns it.
+
+    In this process the reviews of that device that wait or run are dropped,
+    and no review is scheduled for a turn it sent below ``revocation_epoch``.
+    Without an epoch every review it has waiting or running goes.
     """
     if db is None or not device_id:
         return
     # Also without a review in sight: the barrier holds for turns that end later.
     coordinator = _coordinator(db)
-
-    def epoch_of(ingress: Any) -> int:
-        value = getattr(ingress, "auth_epoch", 0)
-        return value if type(value) is int and value >= 0 else 0
-
     owned = [p for p in coordinator.pending.values()
-             if getattr(p.ingress, "device_id", None) == device_id]
+             if device_id in _device_ids(p.ingress, p.principal)
+             and (owner is None or p.owner == owner)]
+    slot = (owner or None, device_id)
     if revocation_epoch is None:
-        revocation_epoch = max([coordinator.revoked.get(device_id, 0), 1,
-                                *(epoch_of(p.ingress) + 1 for p in owned)])
-    coordinator.revoked[device_id] = max(coordinator.revoked.get(device_id, 0), int(revocation_epoch))
+        revocation_epoch = max([coordinator.revoked.get(slot, 0), 1,
+                                *(_epoch(p.ingress) + 1 for p in owned)])
+    coordinator.revoked[slot] = max(coordinator.revoked.get(slot, 0), int(revocation_epoch))
     dropped = []
     for pending in owned:
-        if not _revoked(coordinator, pending.ingress):
+        if not _revoked(coordinator, pending.ingress, pending.principal, pending.owner):
             continue
-        slot = (pending.session_id, pending.key)
-        if coordinator.pending.get(slot) is pending:
-            del coordinator.pending[slot]
+        at = (pending.session_id, pending.key)
+        if coordinator.pending.get(at) is pending:
+            del coordinator.pending[at]
         dropped.append(pending)
         elog("memory_review.revoked", session_id=pending.session_id)
-    await _stop(dropped)
+    # Told to stop before anything is awaited; whatever one of them still
+    # does, it stores nothing (``_Coordinator._run``).
+    stopping = _ask_to_stop(dropped)
+    try:
+        await _store_barrier(db, coordinator, _device_tag(owner, device_id))
+    finally:
+        await _stopped(stopping)
 
 
-def device_revoked(db: Any, ingress: Any) -> bool:
-    """Whether a turn this device sends now is below a revocation of the store."""
+def device_revoked(db: Any, ingress: Any, principal: Any = None, owner: str | None = None) -> bool:
+    """Whether a turn that names these devices now is below a withdrawal of the store."""
     coordinator = _peek(db)
-    return coordinator is not None and _revoked(coordinator, ingress)
+    return coordinator is not None and _revoked(coordinator, ingress, principal, owner)
 
 
 def started(db: Any, agent: Any) -> None:
-    """An agent that a stop marked as going away has been started again."""
-    coordinator = _peek(db)
-    if coordinator is None:
+    """An agent of this store starts, for the first time or again after a stop."""
+    if db is None:
+        return
+    try:
+        coordinator = _coordinator(db)
+    except Exception:  # noqa: BLE001 - a store that cannot hold the coordinator
         return
     scope = review_scope(agent)
+    _known(coordinator, scope)
     coordinator.stopped[:] = [s for s in coordinator.stopped if s is not scope]
 
 
@@ -1306,9 +1565,11 @@ async def drain(db: Any, grace_seconds: float, *, agent: Any = None,
     wait or are parked as well: they start at once, one after the other.
     Whatever has not finished when the grace is over is cancelled and
     forgotten; its turns stay open for a later review. That holds also when
-    this call is cancelled from outside. Only the reviews of ``agent`` are
-    touched when one is given. ``stopping`` says the agent does not come back:
-    from then on nothing is scheduled for it.
+    this call is cancelled from outside. With an ``agent`` its reviews are
+    touched, and the ones that belong to no agent in particular
+    (``review_scope``); the reviews of another agent of the store are left.
+    ``stopping`` says the agent does not come back: from then on nothing is
+    scheduled for it.
     """
     coordinator = _peek(db)
     if coordinator is None and stopping and db is not None:
@@ -1316,13 +1577,18 @@ async def drain(db: Any, grace_seconds: float, *, agent: Any = None,
     if coordinator is None:
         return
     scope = review_scope(agent) if agent is not None else None
+    _known(coordinator, scope)
     if stopping and scope is not None and not any(s is scope for s in coordinator.stopped):
         coordinator.stopped.append(scope)
     # What a later turn may look for again: the turns this stop leaves open.
     coordinator.swept.clear()
+    for tag in tuple(coordinator.unstored):
+        # A withdrawal the store has not taken yet: the process may end here.
+        await _store_barrier(db, coordinator, tag, again=True)
 
     def mine() -> list[_Pending]:
-        return [p for p in coordinator.pending.values() if scope is None or p.scope is scope]
+        return [p for p in coordinator.pending.values()
+                if scope is None or p.scope is scope or p.scope is None]
 
     for sweep in list(coordinator.sweeps):
         sweep.cancel()

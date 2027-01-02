@@ -1147,8 +1147,8 @@ class FunctionCall(BaseModel):
         if self.function.entrypoint is None:
             return FunctionExecutionResult(status="failure", error="Entrypoint is not set")
 
-        # Work that is refused a tool (``capabilities.denied_tools``) does not
-        # reach its entrypoint, whatever serves the tool.
+        # Work that may call only some tools (``capabilities.only_tools``) does
+        # not reach the entrypoint of any other, whatever serves the tool.
         from openagent_core.capabilities import DENIED_TOOL_ERROR, tool_denied
         if tool_denied(self.function.name):
             self.error = DENIED_TOOL_ERROR
@@ -1361,8 +1361,8 @@ class FunctionCall(BaseModel):
         if self.function.entrypoint is None:
             return FunctionExecutionResult(status="failure", error="Entrypoint is not set")
 
-        # Work that is refused a tool (``capabilities.denied_tools``) does not
-        # reach its entrypoint, whatever serves the tool.
+        # Work that may call only some tools (``capabilities.only_tools``) does
+        # not reach the entrypoint of any other, whatever serves the tool.
         from openagent_core.capabilities import DENIED_TOOL_ERROR, tool_denied
         if tool_denied(self.function.name):
             self.error = DENIED_TOOL_ERROR
