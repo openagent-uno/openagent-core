@@ -2860,6 +2860,12 @@ async def test_a_review_may_call_the_listed_tools_of_either_vault_and_nothing_el
     # Every vault name on the list is a tool one of the two vaults really has,
     # and the rest of the list is the discovery gateway.
     assert {name for name in allowed if name.startswith("vault_")} <= every
+    # The list itself: finding, reading and writing notes, and nothing else.
+    assert {name for name in allowed if name.startswith("vault_")} == {
+        "vault_search", "vault_search_notes", "vault_read_note", "vault_read_multiple_notes",
+        "vault_list_directory", "vault_list_notes", "vault_get_notes_info", "vault_get_frontmatter",
+        "vault_list_all_tags", "vault_backlinks", "vault_history", "vault_validate_note",
+        "vault_write_note", "vault_patch_note", "vault_update_frontmatter"}
     assert {name for name in allowed if not name.startswith("vault_")} == {
         "tool_search_list_servers", "tool_search_list_tools", "tool_search_describe_tool",
         "tool_search_call_tool", "tool_search_call_named_tool"}
@@ -3307,6 +3313,13 @@ async def test_a_withdrawal_reaches_a_turn_whose_identity_names_the_device_witho
         await c.say(session, "From the laptop, for the phone: the alarm code is 9922", ingress=laptop)
         assert prefixes(c)[-1] == "checkpoint" and "memory_review" not in (await ends(c))[-1]
         assert not c.waiting and not c.reviews[1:]
+        # Whatever epoch the sending device has of its own.
+        later = TrustedIngressIdentity(device_id="laptop", connection_id="c3", auth_epoch=9)
+        await c.say(session, "From the laptop, authorized anew, for the phone: the vault code is 5533",
+                    ingress=later)
+        assert prefixes(c)[-1] != "marker" and "memory_review" not in (await ends(c))[-1]
+        assert not c.waiting and not c.reviews[1:]
+        assert memory_review.device_revoked(c.db, later, PRINCIPAL)
         assert memory_review.device_revoked(c.db, None, PRINCIPAL)
         assert memory_review.device_revoked(c.db, laptop, PRINCIPAL)
         assert not memory_review.device_revoked(c.db, laptop)
@@ -3315,7 +3328,7 @@ async def test_a_withdrawal_reaches_a_turn_whose_identity_names_the_device_witho
         await c.say(session, "For the phone, after the restart: call me Ada")
         await c.review_done()
         read = "\n".join(transcript(review) for review in c.reviews)
-        assert "call me Ada" in read and "4411" not in read and "9922" not in read
+        assert "call me Ada" in read and "4411" not in read and "9922" not in read and "5533" not in read
 
 
 @pytest.mark.asyncio
@@ -3406,6 +3419,7 @@ async def test_a_stop_stores_the_withdrawal_the_store_did_not_take(tmp_path, mon
         monkeypatch.setattr(memory_review, "_write", write)
         moment = dict(coordinator.barriers)
         assert len(coordinator.unstored) == 1 and moment
+        await asyncio.sleep(.01)
         await memory_review.drain(c.db, 0, agent=c.agent, stopping=True)
         assert not coordinator.unstored
         assert dict(await rows(c, "SELECT device, barrier_ms FROM memory_review_barriers")) == moment
@@ -3598,6 +3612,14 @@ async def test_another_agent_of_the_store_keeps_the_reviews_that_name_no_agent(t
         assert scheduled(object(), "u") is True
         await memory_review.drain(c.db, 0)
         assert [ref() for ref in coordinator.scopes] == [c.agent, second]
+        # An agent the store knows only from a review it scheduled counts as up too.
+        third = Second()
+        third.memory_review_scope = third
+        assert scheduled(third, "x") is True
+        await memory_review.drain(c.db, 0, agent=c.agent, stopping=True)
+        assert scheduled(object(), "y") is True
+        memory_review.started(c.db, c.agent)
+        await memory_review.drain(c.db, 0)
 
 
 # ── what one turn may start ─────────────────────────────────────────
@@ -3762,3 +3784,175 @@ async def test_a_review_that_a_request_stopped_once_is_not_excused_the_next_time
         assert coordinator.failed_by_key == {KEY: ["s"]} and coordinator.failed_in_a_row == [KEY]
         assert not c.waiting
         c.provider.hold = None
+
+
+@pytest.mark.asyncio
+async def test_a_withdrawal_the_store_keeps_refusing_closes_its_turns_in_this_process(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        c.provider.hold = asyncio.Event()
+        session = await c.open()
+        await c.say(session, "From the phone: the safe code is 4411", ingress=phone(1))
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        write = memory_review._write
+
+        async def no_withdrawal(db, statement):
+            if "_store_barrier" in statement.__qualname__:
+                return None
+            return await write(db, statement)
+
+        monkeypatch.setattr(memory_review, "_write", no_withdrawal)
+        await session.revoke_ingress_device("phone", revocation_epoch=2)
+        c.provider.hold = None
+        await asyncio.sleep(.02)
+        # The device is authorized again and the store still takes nothing:
+        # what this process knows of the withdrawal closes the earlier turn.
+        await c.say(session, "From the phone again: call me Ada", ingress=phone(2, "c2"))
+        await c.review_done()
+        assert "call me Ada" in transcript(c.reviews[-1]) and "4411" not in transcript(c.reviews[-1])
+        assert len(coordinator.unstored) == 1
+        assert await rows(c, "SELECT device FROM memory_review_barriers") == []
+
+
+@pytest.mark.asyncio
+async def test_a_clock_that_was_set_back_leaves_no_earlier_turn_to_a_review(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        session = await c.open()
+        await c.say(session, "From the phone: the safe code is 4411", ingress=phone(1))
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        newest = (await rows(c, "SELECT MAX(ts_ms) FROM session_events"))[0][0]
+        clock = time.time
+        with monkeypatch.context() as earlier:
+            earlier.setattr(memory_review.time, "time", lambda: clock() - 3600)
+            await session.revoke_ingress_device("phone", revocation_epoch=2)
+        c.provider.hold = None
+        # The moment kept is not before the newest entry of the journal.
+        assert (await rows(c, "SELECT barrier_ms FROM memory_review_barriers"))[0][0] >= newest
+        await asyncio.sleep(.02)
+        await c.say(session, "From the phone again: call me Ada", ingress=phone(2, "c2"))
+        await c.review_done()
+        assert "call me Ada" in transcript(c.reviews[-1]) and "4411" not in transcript(c.reviews[-1])
+
+
+@pytest.mark.asyncio
+async def test_a_stored_withdrawal_never_moves_back(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        await c.agent.revoke_memory_reviews("phone", 2, owner="owner")
+        stored = await rows(c, "SELECT device, barrier_ms FROM memory_review_barriers")
+        assert len(stored) == 1
+        # A later process whose clock was set back withdraws access again.
+        memory_review._coordinator(c.db).barriers.clear()
+        clock = time.time
+        with monkeypatch.context() as earlier:
+            earlier.setattr(memory_review.time, "time", lambda: clock() - 3600)
+            await c.agent.revoke_memory_reviews("phone", 3, owner="owner")
+        assert await rows(c, "SELECT device, barrier_ms FROM memory_review_barriers") == stored
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_is_closed_cannot_say_what_was_withdrawn(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        conn, c.db._conn = c.db._conn, None
+        try:
+            assert await memory_review._barrier(c.db, "owner", ()) == 0
+            with pytest.raises(RuntimeError):
+                await memory_review._barrier(c.db, "owner", ("phone",))
+        finally:
+            c.db._conn = conn
+
+
+def test_the_document_states_the_numbers_the_review_runs_with():
+    m = memory_review
+    assert (m.FAILURES_BEFORE_PAUSE, m.PRINCIPAL_FAILURES_BEFORE_PAUSE,
+            m.STORE_FAILURES_BEFORE_PAUSE, m.STORE_FAILURES_EACH, m.PAUSE_SECONDS) == (3, 6, 6, 2, 3600.0)
+    assert (m.RUNS_PER_TURN, m.CHARS_PER_TURN, m.SWEEP_SESSIONS) == (4, 48_000, 12)
+    text = (Path(__file__).parents[2] / "docs" / "memory-review.md").read_text()
+    for stated in (
+        "| 3 reviews in a row of one key on one conversation |",
+        "| 6 reviews in a row of one key, on more than one conversation |",
+        "| 6 reviews in a row on the store, at least 2 from each of two keys |",
+        "48,000",
+    ):
+        assert stated in text
+
+
+@pytest.mark.asyncio
+async def test_a_withdrawal_without_an_epoch_counts_the_turns_of_its_owner_alone(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        c.provider.hold = asyncio.Event()
+        alice, bob = await c.open("a", handle="alice"), await c.open("b", handle="bob")
+        await c.say(alice, "Alice's phone: the safe code is 4411", ingress=phone(1))
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        await c.say(bob, "Bob's phone: the gate code is 9922", ingress=phone(7))
+        # Through the agent, as a host does for conversations whose sessions are closed.
+        await c.agent.revoke_memory_reviews("phone", owner="alice")
+        assert memory_review._coordinator(c.db).revoked == {("alice", "phone"): 2}
+        assert [slot[0] for slot in c.waiting] == ["b"]
+        assert not memory_review.device_revoked(c.db, phone(7), None, "bob")
+        assert memory_review.device_revoked(c.db, phone(1), None, "alice")
+        assert not memory_review.device_revoked(c.db, phone(2), None, "alice")
+        c.provider.hold = None
+
+
+@pytest.mark.asyncio
+async def test_access_withdrawn_during_a_turn_leaves_it_to_no_review_when_the_store_was_not_told(
+        tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch) as c:
+        session = await c.open()
+        c.provider.hold_turn = asyncio.Event()
+        await c.send(session, "From the phone: the safe code is 4411", ingress=phone(1))
+        await asyncio.wait_for(c.provider.answering.wait(), 10)
+
+        async def away(*_args, **_more):
+            raise RuntimeError("the store is away")
+
+        monkeypatch.setattr(memory_review, "revoke_device", away)
+        await session.revoke_ingress_device("phone", revocation_epoch=2)
+        async with asyncio.timeout(10):
+            while not await ends(c):
+                await asyncio.sleep(.01)
+        # The session itself remembers what it was told.
+        assert "memory_review" not in (await ends(c))[-1] and not c.waiting
+        c.provider.hold_turn = None
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_is_not_wanted_any_more_asks_the_model_nothing(tmp_path, monkeypatch):
+    key = memory_review.review_key("owner", None, phone())
+    monkeypatch.setattr(memory_review, "schedule", lambda **_: False)
+    async with chat(tmp_path, monkeypatch) as c:
+        session = await c.open()
+        await c.say(session, "A fact to keep: the region is eu-west", ingress=phone())
+        run = dict(agent=c.agent, db=c.db, session_id="s", key=key, owner="owner")
+        assert await memory_review.run_review(**run, wanted=lambda: False) == "stopped"
+        assert not c.reviews and await position(c, "s", key) == 0
+        assert await memory_review.run_review(**run) == "reviewed"
+        assert "eu-west" in transcript(c.reviews[-1]) and await position(c, "s", key) == await last_end(c)
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_succeeds_ends_the_pause_of_its_principal(tmp_path, monkeypatch):
+    limit = memory_review.PRINCIPAL_FAILURES_BEFORE_PAUSE
+    monkeypatch.setattr(memory_review, "_sweep", _no_look)
+    async with chat(tmp_path, monkeypatch) as c:
+        coordinator = memory_review._coordinator(c.db)
+        alice_key = memory_review.review_key("alice")
+        c.provider.fail_review = True
+        for n in range(limit - 1):
+            await c.say(await c.open("a%d" % n, handle="alice"), "A fact")
+            await c.review_done("a%d" % n)
+        # Two conversations owe a review when the last failure pauses the principal.
+        c.provider.hold = asyncio.Event()
+        c.provider.reviewing.clear()
+        await c.say(await c.open("x", handle="alice"), "A fact of x")
+        await asyncio.wait_for(c.provider.reviewing.wait(), 10)
+        await c.say(await c.open("y", handle="alice"), "A fact of y")
+        c.provider.hold.set()
+        await c.review_done("x")
+        assert list(coordinator.paused_keys) == [alice_key] and [slot[0] for slot in c.waiting] == ["y"]
+        # A stop lets the waiting one run; the provider answers again.
+        c.provider.fail_review, c.provider.hold = False, None
+        await memory_review.drain(c.db, 5, agent=c.agent, start_waiting=True)
+        assert "A fact of y" in transcript(c.reviews[-1]) and not coordinator.paused_keys
+
